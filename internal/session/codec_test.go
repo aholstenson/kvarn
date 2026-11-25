@@ -211,3 +211,127 @@ var _ = Describe("pull_request payload codec", func() {
 		Expect(raw).NotTo(HaveKey("number"))
 	})
 })
+
+var _ = Describe("interactive session payload codecs", func() {
+	DescribeTable("round-trips each interactive event as a durable event",
+		func(in Event, wantKind string) {
+			kind, payload, durable, err := encodeEvent(in)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(durable).To(BeTrue())
+			Expect(kind).To(Equal(wantKind))
+
+			ev, err := decodeEvent(kind, payload)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ev).To(Equal(in))
+		},
+		Entry("user_message", UserMessageEvent{
+			SessionID: "s1",
+			Text:      "Use the blue button instead.",
+			Attachments: []Attachment{{
+				Name: "mock.png", MediaType: "image/png", Size: 12, SHA256: "abc",
+			}},
+			KeyID:          "key-1",
+			IdempotencyKey: "msg-1",
+		}, kindUserMessage),
+		Entry("input_requested", InputRequestedEvent{
+			SessionID: "s1",
+			Turn:      2,
+			Question:  "Which database?",
+			Choices:   []string{"sqlite", "postgres"},
+		}, kindInputRequested),
+		Entry("turn started", TurnEvent{SessionID: "s1", Phase: TurnStarted, Turn: 3}, kindTurn),
+		Entry("turn ended", TurnEvent{
+			SessionID: "s1", Phase: TurnEnded, Turn: 3,
+			Outcome: TurnOutcomeFailed, Error: "model refused",
+		}, kindTurn),
+		Entry("lifecycle", LifecycleEvent{
+			SessionID: "s1",
+			Phase:     LifecycleResumed,
+			Method:    LifecycleCheckpoint,
+			Duration:  2500 * time.Millisecond,
+			Reason:    "message",
+			Error:     "snapshot missing",
+		}, kindLifecycle),
+		Entry("checkpoint", CheckpointEvent{
+			SessionID: "s1", Turn: 4, Commit: "0123abcd", ChangedFiles: 7,
+		}, kindCheckpoint),
+	)
+
+	It("keeps attachment content out of a user message payload", func() {
+		_, payload, _, err := encodeEvent(UserMessageEvent{
+			SessionID:   "s1",
+			Text:        "see file",
+			Attachments: []Attachment{{Name: "a.txt", SHA256: "abc", Data: []byte("secret bytes")}},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(payload)).NotTo(ContainSubstring("secret bytes"))
+	})
+
+	It("trims a user message too large for the payload cap", func() {
+		_, payload, _, err := encodeEvent(UserMessageEvent{
+			SessionID: "s1",
+			Text:      strings.Repeat("x", payloadCap*2),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(len(payload)).To(BeNumerically("<=", payloadCap))
+
+		var raw map[string]any
+		Expect(json.Unmarshal(payload, &raw)).To(Succeed())
+		Expect(raw).To(HaveKeyWithValue("truncated", true))
+
+		ev, err := decodeEvent(kindUserMessage, payload)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ev.(UserMessageEvent).Text).To(HaveSuffix(truncationMarker))
+	})
+
+	It("trims a question too large for the payload cap and keeps its choices", func() {
+		_, payload, _, err := encodeEvent(InputRequestedEvent{
+			SessionID: "s1",
+			Question:  strings.Repeat("q", payloadCap*2),
+			Choices:   []string{"yes", "no"},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(len(payload)).To(BeNumerically("<=", payloadCap))
+
+		ev, err := decodeEvent(kindInputRequested, payload)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ev.(InputRequestedEvent).Question).To(HaveSuffix(truncationMarker))
+		Expect(ev.(InputRequestedEvent).Choices).To(Equal([]string{"yes", "no"}))
+	})
+
+	Describe("InterruptedTurn", func() {
+		encodeTurn := func(e TurnEvent) []byte {
+			_, payload, _, err := encodeEvent(e)
+			Expect(err).NotTo(HaveOccurred())
+			return payload
+		}
+
+		It("closes a turn that started and never ended", func() {
+			kind, payload, ok, err := InterruptedTurn("s1",
+				encodeTurn(TurnEvent{SessionID: "s1", Phase: TurnStarted, Turn: 5}), "restarted")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			Expect(kind).To(Equal(TurnEventKind))
+
+			ev, err := decodeEvent(kind, payload)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ev).To(Equal(TurnEvent{
+				SessionID: "s1", Phase: TurnEnded, Turn: 5,
+				Outcome: TurnOutcomeInterrupted, Error: "restarted",
+			}))
+		})
+
+		It("reports nothing for a turn that ended", func() {
+			_, _, ok, err := InterruptedTurn("s1",
+				encodeTurn(TurnEvent{SessionID: "s1", Phase: TurnEnded, Turn: 5, Outcome: TurnOutcomeReply}), "x")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeFalse())
+		})
+
+		It("reports nothing for a session with no turn", func() {
+			_, _, ok, err := InterruptedTurn("s1", nil, "x")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeFalse())
+		})
+	})
+})

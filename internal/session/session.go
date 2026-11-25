@@ -35,6 +35,26 @@ const (
 	StateCancelled State = "cancelled"
 )
 
+// The states only an interactive session reaches. None of them is terminal.
+const (
+	// StateAwaitingInput is an interactive session between turns: the VM is
+	// live and the agent waits for the next user message. A turn that ends with
+	// a reply and one that ends with a question both land here.
+	StateAwaitingInput State = "awaiting_input"
+	// StateSuspending is an interactive session that is saving its VM to disk
+	// and giving back its capacity.
+	StateSuspending State = "suspending"
+	// StateSuspended is an interactive session with no VM and no scheduler
+	// lease. Its work is on the host: the checkpoint commit always, and a
+	// memory snapshot when one could be saved. A session in this state costs
+	// nothing but disk until somebody resumes it.
+	StateSuspended State = "suspended"
+	// StateResuming is an interactive session that is getting a VM back, from
+	// its memory snapshot or, when that is not possible, by a cold boot from
+	// its checkpoint commit.
+	StateResuming State = "resuming"
+)
+
 // allStates is every state a session can be in, in lifecycle order. It backs
 // States and ParseState, so a caller that filters on a state — the queue RPCs,
 // the CLI that renders their help — validates against the same set the runtime
@@ -48,6 +68,10 @@ var allStates = []State{
 	StateInstallingDependencies,
 	StateSetup,
 	StateRunning,
+	StateAwaitingInput,
+	StateSuspending,
+	StateSuspended,
+	StateResuming,
 	StateValidating,
 	StateSubmitting,
 	StateCompleted,
@@ -105,6 +129,12 @@ func TerminalStates() []State {
 // having reached the store, and requeueing would open a second one. A
 // submitting session that has a stored Delivery is not failed either: its
 // delivery records which steps landed, so it resumes instead.
+//
+// The interactive states (StateAwaitingInput, StateSuspending, StateSuspended,
+// StateResuming) are absent too. Only an interactive session reaches them, and
+// an interactive session is never requeued: its transcript and its checkpoint
+// commits are the work, so startup reconciliation suspends it instead. See
+// Store.ReconcileStartup.
 //
 // StatePending is deliberately absent. It is where a requeue lands, not
 // something to requeue from — a pending session never left the backlog, so
@@ -223,6 +253,12 @@ type Session struct {
 	// request that no session holds this for was opened by somebody else, or
 	// by a run whose session has since been pruned, and is left alone.
 	PullRequestWritten *PullRequestText
+	// Interactive marks a session that lives across many turns of a chat with
+	// a user instead of one agent run. It is written at creation and never
+	// updated. An interactive session never delivers on its own, can wait in
+	// StateAwaitingInput and StateSuspended, and is suspended rather than
+	// failed or requeued when the orchestrator restarts.
+	Interactive bool
 }
 
 // PullRequestText is the text kvarn last wrote to a pull request, one field at
@@ -508,6 +544,141 @@ type CostEvent struct {
 
 func (CostEvent) isSessionEvent() {}
 
+// UserMessageEvent records a message a user sent to an interactive session.
+// The first turn starts from the job prompt, so the first event of this kind
+// belongs to the second turn or to a message sent into the first one.
+type UserMessageEvent struct {
+	SessionID string
+	Text      string
+	// Attachments describe the files sent with the message, without their
+	// content. Manager.AttachmentData returns the bytes by digest.
+	Attachments []Attachment
+	// KeyID is the API key that sent the message. Empty when auth is disabled.
+	KeyID string
+	// IdempotencyKey is the key the sender chose for the message, or empty. A
+	// client can use it to match the recorded message to the one it sent.
+	IdempotencyKey string
+}
+
+func (UserMessageEvent) isSessionEvent() {}
+
+// InputRequestedEvent records that the agent asked the user a question and
+// ended its turn to wait for the answer.
+type InputRequestedEvent struct {
+	SessionID string
+	// Turn is the turn that asked.
+	Turn     int
+	Question string
+	// Choices are suggested answers. Empty means a free-text answer. The user
+	// can always answer with other text.
+	Choices []string
+}
+
+func (InputRequestedEvent) isSessionEvent() {}
+
+// TurnPhase marks where one turn of an interactive session stands.
+type TurnPhase int
+
+const (
+	// TurnStarted is a user message (or the job prompt) reaching the agent.
+	TurnStarted TurnPhase = 1
+	// TurnEnded is the agent stopping. The event carries the outcome.
+	TurnEnded TurnPhase = 2
+)
+
+// TurnOutcome is how a turn ended.
+type TurnOutcome int
+
+const (
+	// TurnOutcomeReply is a turn where the agent reported what it did and
+	// stopped to wait for the user.
+	TurnOutcomeReply TurnOutcome = 1
+	// TurnOutcomeInputRequested is a turn where the agent asked a question. An
+	// InputRequestedEvent precedes the end of the turn.
+	TurnOutcomeInputRequested TurnOutcome = 2
+	// TurnOutcomeInterrupted is a turn stopped before the agent finished: by
+	// InterruptSession, or by an orchestrator that stopped under it.
+	TurnOutcomeInterrupted TurnOutcome = 3
+	// TurnOutcomeFailed is a turn the agent could not finish because of an
+	// error. The session survives it.
+	TurnOutcomeFailed TurnOutcome = 4
+)
+
+// TurnEvent brackets one turn of an interactive session: the work the agent
+// does from one user message until it stops. One turn holds many model calls,
+// which AgentTurnEvent brackets.
+type TurnEvent struct {
+	SessionID string
+	Phase     TurnPhase
+	// Turn is the 1-based turn number. The turn of the job prompt is 1.
+	Turn int
+	// Outcome is set on TurnEnded.
+	Outcome TurnOutcome
+	// Error says why a turn failed or was interrupted. Empty otherwise.
+	Error string
+}
+
+func (TurnEvent) isSessionEvent() {}
+
+// LifecyclePhase marks which half of a suspend/resume cycle a LifecycleEvent
+// reports.
+type LifecyclePhase int
+
+const (
+	// LifecycleSuspended is the VM saved and its capacity released.
+	LifecycleSuspended LifecyclePhase = 1
+	// LifecycleResumed is the session back on a live VM.
+	LifecycleResumed LifecyclePhase = 2
+)
+
+// LifecycleMethod is how a suspend or a resume was done.
+type LifecycleMethod int
+
+const (
+	// LifecycleMemorySnapshot means the VM's memory and disk were saved (on
+	// suspend) or restored (on resume). The agent's shells and processes
+	// survive.
+	LifecycleMemorySnapshot LifecycleMethod = 1
+	// LifecycleCheckpoint means only the checkpoint commit was kept (on
+	// suspend), or a fresh VM was booted from it (on resume, a cold
+	// rehydrate). Processes in the guest do not survive.
+	LifecycleCheckpoint LifecycleMethod = 2
+)
+
+// LifecycleEvent records one completed suspend or resume of an interactive
+// session. The state changes say that a suspend or a resume started; this event
+// says how it was done and how long it took.
+type LifecycleEvent struct {
+	SessionID string
+	Phase     LifecyclePhase
+	Method    LifecycleMethod
+	// Duration is how long the suspend or the resume took.
+	Duration time.Duration
+	// Reason is why the session was suspended or resumed, such as "idle" or
+	// "requested".
+	Reason string
+	// Error says why the memory snapshot was not used, when the method is
+	// LifecycleCheckpoint because the snapshot failed. Empty otherwise.
+	Error string
+}
+
+func (LifecycleEvent) isSessionEvent() {}
+
+// CheckpointEvent records the commit a finished turn left in the session's
+// host clone. Nothing reaches the forge until the session is submitted, so this
+// commit is the durable copy of the work so far.
+type CheckpointEvent struct {
+	SessionID string
+	// Turn is the turn the checkpoint closes.
+	Turn int
+	// Commit is the SHA of the checkpoint commit.
+	Commit string
+	// ChangedFiles is how many files differ from the session's base commit.
+	ChangedFiles int
+}
+
+func (CheckpointEvent) isSessionEvent() {}
+
 // WatchEvent pairs an Event with the durable sequence number assigned when it
 // was persisted. Seq is 0 for ephemeral events (broadcast live-only, never
 // replayed).
@@ -557,6 +728,9 @@ type CreateParams struct {
 	// attachment.Prepare. Create computes each size and digest from the
 	// content, so the stored record always describes the stored bytes.
 	Attachments []attachment.File
+	// Interactive marks a chat session; see the field of the same name on
+	// Session.
+	Interactive bool
 }
 
 type Manager interface {
@@ -592,7 +766,9 @@ type Manager interface {
 	EmitEvent(ctx context.Context, id string, event Event) error
 	// Watch returns a channel that replays history with seq > fromSeq, then
 	// streams live events. The channel is closed when the session reaches a
-	// terminal state or ctx is cancelled.
+	// terminal state or ctx is cancelled. StateAwaitingInput and
+	// StateSuspended are not terminal, so a watcher of an interactive session
+	// stays attached across its turns and across suspend and resume.
 	Watch(ctx context.Context, id string, fromSeq int64) (<-chan WatchEvent, error)
 	// ListEvents returns durable history with seq > afterSeq for polling.
 	ListEvents(ctx context.Context, id string, afterSeq int64, limit int) ([]WatchEvent, error)
@@ -622,4 +798,63 @@ type Manager interface {
 	ListDeliveries(ctx context.Context) ([]*Delivery, error)
 	// DeleteDelivery removes the delivery for a session, if there is one.
 	DeleteDelivery(ctx context.Context, sessionID string) error
+
+	// AddUserMessage records a message a user sent to an interactive session
+	// and broadcasts it as a UserMessageEvent. It returns the durable sequence
+	// of the event. A message whose idempotency key the session already
+	// recorded is not recorded again: AddUserMessage then returns the sequence
+	// of the first one and duplicate true, and broadcasts nothing.
+	AddUserMessage(ctx context.Context, id string, msg UserMessage) (seq int64, duplicate bool, err error)
+	// PutTranscript stores the agent transcript of a session, replacing the
+	// one stored before. See Store.PutTranscript.
+	PutTranscript(ctx context.Context, id string, data []byte) error
+	// GetTranscript returns the stored agent transcript, or
+	// ErrTranscriptNotFound.
+	GetTranscript(ctx context.Context, id string) ([]byte, error)
+	// SaveSuspendInfo stores where an interactive session's work is on the
+	// host, replacing the record stored before. See Store.SaveSuspendInfo.
+	SaveSuspendInfo(ctx context.Context, info *SuspendInfo) error
+	// GetSuspendInfo returns the stored record, or ErrSuspendInfoNotFound.
+	GetSuspendInfo(ctx context.Context, id string) (*SuspendInfo, error)
+	// DeleteSuspendInfo removes the record, if there is one.
+	DeleteSuspendInfo(ctx context.Context, id string) error
+}
+
+// UserMessage is a message a user sends to an interactive session.
+type UserMessage struct {
+	Text string
+	// Attachments are the files sent with the message, already checked with
+	// attachment.Prepare. Their content is stored with the session, so a
+	// message that waits for a suspended session to resume does not lose them.
+	Attachments []attachment.File
+	// KeyID is the API key that sent the message. Empty when auth is disabled.
+	KeyID string
+	// IdempotencyKey makes a retried send safe: the session records a message
+	// with a given key once. Empty means no key, and every send is recorded.
+	IdempotencyKey string
+}
+
+// SuspendInfo records where the work of an interactive session is on the host.
+// Resume reads it to get the session a VM again: from the memory snapshot when
+// SnapshotDir names one, and otherwise by a cold boot from CheckpointCommit in
+// ClonePath. The orchestrator writes it at each checkpoint and at each
+// suspend, so it is always enough for a cold boot.
+//
+// The store keeps only the record. The directories it names are the
+// orchestrator's to create and delete.
+type SuspendInfo struct {
+	SessionID string
+	// SnapshotDir is the directory that holds the saved VM, or empty when no
+	// memory snapshot exists.
+	SnapshotDir string
+	// ClonePath is the durable host clone that holds the checkpoint commits.
+	ClonePath string
+	// BaseCommit is the commit the session's changes are measured against.
+	// A cold boot starts from CheckpointCommit, but the diff that goes into a
+	// pull request still starts here.
+	BaseCommit string
+	// CheckpointCommit is the SHA of the newest checkpoint commit in
+	// ClonePath, or empty when no turn has finished.
+	CheckpointCommit string
+	UpdatedAt        time.Time
 }

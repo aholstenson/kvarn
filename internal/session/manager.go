@@ -123,6 +123,7 @@ func (m *manager) Create(ctx context.Context, params CreateParams) (*Session, er
 		Continuation:    params.Continuation,
 		Metadata:        cloneMetadata(params.Metadata),
 		Attachments:     newAttachments(params.Attachments),
+		Interactive:     params.Interactive,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		// A new session enters the backlog at creation, so its queue age starts
@@ -231,6 +232,68 @@ func (m *manager) ListDeliveries(ctx context.Context) ([]*Delivery, error) {
 
 func (m *manager) DeleteDelivery(ctx context.Context, sessionID string) error {
 	return m.store.DeleteDelivery(ctx, sessionID)
+}
+
+// AddUserMessage holds the session's seqLock across the store's append and
+// the broadcast, as persistAndBroadcast does, so the message reaches watchers
+// in the order the store numbered it. The idempotency check lives in the
+// store's transaction, so two copies of one retried send settle there.
+func (m *manager) AddUserMessage(ctx context.Context, id string, msg UserMessage) (int64, bool, error) {
+	attachments := newAttachments(msg.Attachments)
+	event := UserMessageEvent{
+		SessionID:      id,
+		Text:           msg.Text,
+		Attachments:    describeAttachments(attachments),
+		KeyID:          msg.KeyID,
+		IdempotencyKey: msg.IdempotencyKey,
+	}
+	kind, payload, err := EncodeUserMessage(event)
+	if err != nil {
+		return 0, false, fmt.Errorf("encode user message: %w", err)
+	}
+
+	seqLock := m.seqLock(id)
+	seqLock.Lock()
+	defer seqLock.Unlock()
+
+	pe, duplicate, err := m.store.AppendUserMessage(ctx, MessageAppend{
+		SessionID:      id,
+		IdempotencyKey: msg.IdempotencyKey,
+		Attachments:    attachments,
+		Kind:           kind,
+		Payload:        payload,
+	})
+	if err != nil {
+		return 0, false, fmt.Errorf("append user message: %w", err)
+	}
+	if duplicate {
+		return pe.Seq, true, nil
+	}
+
+	m.hub.mu.Lock()
+	defer m.hub.mu.Unlock()
+	m.broadcastLocked(id, WatchEvent{Seq: pe.Seq, At: pe.RecordedAt, Event: event})
+	return pe.Seq, false, nil
+}
+
+func (m *manager) PutTranscript(ctx context.Context, id string, data []byte) error {
+	return m.store.PutTranscript(ctx, id, data)
+}
+
+func (m *manager) GetTranscript(ctx context.Context, id string) ([]byte, error) {
+	return m.store.GetTranscript(ctx, id)
+}
+
+func (m *manager) SaveSuspendInfo(ctx context.Context, info *SuspendInfo) error {
+	return m.store.SaveSuspendInfo(ctx, info)
+}
+
+func (m *manager) GetSuspendInfo(ctx context.Context, id string) (*SuspendInfo, error) {
+	return m.store.GetSuspendInfo(ctx, id)
+}
+
+func (m *manager) DeleteSuspendInfo(ctx context.Context, id string) error {
+	return m.store.DeleteSuspendInfo(ctx, id)
 }
 
 func (m *manager) List(ctx context.Context, filter SessionFilter) ([]*Session, error) {

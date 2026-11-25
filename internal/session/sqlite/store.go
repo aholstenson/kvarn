@@ -119,15 +119,15 @@ func (s *Store) CreateSession(ctx context.Context, sess *session.Session) (retEr
 		    pull_request_url, pr_ref, head_branch, base_branch, parent_session_id, cost_json,
 		    created_at, updated_at,
 		    key_id, priority, attempts, queued_at, idempotency_key, continuation, metadata_json,
-		    validation_json, attachments_json, pr_written_json)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    validation_json, attachments_json, pr_written_json, interactive)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		row.ID, row.ProjectName, row.Prompt, row.Mode, row.ModeSpecJSON, row.Result,
 		row.State, row.Message,
 		row.Error, row.PullRequestURL, row.PRRef, row.HeadBranch, row.BaseBranch,
 		row.ParentSessionID, row.CostJSON, row.CreatedAt, row.UpdatedAt,
 		row.KeyID, row.Priority, row.Attempts, row.QueuedAt, row.IdempotencyKey,
 		row.Continuation, row.MetadataJSON, row.ValidationJSON, row.AttachmentsJSON,
-		row.PRWrittenJSON,
+		row.PRWrittenJSON, row.Interactive,
 	)
 	if isUniqueViolation(err) {
 		return session.ErrIdempotencyConflict
@@ -177,7 +177,7 @@ const sessionColumns = `id, project_name, prompt, mode, mode_spec_json, result_t
 	`message, error, pull_request_url, ` +
 	`pr_ref, head_branch, base_branch, parent_session_id, cost_json, created_at, updated_at, ` +
 	`key_id, priority, attempts, queued_at, idempotency_key, continuation, metadata_json, ` +
-	`validation_json, attachments_json, pr_written_json`
+	`validation_json, attachments_json, pr_written_json, interactive`
 
 func scanSession(scan func(dest ...any) error) (*session.Session, error) {
 	var r session.Row
@@ -187,7 +187,7 @@ func scanSession(scan func(dest ...any) error) (*session.Session, error) {
 		&r.ParentSessionID, &r.CostJSON, &r.CreatedAt, &r.UpdatedAt,
 		&r.KeyID, &r.Priority, &r.Attempts, &r.QueuedAt, &r.IdempotencyKey,
 		&r.Continuation, &r.MetadataJSON, &r.ValidationJSON, &r.AttachmentsJSON,
-		&r.PRWrittenJSON); err != nil {
+		&r.PRWrittenJSON, &r.Interactive); err != nil {
 		return nil, err
 	}
 	return session.RowToSession(r)
@@ -640,10 +640,14 @@ func (s *Store) ReconcileStartup(ctx context.Context, opts session.ReconcileOpts
 		// Sessions with a delivery are excluded too: the run is over, but the
 		// delivery resumes from its stored plan, and failing the session here
 		// would abandon output that is still on its way to the forge.
-		stateArgs = append(stateArgs, string(session.StatePending))
+		//
+		// A suspended interactive session is already where reconciliation
+		// would put it, so it is left alone rather than suspended again.
+		stateArgs = append(stateArgs, string(session.StatePending), string(session.StateSuspended))
 		stale, err := querySessions(ctx, tx,
 			`SELECT `+sessionColumns+` FROM sessions
 			  WHERE state NOT IN (`+placeholders+`, ?)
+			    AND NOT (interactive = 1 AND state = ?)
 			    AND id NOT IN (SELECT session_id FROM deliveries)
 			  ORDER BY id`,
 			stateArgs...)
@@ -653,6 +657,13 @@ func (s *Store) ReconcileStartup(ctx context.Context, opts session.ReconcileOpts
 
 		now := time.Now().UTC()
 		for _, sess := range stale {
+			if sess.Interactive {
+				if err := suspendInterrupted(ctx, tx, sess, opts, now); err != nil {
+					return err
+				}
+				result.Suspended = append(result.Suspended, sess.ID)
+				continue
+			}
 			requeue := sess.State.IsRestartable()
 			if requeue && opts.MaxAttempts > 0 && sess.Attempts >= opts.MaxAttempts {
 				requeue = false
@@ -685,6 +696,33 @@ func (s *Store) ReconcileStartup(ctx context.Context, opts session.ReconcileOpts
 		return session.ReconcileResult{}, fmt.Errorf("reconcile startup: %w", err)
 	}
 	return result, nil
+}
+
+// suspendInterrupted moves an interactive session a dead orchestrator left
+// behind to StateSuspended, in the caller's transaction. A turn that was open
+// is closed first, so the history says it did not finish.
+func suspendInterrupted(ctx context.Context, tx *sql.Tx, sess *session.Session, opts session.ReconcileOpts, now time.Time) error {
+	var lastTurn []byte
+	err := tx.QueryRowContext(ctx,
+		`SELECT payload FROM session_events WHERE session_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1`,
+		sess.ID, session.TurnEventKind).Scan(&lastTurn)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	kind, payload, open, err := session.InterruptedTurn(sess.ID, lastTurn, opts.SuspendMessage)
+	if err != nil {
+		return err
+	}
+	if open {
+		if _, err := appendEventTx(ctx, tx, sess.ID, kind, payload, now); err != nil {
+			return err
+		}
+	}
+	sess.State = session.StateSuspended
+	sess.Message = opts.SuspendMessage
+	sess.Error = ""
+	_, err = applyTransition(ctx, tx, sess, now)
+	return err
 }
 
 // querySessions runs a session-shaped SELECT to completion inside tx. Reading
@@ -727,20 +765,26 @@ func applyTransition(ctx context.Context, tx *sql.Tx, sess *session.Session, now
 	if err != nil {
 		return session.PersistedEvent{}, err
 	}
+	return appendEventTx(ctx, tx, sess.ID, kind, payload, now)
+}
+
+// appendEventTx appends one event to a session's log in the caller's
+// transaction, with the next seq.
+func appendEventTx(ctx context.Context, tx *sql.Tx, sessionID, kind string, payload []byte, now time.Time) (session.PersistedEvent, error) {
 	var seq int64
 	if err := tx.QueryRowContext(ctx,
 		`INSERT INTO session_events (session_id, seq, kind, payload, recorded_at)
 		 SELECT ?, COALESCE((SELECT MAX(seq) FROM session_events WHERE session_id = ?), 0) + 1, ?, ?, ?
 		 RETURNING seq`,
-		sess.ID, sess.ID, kind, payload, session.ToMicros(now)).Scan(&seq); err != nil {
+		sessionID, sessionID, kind, payload, session.ToMicros(now)).Scan(&seq); err != nil {
 		return session.PersistedEvent{}, err
 	}
 	return session.PersistedEvent{
-		SessionID:  sess.ID,
+		SessionID:  sessionID,
 		Seq:        seq,
 		Kind:       kind,
 		Payload:    payload,
-		RecordedAt: now,
+		RecordedAt: session.FromMicros(session.ToMicros(now)),
 	}, nil
 }
 
@@ -850,9 +894,11 @@ func (s *Store) PruneTerminalBefore(ctx context.Context, cutoff time.Time) (int,
 		// them, so content is never left behind with nothing to reach it.
 		if n > 0 {
 			if _, err := tx.ExecContext(ctx,
-				`DELETE FROM attachment_blobs WHERE sha256 NOT IN (
-				   SELECT json_extract(a.value, '$.sha256')
-				     FROM sessions, json_each(sessions.attachments_json) AS a)`); err != nil {
+				`DELETE FROM attachment_blobs
+				  WHERE sha256 NOT IN (
+				          SELECT json_extract(a.value, '$.sha256')
+				            FROM sessions, json_each(sessions.attachments_json) AS a)
+				    AND sha256 NOT IN (SELECT sha256 FROM message_attachments)`); err != nil {
 				return err
 			}
 		}
@@ -862,6 +908,180 @@ func (s *Store) PruneTerminalBefore(ctx context.Context, cutoff time.Time) (int,
 		return 0, fmt.Errorf("prune terminal: %w", err)
 	}
 	return int(n), nil
+}
+
+// AppendUserMessage writes the attachment content, claims the idempotency key
+// and appends the event in one transaction, so a message is never recorded
+// without its files and a key never claims an event that does not exist.
+func (s *Store) AppendUserMessage(ctx context.Context, msg session.MessageAppend) (session.PersistedEvent, bool, error) {
+	var (
+		event     session.PersistedEvent
+		duplicate bool
+	)
+	err := retryBusy(func() error {
+		event, duplicate = session.PersistedEvent{}, false
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if msg.IdempotencyKey != "" {
+			var seq int64
+			err := tx.QueryRowContext(ctx,
+				`SELECT seq FROM message_keys WHERE session_id = ? AND idempotency_key = ?`,
+				msg.SessionID, msg.IdempotencyKey).Scan(&seq)
+			switch {
+			case err == nil:
+				var recMicros int64
+				event = session.PersistedEvent{SessionID: msg.SessionID, Seq: seq}
+				if err := tx.QueryRowContext(ctx,
+					`SELECT kind, payload, recorded_at FROM session_events WHERE session_id = ? AND seq = ?`,
+					msg.SessionID, seq).Scan(&event.Kind, &event.Payload, &recMicros); err != nil {
+					return fmt.Errorf("read claimed message: %w", err)
+				}
+				event.RecordedAt = session.FromMicros(recMicros)
+				duplicate = true
+				return nil
+			case !errors.Is(err, sql.ErrNoRows):
+				return err
+			}
+		}
+
+		now := time.Now().UTC()
+		event, err = appendEventTx(ctx, tx, msg.SessionID, msg.Kind, msg.Payload, now)
+		if isForeignKeyViolation(err) {
+			return fmt.Errorf("session %q not found", msg.SessionID)
+		}
+		if err != nil {
+			return err
+		}
+		for _, a := range msg.Attachments {
+			data := a.Data
+			if data == nil {
+				data = []byte{}
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO attachment_blobs (sha256, data) VALUES (?, ?) ON CONFLICT (sha256) DO NOTHING`,
+				a.SHA256, data); err != nil {
+				return fmt.Errorf("insert attachment %q: %w", a.Name, err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO message_attachments (session_id, seq, sha256) VALUES (?, ?, ?)
+				 ON CONFLICT DO NOTHING`,
+				msg.SessionID, event.Seq, a.SHA256); err != nil {
+				return fmt.Errorf("reference attachment %q: %w", a.Name, err)
+			}
+		}
+		if msg.IdempotencyKey != "" {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO message_keys (session_id, idempotency_key, seq) VALUES (?, ?, ?)`,
+				msg.SessionID, msg.IdempotencyKey, event.Seq); err != nil {
+				return fmt.Errorf("claim message key: %w", err)
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return session.PersistedEvent{}, false, fmt.Errorf("append user message: %w", err)
+	}
+	return event, duplicate, nil
+}
+
+// PutTranscript stores the transcript of a session, replacing the one stored
+// before.
+func (s *Store) PutTranscript(ctx context.Context, sessionID string, data []byte) error {
+	if data == nil {
+		// The column is NOT NULL, and an empty transcript is still one.
+		data = []byte{}
+	}
+	err := retryBusy(func() error {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO session_transcripts (session_id, data, updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT (session_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+			sessionID, data, session.ToMicros(time.Now()))
+		return err
+	})
+	if isForeignKeyViolation(err) {
+		return fmt.Errorf("session %q not found", sessionID)
+	}
+	if err != nil {
+		return fmt.Errorf("put transcript: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetTranscript(ctx context.Context, sessionID string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx,
+		`SELECT data FROM session_transcripts WHERE session_id = ?`, sessionID).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, session.ErrTranscriptNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get transcript: %w", err)
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	return data, nil
+}
+
+// SaveSuspendInfo inserts or replaces the SuspendInfo of a session.
+// info.UpdatedAt is set to the stored value.
+func (s *Store) SaveSuspendInfo(ctx context.Context, info *session.SuspendInfo) error {
+	now := session.ToMicros(time.Now())
+	err := retryBusy(func() error {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO session_suspend
+			   (session_id, snapshot_dir, clone_path, base_commit, checkpoint_commit, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (session_id) DO UPDATE SET
+			   snapshot_dir = excluded.snapshot_dir,
+			   clone_path = excluded.clone_path,
+			   base_commit = excluded.base_commit,
+			   checkpoint_commit = excluded.checkpoint_commit,
+			   updated_at = excluded.updated_at`,
+			info.SessionID, info.SnapshotDir, info.ClonePath, info.BaseCommit,
+			info.CheckpointCommit, now)
+		return err
+	})
+	if isForeignKeyViolation(err) {
+		return fmt.Errorf("session %q not found", info.SessionID)
+	}
+	if err != nil {
+		return fmt.Errorf("save suspend info: %w", err)
+	}
+	info.UpdatedAt = session.FromMicros(now)
+	return nil
+}
+
+func (s *Store) GetSuspendInfo(ctx context.Context, sessionID string) (*session.SuspendInfo, error) {
+	info := &session.SuspendInfo{SessionID: sessionID}
+	var updated int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT snapshot_dir, clone_path, base_commit, checkpoint_commit, updated_at
+		   FROM session_suspend WHERE session_id = ?`, sessionID).
+		Scan(&info.SnapshotDir, &info.ClonePath, &info.BaseCommit, &info.CheckpointCommit, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, session.ErrSuspendInfoNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get suspend info: %w", err)
+	}
+	info.UpdatedAt = session.FromMicros(updated)
+	return info, nil
+}
+
+func (s *Store) DeleteSuspendInfo(ctx context.Context, sessionID string) error {
+	err := retryBusy(func() error {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM session_suspend WHERE session_id = ?`, sessionID)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("delete suspend info: %w", err)
+	}
+	return nil
 }
 
 // retryBusy retries fn while SQLite reports the database is busy/locked. With a

@@ -29,7 +29,17 @@ const (
 	kindAgentTurn       = "agent_turn"
 	kindAgentRetry      = "agent_retry"
 	kindSubAgent        = "sub_agent"
+	kindUserMessage     = "user_message"
+	kindInputRequested  = "input_requested"
+	kindTurn            = "turn"
+	kindLifecycle       = "lifecycle"
+	kindCheckpoint      = "checkpoint"
 )
+
+// TurnEventKind is the durable kind of a TurnEvent. Exported for stores that
+// look up the newest turn of a session in their own query; see
+// InterruptedTurn.
+const TurnEventKind = kindTurn
 
 // payloadCap bounds the serialized size of a single persisted event payload.
 // Live watchers still receive the full untruncated event; only the durable
@@ -87,6 +97,7 @@ type Row struct {
 	// PRWrittenJSON is the pull request text the session last wrote, as a JSON
 	// object, or "" when it wrote none.
 	PRWrittenJSON string
+	Interactive   bool
 }
 
 // SessionToRow converts a Session into its persisted Row form, marshalling the
@@ -150,6 +161,7 @@ func SessionToRow(s *Session) (Row, error) {
 		MetadataJSON:    metadataJSON,
 		AttachmentsJSON: attachmentsJSON,
 		PRWrittenJSON:   prWrittenJSON,
+		Interactive:     s.Interactive,
 	}, nil
 }
 
@@ -210,6 +222,7 @@ func RowToSession(r Row) (*Session, error) {
 		Attachments:     attachments,
 
 		PullRequestWritten: prWritten,
+		Interactive:        r.Interactive,
 	}, nil
 }
 
@@ -219,6 +232,43 @@ func RowToSession(r Row) (*Session, error) {
 func EncodeStateChange(s *Session) (kind string, payload []byte, err error) {
 	kind, payload, _, err = encodeEvent(StateChangeEvent{Session: s})
 	return kind, payload, err
+}
+
+// EncodeUserMessage returns the durable (kind, payload) for a user message.
+// The Manager uses it to build the MessageAppend it hands to the store.
+func EncodeUserMessage(e UserMessageEvent) (kind string, payload []byte, err error) {
+	kind, payload, _, err = encodeEvent(e)
+	return kind, payload, err
+}
+
+// InterruptedTurn closes a turn that a dead orchestrator left open. Given the
+// payload of the newest TurnEventKind event of a session (nil when it has
+// none), it reports whether that event opened a turn that never ended and, if
+// so, returns the durable (kind, payload) of the TurnEnded event that records
+// the turn as interrupted with reason as its error. Both stores call it from
+// ReconcileStartup, so they agree on what an open turn is.
+func InterruptedTurn(sessionID string, lastTurnPayload []byte, reason string) (kind string, payload []byte, ok bool, err error) {
+	if lastTurnPayload == nil {
+		return "", nil, false, nil
+	}
+	var last turnPayload
+	if err := json.Unmarshal(lastTurnPayload, &last); err != nil {
+		return "", nil, false, fmt.Errorf("decode turn event: %w", err)
+	}
+	if TurnPhase(last.Phase) != TurnStarted {
+		return "", nil, false, nil
+	}
+	kind, payload, _, err = encodeEvent(TurnEvent{
+		SessionID: sessionID,
+		Phase:     TurnEnded,
+		Turn:      last.Turn,
+		Outcome:   TurnOutcomeInterrupted,
+		Error:     reason,
+	})
+	if err != nil {
+		return "", nil, false, err
+	}
+	return kind, payload, true, nil
 }
 
 // ---- Event payloads ----
@@ -346,6 +396,47 @@ type vmInfoPayload struct {
 	MemAvailMB  int64  `json:"mem_avail_mb"`
 	DiskUsedMB  int64  `json:"disk_used_mb"`
 	DiskTotalMB int64  `json:"disk_total_mb"`
+}
+
+type userMessagePayload struct {
+	SessionID      string       `json:"session_id"`
+	Text           string       `json:"text"`
+	Attachments    []Attachment `json:"attachments,omitempty"`
+	KeyID          string       `json:"key_id,omitempty"`
+	IdempotencyKey string       `json:"idempotency_key,omitempty"`
+	Truncated      bool         `json:"truncated,omitempty"`
+}
+
+type inputRequestedPayload struct {
+	SessionID string   `json:"session_id"`
+	Turn      int      `json:"turn"`
+	Question  string   `json:"question"`
+	Choices   []string `json:"choices,omitempty"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+type turnPayload struct {
+	SessionID string `json:"session_id"`
+	Phase     int    `json:"phase"`
+	Turn      int    `json:"turn"`
+	Outcome   int    `json:"outcome,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type lifecyclePayload struct {
+	SessionID  string `json:"session_id"`
+	Phase      int    `json:"phase"`
+	Method     int    `json:"method"`
+	DurationMs int64  `json:"duration_ms"`
+	Reason     string `json:"reason,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type checkpointPayload struct {
+	SessionID    string `json:"session_id"`
+	Turn         int    `json:"turn"`
+	Commit       string `json:"commit"`
+	ChangedFiles int    `json:"changed_files"`
 }
 
 // encodeEvent maps a session Event to its durable (kind, payload). The boolean
@@ -494,6 +585,67 @@ func encodeEvent(e Event) (kind string, payload []byte, durable bool, err error)
 		}
 		b, err := json.Marshal(p)
 		return kindVMInfo, b, true, err
+	case UserMessageEvent:
+		p := userMessagePayload{
+			SessionID:      ev.SessionID,
+			Text:           ev.Text,
+			Attachments:    describeAttachments(ev.Attachments),
+			KeyID:          ev.KeyID,
+			IdempotencyKey: ev.IdempotencyKey,
+		}
+		b, err := marshalCapped(&p, func(remaining int) {
+			p.Text = trimField(p.Text, remaining)
+			p.Truncated = true
+		})
+		return kindUserMessage, b, true, err
+	case InputRequestedEvent:
+		p := inputRequestedPayload{
+			SessionID: ev.SessionID,
+			Turn:      ev.Turn,
+			Question:  ev.Question,
+			Choices:   ev.Choices,
+		}
+		b, err := marshalCapped(&p, func(remaining int) {
+			// The choices are short labels; the question is the agent's own
+			// text and can grow without bound.
+			p.Question = trimField(p.Question, remaining)
+			p.Truncated = true
+		})
+		return kindInputRequested, b, true, err
+	case TurnEvent:
+		p := turnPayload{
+			SessionID: ev.SessionID,
+			Phase:     int(ev.Phase),
+			Turn:      ev.Turn,
+			Outcome:   int(ev.Outcome),
+			Error:     ev.Error,
+		}
+		b, err := marshalCapped(&p, func(remaining int) {
+			p.Error = trimField(p.Error, remaining)
+		})
+		return kindTurn, b, true, err
+	case LifecycleEvent:
+		p := lifecyclePayload{
+			SessionID:  ev.SessionID,
+			Phase:      int(ev.Phase),
+			Method:     int(ev.Method),
+			DurationMs: ev.Duration.Milliseconds(),
+			Reason:     ev.Reason,
+			Error:      ev.Error,
+		}
+		b, err := marshalCapped(&p, func(remaining int) {
+			p.Error = trimField(p.Error, remaining)
+		})
+		return kindLifecycle, b, true, err
+	case CheckpointEvent:
+		p := checkpointPayload{
+			SessionID:    ev.SessionID,
+			Turn:         ev.Turn,
+			Commit:       ev.Commit,
+			ChangedFiles: ev.ChangedFiles,
+		}
+		b, err := json.Marshal(p)
+		return kindCheckpoint, b, true, err
 	default:
 		return "", nil, false, nil
 	}
@@ -620,6 +772,65 @@ func decodeEvent(kind string, payload []byte) (Event, error) {
 			DiskUsedMB:  p.DiskUsedMB,
 			DiskTotalMB: p.DiskTotalMB,
 		}, nil
+	case kindUserMessage:
+		var p userMessagePayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return nil, err
+		}
+		return UserMessageEvent{
+			SessionID:      p.SessionID,
+			Text:           p.Text,
+			Attachments:    p.Attachments,
+			KeyID:          p.KeyID,
+			IdempotencyKey: p.IdempotencyKey,
+		}, nil
+	case kindInputRequested:
+		var p inputRequestedPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return nil, err
+		}
+		return InputRequestedEvent{
+			SessionID: p.SessionID,
+			Turn:      p.Turn,
+			Question:  p.Question,
+			Choices:   p.Choices,
+		}, nil
+	case kindTurn:
+		var p turnPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return nil, err
+		}
+		return TurnEvent{
+			SessionID: p.SessionID,
+			Phase:     TurnPhase(p.Phase),
+			Turn:      p.Turn,
+			Outcome:   TurnOutcome(p.Outcome),
+			Error:     p.Error,
+		}, nil
+	case kindLifecycle:
+		var p lifecyclePayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return nil, err
+		}
+		return LifecycleEvent{
+			SessionID: p.SessionID,
+			Phase:     LifecyclePhase(p.Phase),
+			Method:    LifecycleMethod(p.Method),
+			Duration:  time.Duration(p.DurationMs) * time.Millisecond,
+			Reason:    p.Reason,
+			Error:     p.Error,
+		}, nil
+	case kindCheckpoint:
+		var p checkpointPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return nil, err
+		}
+		return CheckpointEvent{
+			SessionID:    p.SessionID,
+			Turn:         p.Turn,
+			Commit:       p.Commit,
+			ChangedFiles: p.ChangedFiles,
+		}, nil
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", kind)
 	}
@@ -668,6 +879,14 @@ func trimmableLen(v any) int {
 		return len(p.Error)
 	case *stepResultPayload:
 		return len(p.Stdout) + len(p.Stderr)
+	case *userMessagePayload:
+		return len(p.Text)
+	case *inputRequestedPayload:
+		return len(p.Question)
+	case *turnPayload:
+		return len(p.Error)
+	case *lifecyclePayload:
+		return len(p.Error)
 	default:
 		return 0
 	}

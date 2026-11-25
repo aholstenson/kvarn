@@ -392,5 +392,131 @@ var _ = Describe("Manager", func() {
 				}
 			}
 		})
+
+		It("stays attached to an interactive session across suspend and resume", func() {
+			sess, err := mgr.Create(ctx, session.CreateParams{
+				ProjectName: "proj", Prompt: "p", Mode: "auto", Interactive: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sess.Interactive).To(BeTrue())
+
+			watchCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ch, err := mgr.Watch(watchCtx, sess.ID, 0)
+			Expect(err).NotTo(HaveOccurred())
+
+			for _, st := range []session.State{
+				session.StateRunning, session.StateAwaitingInput, session.StateSuspending,
+				session.StateSuspended, session.StateResuming, session.StateAwaitingInput,
+			} {
+				Expect(mgr.UpdateState(ctx, sess.ID, st, "")).To(Succeed())
+			}
+			Expect(mgr.EmitEvent(ctx, sess.ID, session.LifecycleEvent{
+				SessionID: sess.ID, Phase: session.LifecycleResumed, Method: session.LifecycleMemorySnapshot,
+			})).To(Succeed())
+
+			// All seven events arrive and the channel stays open.
+			var got []session.WatchEvent
+			Eventually(func() int {
+				for {
+					select {
+					case we, ok := <-ch:
+						Expect(ok).To(BeTrue(), "the watch must not close on a non-terminal state")
+						got = append(got, we)
+					default:
+						return len(got)
+					}
+				}
+			}, 2*time.Second).Should(Equal(7))
+			Consistently(ch, 100*time.Millisecond).ShouldNot(BeClosed())
+
+			Expect(mgr.UpdateState(ctx, sess.ID, session.StateCompleted, "closed")).To(Succeed())
+			_, closed := drainClosed(ch, 2*time.Second)
+			Expect(closed).To(BeTrue())
+		})
+	})
+
+	Describe("AddUserMessage", func() {
+		It("records, stores attachments, broadcasts, and deduplicates by key", func() {
+			sess, err := mgr.Create(ctx, session.CreateParams{
+				ProjectName: "proj", Prompt: "p", Mode: "auto", Interactive: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			watchCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ch, err := mgr.Watch(watchCtx, sess.ID, 0)
+			Expect(err).NotTo(HaveOccurred())
+
+			msg := session.UserMessage{
+				Text:           "add a test",
+				Attachments:    []attachment.File{{Name: "spec.txt", MediaType: "text/plain", Data: []byte("spec")}},
+				KeyID:          "key-1",
+				IdempotencyKey: "m1",
+			}
+			seq, dup, err := mgr.AddUserMessage(ctx, sess.ID, msg)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dup).To(BeFalse())
+			Expect(seq).To(Equal(int64(1)))
+
+			var we session.WatchEvent
+			Eventually(ch).Should(Receive(&we))
+			Expect(we.Seq).To(Equal(int64(1)))
+			ev, ok := we.Event.(session.UserMessageEvent)
+			Expect(ok).To(BeTrue())
+			Expect(ev.Text).To(Equal("add a test"))
+			Expect(ev.KeyID).To(Equal("key-1"))
+			Expect(ev.IdempotencyKey).To(Equal("m1"))
+			Expect(ev.Attachments).To(HaveLen(1))
+			Expect(ev.Attachments[0].Data).To(BeNil(), "watchers get descriptions, not content")
+			Expect(ev.Attachments[0].Size).To(Equal(int64(4)))
+
+			data, err := mgr.AttachmentData(ctx, ev.Attachments[0].SHA256)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(data)).To(Equal("spec"))
+
+			seq, dup, err = mgr.AddUserMessage(ctx, sess.ID, msg)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dup).To(BeTrue())
+			Expect(seq).To(Equal(int64(1)))
+			Consistently(ch, 100*time.Millisecond).ShouldNot(Receive())
+
+			history, err := mgr.ListEvents(ctx, sess.ID, 0, 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(history).To(HaveLen(1))
+			Expect(history[0].Event.(session.UserMessageEvent).Attachments[0].Name).To(Equal("spec.txt"))
+		})
+	})
+
+	It("stores the transcript and suspend info through the manager", func() {
+		sess, err := mgr.Create(ctx, session.CreateParams{ProjectName: "proj", Prompt: "p", Mode: "auto", Interactive: true})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(mgr.PutTranscript(ctx, sess.ID, []byte(`[]`))).To(Succeed())
+		got, err := mgr.GetTranscript(ctx, sess.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(got)).To(Equal(`[]`))
+
+		Expect(mgr.SaveSuspendInfo(ctx, &session.SuspendInfo{SessionID: sess.ID, CheckpointCommit: "c1"})).To(Succeed())
+		info, err := mgr.GetSuspendInfo(ctx, sess.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.CheckpointCommit).To(Equal("c1"))
+		Expect(mgr.DeleteSuspendInfo(ctx, sess.ID)).To(Succeed())
+		_, err = mgr.GetSuspendInfo(ctx, sess.ID)
+		Expect(err).To(MatchError(session.ErrSuspendInfoNotFound))
+	})
+
+	It("knows the interactive states and keeps them out of the terminal and restartable sets", func() {
+		for _, st := range []session.State{
+			session.StateAwaitingInput, session.StateSuspending,
+			session.StateSuspended, session.StateResuming,
+		} {
+			parsed, err := session.ParseState(string(st))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(parsed).To(Equal(st))
+			Expect(session.States()).To(ContainElement(st))
+			Expect(st.IsTerminal()).To(BeFalse())
+			Expect(st.IsRestartable()).To(BeFalse())
+		}
 	})
 })

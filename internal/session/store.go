@@ -17,6 +17,14 @@ var ErrIdempotencyConflict = errors.New("idempotency key already used")
 // session refers to.
 var ErrAttachmentNotFound = errors.New("attachment not found")
 
+// ErrTranscriptNotFound is returned by GetTranscript for a session that has
+// no stored transcript.
+var ErrTranscriptNotFound = errors.New("transcript not found")
+
+// ErrSuspendInfoNotFound is returned by GetSuspendInfo for a session that has
+// no stored SuspendInfo.
+var ErrSuspendInfoNotFound = errors.New("suspend info not found")
+
 // PersistedEvent is one durable entry in a session's monotonic event log.
 type PersistedEvent struct {
 	SessionID  string
@@ -131,6 +139,9 @@ type ReconcileOpts struct {
 	// FailError on those failed outright.
 	RequeueMessage string
 	FailError      string
+	// SuspendMessage is recorded on interactive sessions moved to
+	// StateSuspended.
+	SuspendMessage string
 }
 
 // ReconcileResult reports what startup reconciliation did, split by outcome so
@@ -139,6 +150,23 @@ type ReconcileOpts struct {
 type ReconcileResult struct {
 	Requeued []string
 	Failed   []string
+	// Suspended are the interactive sessions moved to StateSuspended.
+	Suspended []string
+}
+
+// MessageAppend is one user message for Store.AppendUserMessage: the encoded
+// event plus what the store must keep beside it.
+type MessageAppend struct {
+	SessionID string
+	// IdempotencyKey claims the message within its session. Empty claims
+	// nothing.
+	IdempotencyKey string
+	// Attachments carry their content in Data. The store writes the content
+	// in the same transaction as the event, keyed by digest, and keeps it
+	// until the session is pruned.
+	Attachments []Attachment
+	Kind        string
+	Payload     []byte
 }
 
 // Store is the pure-persistence layer beneath the session Manager: durable
@@ -216,6 +244,15 @@ type Store interface {
 	// left alone — they never left the backlog — and so are sessions with a
 	// Delivery, which resume their delivery instead. Called once at startup,
 	// since the VMs these sessions referenced are gone either way.
+	//
+	// An interactive session is neither requeued nor failed: whatever
+	// non-terminal state it was in, it moves to StateSuspended with
+	// opts.SuspendMessage, because its transcript and checkpoint commits
+	// survive the VM and a resume continues from them. Its attempt count is
+	// not changed. When its newest turn event is a TurnStarted with no
+	// TurnEnded, the turn is closed first with a TurnEnded event whose outcome
+	// is TurnOutcomeInterrupted, so a reader of the history and the resume
+	// both see that the turn did not finish.
 	ReconcileStartup(ctx context.Context, opts ReconcileOpts) (ReconcileResult, error)
 
 	// SaveDelivery inserts the delivery for d.SessionID, or replaces the one
@@ -228,10 +265,34 @@ type Store interface {
 	// does not exist is not an error. Pruning a session removes its delivery
 	// with it.
 	DeleteDelivery(ctx context.Context, sessionID string) error
+	// AppendUserMessage appends a user_message event and stores the content of
+	// its attachments, in one transaction. When the session already holds a
+	// message with the same non-empty idempotency key, it writes nothing and
+	// returns the earlier event with true.
+	AppendUserMessage(ctx context.Context, msg MessageAppend) (PersistedEvent, bool, error)
+
+	// PutTranscript stores the agent transcript of a session, replacing the
+	// one stored before. The data is opaque to the store and can be several
+	// megabytes, which is why it is kept apart from the event log and its
+	// payload cap. It returns an error when the session does not exist.
+	PutTranscript(ctx context.Context, sessionID string, data []byte) error
+	// GetTranscript returns the stored transcript, or ErrTranscriptNotFound.
+	GetTranscript(ctx context.Context, sessionID string) ([]byte, error)
+
+	// SaveSuspendInfo inserts the record for info.SessionID, or replaces the
+	// one stored before. It returns an error when the session does not exist.
+	// UpdatedAt is set on every save.
+	SaveSuspendInfo(ctx context.Context, info *SuspendInfo) error
+	// GetSuspendInfo returns the stored record, or ErrSuspendInfoNotFound.
+	GetSuspendInfo(ctx context.Context, sessionID string) (*SuspendInfo, error)
+	// DeleteSuspendInfo removes the record for a session. Removing one that
+	// does not exist is not an error.
+	DeleteSuspendInfo(ctx context.Context, sessionID string) error
+
 	// PruneTerminalBefore deletes terminal sessions whose created_at is before
-	// cutoff; their events cascade. Attachment content that no remaining
-	// session refers to is deleted with them. Returns the number of sessions
-	// removed.
+	// cutoff; their events, transcript, SuspendInfo and message keys cascade.
+	// Attachment content that no remaining session or message refers to is
+	// deleted with them. Returns the number of sessions removed.
 	PruneTerminalBefore(ctx context.Context, cutoff time.Time) (int, error)
 
 	Close() error

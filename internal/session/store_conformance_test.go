@@ -1200,6 +1200,349 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 			})
 		})
 
+		Describe("interactive sessions", func() {
+			interactive := func(id string, state session.State) *session.Session {
+				s := makeSession(id, "p", state, base)
+				s.Interactive = true
+				return s
+			}
+			// appendTurn records a turn event the way the orchestrator does,
+			// through a Manager over the same store.
+			appendTurn := func(id string, ev session.TurnEvent) {
+				mgr := session.NewManager(store)
+				Expect(mgr.EmitEvent(ctx, id, ev)).To(Succeed())
+			}
+
+			It("round-trips the interactive marker and keeps it across updates", func() {
+				Expect(store.CreateSession(ctx, interactive("chat", session.StatePending))).To(Succeed())
+				Expect(store.CreateSession(ctx, makeSession("job", "p", session.StatePending, base))).To(Succeed())
+
+				got, err := store.GetSession(ctx, "chat")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got.Interactive).To(BeTrue())
+
+				got.Interactive = false
+				got.State = session.StateAwaitingInput
+				Expect(store.UpdateSession(ctx, got)).To(Succeed())
+				reread, err := store.GetSession(ctx, "chat")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reread.Interactive).To(BeTrue(), "set at creation and never rewritten")
+				Expect(reread.State).To(Equal(session.StateAwaitingInput))
+
+				job, err := store.GetSession(ctx, "job")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(job.Interactive).To(BeFalse())
+			})
+
+			It("lists the interactive states as active", func() {
+				for _, st := range []session.State{
+					session.StateAwaitingInput, session.StateSuspending,
+					session.StateSuspended, session.StateResuming,
+				} {
+					Expect(store.CreateSession(ctx, interactive(string(st), st))).To(Succeed())
+				}
+				Expect(store.CreateSession(ctx, interactive("closed", session.StateCompleted))).To(Succeed())
+
+				active, err := store.ListSessions(ctx, session.SessionFilter{ActiveOnly: true})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(idsOf(active)).To(ConsistOf("awaiting_input", "suspending", "suspended", "resuming"))
+
+				suspended, err := store.ListSessions(ctx, session.SessionFilter{
+					States: []session.State{session.StateSuspended},
+				})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(idsOf(suspended)).To(ConsistOf("suspended"))
+			})
+
+			Describe("ReconcileStartup", func() {
+				opts := session.ReconcileOpts{
+					RequeueMessage: "requeued",
+					FailError:      "orchestrator restarted",
+					SuspendMessage: "suspended after restart",
+				}
+
+				It("suspends an interactive session in any live state and leaves the others as before", func() {
+					for _, s := range []*session.Session{
+						interactive("chat-cloning", session.StateCloning),
+						interactive("chat-running", session.StateRunning),
+						interactive("chat-awaiting", session.StateAwaitingInput),
+						interactive("chat-suspending", session.StateSuspending),
+						interactive("chat-resuming", session.StateResuming),
+						interactive("chat-submitting", session.StateSubmitting),
+						makeSession("job-cloning", "p", session.StateCloning, base),
+						makeSession("job-running", "p", session.StateRunning, base),
+					} {
+						Expect(store.CreateSession(ctx, s)).To(Succeed())
+					}
+
+					res, err := store.ReconcileStartup(ctx, opts)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(res.Suspended).To(Equal([]string{
+						"chat-awaiting", "chat-cloning", "chat-resuming",
+						"chat-running", "chat-submitting", "chat-suspending",
+					}))
+					Expect(res.Requeued).To(ConsistOf("job-cloning"))
+					Expect(res.Failed).To(ConsistOf("job-running"))
+
+					for _, id := range res.Suspended {
+						got, err := store.GetSession(ctx, id)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(got.State).To(Equal(session.StateSuspended), id)
+						Expect(got.Message).To(Equal("suspended after restart"))
+						Expect(got.Error).To(BeEmpty())
+						Expect(got.Attempts).To(Equal(0), "a suspend is not a dispatch attempt")
+
+						evs, err := store.ListEvents(ctx, id, 0, 0)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(evs).To(HaveLen(1))
+						Expect(evs[0].Kind).To(Equal("state_change"))
+					}
+				})
+
+				It("closes an open turn as interrupted before the state change", func() {
+					Expect(store.CreateSession(ctx, interactive("chat", session.StateRunning))).To(Succeed())
+					appendTurn("chat", session.TurnEvent{SessionID: "chat", Phase: session.TurnStarted, Turn: 1})
+					appendTurn("chat", session.TurnEvent{
+						SessionID: "chat", Phase: session.TurnEnded, Turn: 1, Outcome: session.TurnOutcomeReply,
+					})
+					appendTurn("chat", session.TurnEvent{SessionID: "chat", Phase: session.TurnStarted, Turn: 2})
+
+					_, err := store.ReconcileStartup(ctx, opts)
+					Expect(err).NotTo(HaveOccurred())
+
+					mgr := session.NewManager(store)
+					evs, err := mgr.ListEvents(ctx, "chat", 3, 0)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(evs).To(HaveLen(2))
+					Expect(evs[0].Event).To(Equal(session.TurnEvent{
+						SessionID: "chat", Phase: session.TurnEnded, Turn: 2,
+						Outcome: session.TurnOutcomeInterrupted, Error: "suspended after restart",
+					}))
+					sc, ok := evs[1].Event.(session.StateChangeEvent)
+					Expect(ok).To(BeTrue())
+					Expect(sc.Session.State).To(Equal(session.StateSuspended))
+				})
+
+				It("adds no turn event when the newest turn has ended", func() {
+					Expect(store.CreateSession(ctx, interactive("chat", session.StateAwaitingInput))).To(Succeed())
+					appendTurn("chat", session.TurnEvent{SessionID: "chat", Phase: session.TurnStarted, Turn: 1})
+					appendTurn("chat", session.TurnEvent{
+						SessionID: "chat", Phase: session.TurnEnded, Turn: 1,
+						Outcome: session.TurnOutcomeInputRequested,
+					})
+
+					_, err := store.ReconcileStartup(ctx, opts)
+					Expect(err).NotTo(HaveOccurred())
+
+					evs, err := store.ListEvents(ctx, "chat", 2, 0)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(evs).To(HaveLen(1))
+					Expect(evs[0].Kind).To(Equal("state_change"))
+				})
+
+				It("leaves pending, suspended, terminal and delivering interactive sessions alone", func() {
+					for _, s := range []*session.Session{
+						interactive("chat-pending", session.StatePending),
+						interactive("chat-suspended", session.StateSuspended),
+						interactive("chat-closed", session.StateCompleted),
+						interactive("chat-delivering", session.StateSubmitting),
+					} {
+						Expect(store.CreateSession(ctx, s)).To(Succeed())
+					}
+					Expect(store.SaveDelivery(ctx, &session.Delivery{
+						SessionID: "chat-delivering", Plan: []byte(`{}`),
+						NextAttemptAt: base, Deadline: base.Add(time.Hour),
+					})).To(Succeed())
+
+					res, err := store.ReconcileStartup(ctx, opts)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(res.Suspended).To(BeEmpty())
+					Expect(res.Requeued).To(BeEmpty())
+					Expect(res.Failed).To(BeEmpty())
+
+					for _, id := range []string{"chat-pending", "chat-suspended", "chat-closed", "chat-delivering"} {
+						evs, err := store.ListEvents(ctx, id, 0, 0)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(evs).To(BeEmpty(), id)
+					}
+				})
+			})
+
+			Describe("transcripts", func() {
+				It("stores, replaces and reads back a large transcript", func() {
+					Expect(store.CreateSession(ctx, interactive("chat", session.StateRunning))).To(Succeed())
+
+					_, err := store.GetTranscript(ctx, "chat")
+					Expect(err).To(MatchError(session.ErrTranscriptNotFound))
+
+					big := make([]byte, 5<<20)
+					for i := range big {
+						big[i] = byte(i % 251)
+					}
+					Expect(store.PutTranscript(ctx, "chat", big)).To(Succeed())
+					got, err := store.GetTranscript(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got).To(Equal(big))
+
+					Expect(store.PutTranscript(ctx, "chat", []byte(`[{"role":"user"}]`))).To(Succeed())
+					got, err = store.GetTranscript(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(string(got)).To(Equal(`[{"role":"user"}]`))
+				})
+
+				It("refuses a transcript for a session that does not exist", func() {
+					Expect(store.PutTranscript(ctx, "ghost", []byte("x"))).To(HaveOccurred())
+				})
+			})
+
+			Describe("suspend info", func() {
+				It("saves, replaces, reads and deletes the record", func() {
+					Expect(store.CreateSession(ctx, interactive("chat", session.StateSuspended))).To(Succeed())
+
+					_, err := store.GetSuspendInfo(ctx, "chat")
+					Expect(err).To(MatchError(session.ErrSuspendInfoNotFound))
+
+					info := &session.SuspendInfo{
+						SessionID:        "chat",
+						SnapshotDir:      "/var/lib/kvarn/suspend/chat",
+						ClonePath:        "/var/lib/kvarn/sessions/chat",
+						BaseCommit:       "base000",
+						CheckpointCommit: "ckpt111",
+					}
+					Expect(store.SaveSuspendInfo(ctx, info)).To(Succeed())
+					Expect(info.UpdatedAt.IsZero()).To(BeFalse())
+
+					got, err := store.GetSuspendInfo(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(*got).To(Equal(*info))
+
+					// A cold-only suspend clears the snapshot directory.
+					info.SnapshotDir = ""
+					info.CheckpointCommit = "ckpt222"
+					Expect(store.SaveSuspendInfo(ctx, info)).To(Succeed())
+					got, err = store.GetSuspendInfo(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.SnapshotDir).To(BeEmpty())
+					Expect(got.CheckpointCommit).To(Equal("ckpt222"))
+					Expect(got.BaseCommit).To(Equal("base000"))
+
+					Expect(store.DeleteSuspendInfo(ctx, "chat")).To(Succeed())
+					Expect(store.DeleteSuspendInfo(ctx, "chat")).To(Succeed())
+					_, err = store.GetSuspendInfo(ctx, "chat")
+					Expect(err).To(MatchError(session.ErrSuspendInfoNotFound))
+				})
+
+				It("refuses a record for a session that does not exist", func() {
+					Expect(store.SaveSuspendInfo(ctx, &session.SuspendInfo{SessionID: "ghost"})).To(HaveOccurred())
+				})
+			})
+
+			Describe("user messages", func() {
+				message := func(id, key string, atts ...session.Attachment) session.MessageAppend {
+					return session.MessageAppend{
+						SessionID:      id,
+						IdempotencyKey: key,
+						Attachments:    atts,
+						Kind:           "user_message",
+						Payload:        []byte(fmt.Sprintf(`{"session_id":%q,"text":"m"}`, id)),
+					}
+				}
+
+				It("records a message once per idempotency key and session", func() {
+					Expect(store.CreateSession(ctx, interactive("a", session.StateAwaitingInput))).To(Succeed())
+					Expect(store.CreateSession(ctx, interactive("b", session.StateAwaitingInput))).To(Succeed())
+
+					first, dup, err := store.AppendUserMessage(ctx, message("a", "k1"))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(dup).To(BeFalse())
+					Expect(first.Seq).To(Equal(int64(1)))
+
+					again, dup, err := store.AppendUserMessage(ctx, message("a", "k1"))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(dup).To(BeTrue())
+					Expect(again.Seq).To(Equal(first.Seq))
+					Expect(again.Kind).To(Equal("user_message"))
+					Expect(again.Payload).To(Equal(first.Payload))
+
+					// The same key in another session is a different message.
+					other, dup, err := store.AppendUserMessage(ctx, message("b", "k1"))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(dup).To(BeFalse())
+					Expect(other.Seq).To(Equal(int64(1)))
+
+					// A message without a key claims nothing.
+					for range 2 {
+						_, dup, err := store.AppendUserMessage(ctx, message("a", ""))
+						Expect(err).NotTo(HaveOccurred())
+						Expect(dup).To(BeFalse())
+					}
+					max, err := store.MaxSeq(ctx, "a")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(max).To(Equal(int64(3)))
+				})
+
+				It("refuses a message for a session that does not exist", func() {
+					_, _, err := store.AppendUserMessage(ctx, message("ghost", "k"))
+					Expect(err).To(HaveOccurred())
+				})
+
+				It("keeps message attachments until the session is pruned", func() {
+					chat := interactive("chat", session.StateCompleted)
+					chat.CreatedAt = base.Add(-48 * time.Hour)
+					Expect(store.CreateSession(ctx, chat)).To(Succeed())
+					att := session.Attachment{Name: "log.txt", SHA256: "sha-log", Size: 3, Data: []byte("log")}
+					empty := session.Attachment{Name: "empty.txt", SHA256: "sha-empty", Data: nil}
+					_, _, err := store.AppendUserMessage(ctx, message("chat", "k", att, empty, att))
+					Expect(err).NotTo(HaveOccurred())
+
+					data, err := store.AttachmentData(ctx, "sha-log")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(string(data)).To(Equal("log"))
+					data, err = store.AttachmentData(ctx, "sha-empty")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(data).To(BeEmpty())
+
+					// Pruning an unrelated session keeps content a message
+					// still names.
+					other := makeSession("other", "p", session.StateCompleted, base.Add(-48*time.Hour))
+					other.Attachments = []session.Attachment{{Name: "x", SHA256: "sha-other", Data: []byte("x")}}
+					Expect(store.CreateSession(ctx, other)).To(Succeed())
+					Expect(store.PutTranscript(ctx, "chat", []byte("t"))).To(Succeed())
+					Expect(store.SaveSuspendInfo(ctx, &session.SuspendInfo{SessionID: "chat"})).To(Succeed())
+
+					n, err := store.PruneTerminalBefore(ctx, base.Add(-24*time.Hour))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(n).To(Equal(2))
+
+					for _, sha := range []string{"sha-log", "sha-empty", "sha-other"} {
+						_, err := store.AttachmentData(ctx, sha)
+						Expect(err).To(MatchError(session.ErrAttachmentNotFound), sha)
+					}
+					_, err = store.GetTranscript(ctx, "chat")
+					Expect(err).To(MatchError(session.ErrTranscriptNotFound))
+					_, err = store.GetSuspendInfo(ctx, "chat")
+					Expect(err).To(MatchError(session.ErrSuspendInfoNotFound))
+				})
+
+				It("keeps message attachments while their session lives", func() {
+					Expect(store.CreateSession(ctx, interactive("chat", session.StateAwaitingInput))).To(Succeed())
+					att := session.Attachment{Name: "log.txt", SHA256: "sha-log", Data: []byte("log")}
+					_, _, err := store.AppendUserMessage(ctx, message("chat", "", att))
+					Expect(err).NotTo(HaveOccurred())
+
+					old := makeSession("old", "p", session.StateCompleted, base.Add(-48*time.Hour))
+					Expect(store.CreateSession(ctx, old)).To(Succeed())
+					n, err := store.PruneTerminalBefore(ctx, base.Add(-24*time.Hour))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(n).To(Equal(1))
+
+					data, err := store.AttachmentData(ctx, "sha-log")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(string(data)).To(Equal("log"))
+				})
+			})
+		})
+
 		It("prunes only terminal sessions older than the cutoff and cascades events", func() {
 			oldDone := makeSession("oldDone", "p", session.StateCompleted, base.Add(-48*time.Hour))
 			newDone := makeSession("newDone", "p", session.StateCompleted, base)

@@ -24,15 +24,31 @@ type memStore struct {
 	// with times at microsecond precision, so the store reads back what the
 	// SQLite store does.
 	deliveries map[string]Delivery
+	// transcripts holds the agent transcript per session id.
+	transcripts map[string][]byte
+	// suspend holds one SuspendInfo per session id, at microsecond
+	// precision like the deliveries.
+	suspend map[string]SuspendInfo
+	// messageKeys maps a session id to the idempotency keys of its user
+	// messages and the seq of the event each one claimed.
+	messageKeys map[string]map[string]int64
+	// messageBlobs maps a session id to the digests of the attachments its
+	// user messages carried, so pruning keeps that content while the session
+	// exists.
+	messageBlobs map[string][]string
 }
 
 // newMemStore creates an empty in-memory store.
 func newMemStore() *memStore {
 	return &memStore{
-		sessions:   make(map[string]Row),
-		events:     make(map[string][]PersistedEvent),
-		blobs:      make(map[string][]byte),
-		deliveries: make(map[string]Delivery),
+		sessions:     make(map[string]Row),
+		events:       make(map[string][]PersistedEvent),
+		blobs:        make(map[string][]byte),
+		deliveries:   make(map[string]Delivery),
+		transcripts:  make(map[string][]byte),
+		suspend:      make(map[string]SuspendInfo),
+		messageKeys:  make(map[string]map[string]int64),
+		messageBlobs: make(map[string][]string),
 	}
 }
 
@@ -267,6 +283,100 @@ func (m *memStore) AppendEvent(_ context.Context, sessionID, kind string, payloa
 	return ev, nil
 }
 
+func (m *memStore) AppendUserMessage(_ context.Context, msg MessageAppend) (PersistedEvent, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[msg.SessionID]; !ok {
+		return PersistedEvent{}, false, fmt.Errorf("session %q not found", msg.SessionID)
+	}
+	if msg.IdempotencyKey != "" {
+		if seq, ok := m.messageKeys[msg.SessionID][msg.IdempotencyKey]; ok {
+			ev := m.events[msg.SessionID][seq-1]
+			ev.Payload = slices.Clone(ev.Payload)
+			return ev, true, nil
+		}
+	}
+	for _, a := range msg.Attachments {
+		if _, ok := m.blobs[a.SHA256]; !ok {
+			data := slices.Clone(a.Data)
+			if data == nil {
+				data = []byte{}
+			}
+			m.blobs[a.SHA256] = data
+		}
+		m.messageBlobs[msg.SessionID] = append(m.messageBlobs[msg.SessionID], a.SHA256)
+	}
+	ev := PersistedEvent{
+		SessionID:  msg.SessionID,
+		Seq:        int64(len(m.events[msg.SessionID])) + 1,
+		Kind:       msg.Kind,
+		Payload:    slices.Clone(msg.Payload),
+		RecordedAt: time.Now().UTC(),
+	}
+	m.events[msg.SessionID] = append(m.events[msg.SessionID], ev)
+	if msg.IdempotencyKey != "" {
+		if m.messageKeys[msg.SessionID] == nil {
+			m.messageKeys[msg.SessionID] = make(map[string]int64)
+		}
+		m.messageKeys[msg.SessionID][msg.IdempotencyKey] = ev.Seq
+	}
+	return ev, false, nil
+}
+
+func (m *memStore) PutTranscript(_ context.Context, sessionID string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[sessionID]; !ok {
+		return fmt.Errorf("session %q not found", sessionID)
+	}
+	stored := slices.Clone(data)
+	if stored == nil {
+		stored = []byte{}
+	}
+	m.transcripts[sessionID] = stored
+	return nil
+}
+
+func (m *memStore) GetTranscript(_ context.Context, sessionID string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	data, ok := m.transcripts[sessionID]
+	if !ok {
+		return nil, ErrTranscriptNotFound
+	}
+	return slices.Clone(data), nil
+}
+
+func (m *memStore) SaveSuspendInfo(_ context.Context, info *SuspendInfo) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[info.SessionID]; !ok {
+		return fmt.Errorf("session %q not found", info.SessionID)
+	}
+	stored := *info
+	stored.UpdatedAt = microsUTC(time.Now())
+	m.suspend[info.SessionID] = stored
+	info.UpdatedAt = stored.UpdatedAt
+	return nil
+}
+
+func (m *memStore) GetSuspendInfo(_ context.Context, sessionID string) (*SuspendInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, ok := m.suspend[sessionID]
+	if !ok {
+		return nil, ErrSuspendInfoNotFound
+	}
+	return &info, nil
+}
+
+func (m *memStore) DeleteSuspendInfo(_ context.Context, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.suspend, sessionID)
+	return nil
+}
+
 func (m *memStore) ListEvents(_ context.Context, sessionID string, afterSeq int64, limit int) ([]PersistedEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -432,6 +542,11 @@ func (m *memStore) ReconcileStartup(_ context.Context, opts ReconcileOpts) (Reco
 		if state.IsTerminal() || state == StatePending {
 			continue
 		}
+		// A suspended interactive session is already where reconciliation
+		// would put it.
+		if row.Interactive && state == StateSuspended {
+			continue
+		}
 		// A session with a delivery resumes its delivery instead.
 		if _, ok := m.deliveries[id]; ok {
 			continue
@@ -439,6 +554,13 @@ func (m *memStore) ReconcileStartup(_ context.Context, opts ReconcileOpts) (Reco
 		sess, err := RowToSession(row)
 		if err != nil {
 			return ReconcileResult{}, err
+		}
+		if sess.Interactive {
+			if err := m.suspendInterruptedLocked(sess, opts, now); err != nil {
+				return ReconcileResult{}, err
+			}
+			result.Suspended = append(result.Suspended, id)
+			continue
 		}
 		requeue := state.IsRestartable()
 		if requeue && opts.MaxAttempts > 0 && sess.Attempts >= opts.MaxAttempts {
@@ -465,7 +587,40 @@ func (m *memStore) ReconcileStartup(_ context.Context, opts ReconcileOpts) (Reco
 	}
 	sort.Strings(result.Requeued)
 	sort.Strings(result.Failed)
+	sort.Strings(result.Suspended)
 	return result, nil
+}
+
+// suspendInterruptedLocked moves an interactive session a dead orchestrator
+// left behind to StateSuspended, closing its open turn first. Caller holds
+// m.mu.
+func (m *memStore) suspendInterruptedLocked(sess *Session, opts ReconcileOpts, now time.Time) error {
+	var lastTurn []byte
+	evs := m.events[sess.ID]
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Kind == TurnEventKind {
+			lastTurn = evs[i].Payload
+			break
+		}
+	}
+	kind, payload, open, err := InterruptedTurn(sess.ID, lastTurn, opts.SuspendMessage)
+	if err != nil {
+		return err
+	}
+	if open {
+		m.events[sess.ID] = append(evs, PersistedEvent{
+			SessionID:  sess.ID,
+			Seq:        int64(len(evs)) + 1,
+			Kind:       kind,
+			Payload:    payload,
+			RecordedAt: now,
+		})
+	}
+	sess.State = StateSuspended
+	sess.Message = opts.SuspendMessage
+	sess.Error = ""
+	_, err = m.applyTransitionLocked(sess, now)
+	return err
 }
 
 // applyTransitionLocked persists an already-mutated session and appends the
@@ -569,6 +724,10 @@ func (m *memStore) PruneTerminalBefore(_ context.Context, cutoff time.Time) (int
 		delete(m.sessions, id)
 		delete(m.events, id)     // events cascade
 		delete(m.deliveries, id) // and so does the delivery
+		delete(m.transcripts, id)
+		delete(m.suspend, id)
+		delete(m.messageKeys, id)
+		delete(m.messageBlobs, id)
 		n++
 	}
 	if n > 0 {
@@ -579,7 +738,8 @@ func (m *memStore) PruneTerminalBefore(_ context.Context, cutoff time.Time) (int
 	return n, nil
 }
 
-// pruneBlobsLocked deletes attachment content no remaining session refers to.
+// pruneBlobsLocked deletes attachment content no remaining session or message
+// refers to.
 func (m *memStore) pruneBlobsLocked() error {
 	used := make(map[string]bool)
 	for _, row := range m.sessions {
@@ -589,6 +749,11 @@ func (m *memStore) pruneBlobsLocked() error {
 		}
 		for _, a := range sess.Attachments {
 			used[a.SHA256] = true
+		}
+	}
+	for _, shas := range m.messageBlobs {
+		for _, sha := range shas {
+			used[sha] = true
 		}
 	}
 	for sha := range m.blobs {
