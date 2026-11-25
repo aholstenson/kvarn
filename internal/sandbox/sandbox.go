@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -498,14 +499,9 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	}
 
 	// Resolve dependencies once and reuse for firewall hosts and installation.
-	var deps []project.ResolvedDep
-	if opts.Config != nil && len(opts.Config.Dependencies) > 0 {
-		var err error
-		deps, err = opts.Config.Dependencies.Resolve()
-		if err != nil {
-			return nil, fmt.Errorf("resolve dependencies: %w", err)
-		}
-		deps = pinNixpkgsRevs(ctx, deps, opts.NixpkgsRev)
+	deps, err := resolveDeps(ctx, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	aug := computeAugmentations(deps)
@@ -514,7 +510,6 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	// user config.
 	var cacheLayers []cache.Layer
 	if opts.CacheProvider != nil && opts.ProjectID != "" && opts.Config != nil {
-		var err error
 		cacheLayers, err = cache.DeriveLayers(
 			opts.SourceDir, deps, cacheToolLookup,
 			opts.Config.Cache, opts.ProjectID, opts.Namespace,
@@ -537,37 +532,7 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	// Build the egress proxy's allowlist before VM creation. The ports it opens
 	// decide which listeners the netstack binds, so it has to be complete
 	// before the VM exists rather than grown as the run goes on.
-	var rules []egressproxy.Rule
-	if opts.Config != nil {
-		rules = append(rules, egressRules(opts.Config.Network)...)
-		// A preview serves the application to people, so it reaches services
-		// that building the same branch never touches. Those hosts are open
-		// only here, which is what keeps a job's reach narrower than a
-		// preview's.
-		if opts.Preview {
-			rules = append(rules, egressRules(opts.Config.Preview.Network)...)
-		}
-	}
-	var allowedHosts []string
-	if len(deps) > 0 {
-		// Substituters Nix talks to for any flake evaluation.
-		allowedHosts = append(allowedHosts,
-			"github.com", "codeload.github.com",
-			"cache.nixos.org", "channels.nixos.org",
-		)
-		for _, d := range deps {
-			if d.Host != "" {
-				allowedHosts = append(allowedHosts, d.Host)
-			}
-		}
-	}
-	allowedHosts = append(allowedHosts, aug.Hosts...)
-	rules = append(rules, egressproxy.HostRules(allowedHosts)...)
-	createOpts.Network.AllowedHosts = append(createOpts.Network.AllowedHosts, rules...)
-	// Every alias goes to the VM's DNS forwarder, wildcard or not, so the two
-	// resolution paths in the guest agree on the names they both cover. Only
-	// the exact ones can also become /etc/hosts lines.
-	createOpts.Network.HostAliases = opts.hostAliases()
+	createOpts.Network = buildNetwork(opts, deps, aug)
 	createOpts.Network.OnEgressDenied = func(host string) {
 		sess.recordEgressDenied(host)
 		emit(opts, EgressDeniedEvent{Host: host})
@@ -758,4 +723,75 @@ func appendUnique(base []string, extra []string) []string {
 		}
 	}
 	return base
+}
+
+// resolveDeps resolves the dependencies the config declares, with nixpkgs
+// channels pinned to commits.
+func resolveDeps(ctx context.Context, opts Opts) ([]project.ResolvedDep, error) {
+	if opts.Config == nil || len(opts.Config.Dependencies) == 0 {
+		return nil, nil
+	}
+	deps, err := opts.Config.Dependencies.Resolve()
+	if err != nil {
+		return nil, fmt.Errorf("resolve dependencies: %w", err)
+	}
+	return pinNixpkgsRevs(ctx, deps, opts.NixpkgsRev), nil
+}
+
+// buildNetwork is the host side of the VM network for opts: the caller's
+// network configuration with the egress allowlist and the host aliases that
+// the project config and its dependencies need. It does not set
+// OnEgressDenied.
+func buildNetwork(opts Opts, deps []project.ResolvedDep, aug augmentations) vm.NetworkConfig {
+	network := opts.CreateOpts.Network
+	var rules []egressproxy.Rule
+	if opts.Config != nil {
+		rules = append(rules, egressRules(opts.Config.Network)...)
+		// A preview serves the application to people, so it reaches services
+		// that building the same branch never touches. Those hosts are open
+		// only here, which is what keeps a job's reach narrower than a
+		// preview's.
+		if opts.Preview {
+			rules = append(rules, egressRules(opts.Config.Preview.Network)...)
+		}
+	}
+	var allowedHosts []string
+	if len(deps) > 0 {
+		// Substituters Nix talks to for any flake evaluation.
+		allowedHosts = append(allowedHosts,
+			"github.com", "codeload.github.com",
+			"cache.nixos.org", "channels.nixos.org",
+		)
+		for _, d := range deps {
+			if d.Host != "" {
+				allowedHosts = append(allowedHosts, d.Host)
+			}
+		}
+	}
+	allowedHosts = append(allowedHosts, aug.Hosts...)
+	rules = append(rules, egressproxy.HostRules(allowedHosts)...)
+	network.AllowedHosts = append(slices.Clip(network.AllowedHosts), rules...)
+	// Every alias goes to the VM's DNS forwarder, wildcard or not, so the two
+	// resolution paths in the guest agree on the names they both cover. Only
+	// the exact ones can also become /etc/hosts lines.
+	network.HostAliases = opts.hostAliases()
+	return network
+}
+
+// ResumeNetwork builds the host side of the network again for a VM that Start
+// booted with opts and that a vm.Suspender now resumes. A resumed guest keeps
+// the allowlist, the aliases and the trust it booted with, so the host side
+// must be the same as at boot: it is built by the same code from the same
+// options. Egress denials go to opts.OnEvent only, because the session that
+// recorded them for its error messages may not exist in this process.
+func ResumeNetwork(ctx context.Context, opts Opts) (vm.NetworkConfig, error) {
+	deps, err := resolveDeps(ctx, opts)
+	if err != nil {
+		return vm.NetworkConfig{}, err
+	}
+	network := buildNetwork(opts, deps, computeAugmentations(deps))
+	network.OnEgressDenied = func(host string) {
+		emit(opts, EgressDeniedEvent{Host: host})
+	}
+	return network, nil
 }

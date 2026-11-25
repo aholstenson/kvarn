@@ -329,6 +329,17 @@ var _ = Describe("Session suspend and resume", func() {
 		Eventually(pending, "2s").Should(Receive(MatchError(sandbox.ErrRunnerDisconnected)))
 	})
 
+	It("does not destroy a VM the provider already destroyed in the suspend", func() {
+		_, err := sess.PrepareSuspend(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		suspend()
+		sess.VMGone()
+		Expect(sess.VM()).To(BeNil())
+
+		sess.Close()
+		Expect(provider.Destroyed()).To(BeEmpty())
+	})
+
 	It("is taken over by a new process through Reattach", func() {
 		state, err := sess.PrepareSuspend(ctx)
 		Expect(err).NotTo(HaveOccurred())

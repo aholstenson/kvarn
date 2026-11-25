@@ -204,6 +204,14 @@ func (l *vmLink) replace(instance *vm.VM, listener net.Listener) net.Listener {
 	return old
 }
 
+// forget drops the current VM without destroying it, and keeps the
+// listener, which a resume reads the runner's peer CID from.
+func (l *vmLink) forget() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.instance = nil
+}
+
 // destroy destroys the current VM.
 func (l *vmLink) destroy() {
 	instance, _ := l.current()

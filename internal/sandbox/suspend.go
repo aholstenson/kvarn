@@ -90,6 +90,15 @@ func (s *Session) PrepareSuspend(ctx context.Context) (*ResumeState, error) {
 	}, nil
 }
 
+// VMGone tells the session that the provider destroyed its VM while it saved
+// it to a snapshot. Close then does not try to destroy that VM again, and
+// AfterResume can still bring the session back on the resumed VM.
+func (s *Session) VMGone() {
+	if s.link != nil {
+		s.link.forget()
+	}
+}
+
 // CancelSuspend undoes PrepareSuspend when the VM was not suspended and still
 // runs. The commands that waited go on, and a disconnect is again reported at
 // once.

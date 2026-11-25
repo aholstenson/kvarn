@@ -1,11 +1,14 @@
 package sandbox
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 	"github.com/aholstenson/kvarn/internal/project"
+	"github.com/aholstenson/kvarn/internal/vm"
 )
 
 var _ = Describe("egress rules from a network block", func() {
@@ -74,5 +77,28 @@ var _ = Describe("host aliases for a preview", func() {
 			HostAliases: map[string]string{"tenant.example.local": "127.0.0.9"},
 		}
 		Expect(opts.hostAliases()).To(HaveKeyWithValue("tenant.example.local", "127.0.0.9"))
+	})
+})
+
+var _ = Describe("the network of a resumed VM", func() {
+	It("holds the caller's rules, the project's rules and the aliases", func() {
+		caller := egressproxy.Rule{Host: "operator.example.com", Ports: []uint16{443}}
+		opts := Opts{
+			CreateOpts: vm.CreateOpts{Network: vm.NetworkConfig{AllowedHosts: []egressproxy.Rule{caller}}},
+			Config: &project.Config{Network: project.Network{
+				AllowedHosts: []project.AllowedHost{{Host: "api.example.com"}},
+				HostAliases:  map[string]string{"dev.example.local": "127.0.0.1"},
+			}},
+		}
+
+		network, err := ResumeNetwork(context.Background(), opts)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(network.AllowedHosts).To(Equal([]egressproxy.Rule{
+			caller,
+			{Host: "api.example.com", Ports: []uint16{80, 443}},
+		}))
+		Expect(network.HostAliases).To(HaveKeyWithValue("dev.example.local", "127.0.0.1"))
+		Expect(network.OnEgressDenied).NotTo(BeNil())
+		Expect(opts.CreateOpts.Network.AllowedHosts).To(Equal([]egressproxy.Rule{caller}), "the caller's slice is not changed")
 	})
 })
