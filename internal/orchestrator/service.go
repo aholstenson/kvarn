@@ -478,6 +478,9 @@ type Service struct {
 	// restoreMu makes the restore of a session's run from the store happen
 	// once.
 	restoreMu sync.Mutex
+	// budgetMu orders the budget raises of interactive sessions with each
+	// other and with a run that reads the raised total as it starts.
+	budgetMu sync.Mutex
 	// pressure is what waits for capacity an idle session could give back.
 	pressure pressureState
 }

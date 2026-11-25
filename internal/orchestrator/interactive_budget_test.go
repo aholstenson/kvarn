@@ -25,13 +25,14 @@ var _ = Describe("RaiseSessionBudget", func() {
 		ctx                  context.Context
 		addr, token          string
 		chat, other, notChat string
+		mgr                  session.Manager
 	)
 
 	BeforeEach(func() {
 		ctx = context.Background()
 		keys := &memAPIKeyStore{keys: map[string]*apikey.APIKey{}}
 		token = addKey(keys, "scoped", "allowed-project")
-		mgr := session.NewManager(session.NewMemStore())
+		mgr = session.NewManager(session.NewMemStore())
 		create := func(project string, interactive bool) string {
 			s, err := mgr.Create(ctx, session.CreateParams{
 				ProjectName: project, Prompt: "p", Mode: "auto", Interactive: interactive,
@@ -60,8 +61,9 @@ var _ = Describe("RaiseSessionBudget", func() {
 		Expect(connect.CodeOf(raise(token, notChat))).To(Equal(connect.CodeFailedPrecondition))
 	})
 
-	It("answers an authorized call as not supported yet", func() {
-		Expect(connect.CodeOf(raise(token, chat))).To(Equal(connect.CodeUnimplemented))
+	It("refuses to raise a session that has finished", func() {
+		Expect(mgr.UpdateState(ctx, chat, session.StateCompleted, "done")).To(Succeed())
+		Expect(connect.CodeOf(raise(token, chat))).To(Equal(connect.CodeFailedPrecondition))
 	})
 })
 
@@ -248,5 +250,88 @@ var _ = Describe("Chat budgets", func() {
 		Eventually(func() string { return sessionOf(id).Message }, "10s").Should(ContainSubstring("RaiseSessionBudget"))
 		Expect(turns(id, session.TurnStarted)).To(HaveLen(2), "no turn starts over the session total")
 		Expect(sessionOf(id).State).To(Equal(session.StateAwaitingInput), "the session stays open")
+	})
+
+	raise := func(svc *orchestrator.Service, id string, maxUSD float64) (*v1.RaiseSessionBudgetResponse, error) {
+		return svc.RaiseSessionBudget(ctx, &v1.RaiseSessionBudgetRequest{SessionId: id, MaxUsd: maxUSD})
+	}
+	// spendPastTotal starts a session with a $5 total whose second turn
+	// spends $6.
+	spendPastTotal := func(svc *orchestrator.Service) string {
+		GinkgoHelper()
+		id := startIdle(svc)
+		send(svc, id, "do a lot")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(budgetEvents(id)).To(HaveLen(1))
+		return id
+	}
+
+	It("raises a spent budget so that the next message runs at once", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(5), MaxTurnCostUSD: usd(10)}
+		spendOn(6, 2)
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := spendPastTotal(svc)
+
+		resp, err := raise(svc, id, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.MaxUsd).To(Equal(10.0))
+		Expect(resp.CeilingUsd).To(Equal(20.0))
+		Expect(resp.SpentUsd).To(BeNumerically("~", 6, 0.01))
+
+		send(svc, id, "one more thing")
+		Eventually(turnsEnded(id), "20s").Should(Equal(3))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(turns(id, session.TurnEnded)[2].Outcome).To(Equal(session.TurnOutcomeReply))
+		Expect(sessionOf(id).BudgetMaxUSD).To(Equal(10.0))
+		Expect(budgetEvents(id)[1]).To(And(
+			HaveField("Kind", session.BudgetRaised),
+			HaveField("LimitUSD", 10.0),
+			HaveField("PreviousLimitUSD", 5.0),
+			HaveField("CeilingUSD", 20.0),
+		))
+	})
+
+	It("refuses a total above the ceiling or not above the spend, and allows a lower one", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(5), MaxTurnCostUSD: usd(10), MaxCostCeilingUSD: usd(12)}
+		spendOn(3, 2)
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		send(svc, id, "do some")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+
+		_, err := raise(svc, id, 13)
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
+		Expect(err.Error()).To(ContainSubstring("ceiling"))
+		_, err = raise(svc, id, 2.5)
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
+		_, err = raise(svc, id, 0)
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
+
+		resp, err := raise(svc, id, 4)
+		Expect(err).NotTo(HaveOccurred(), "a lower total above the spend is accepted")
+		Expect(resp.MaxUsd).To(Equal(4.0))
+	})
+
+	It("stores a raise for a suspended session and applies it on resume", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(5), MaxTurnCostUSD: usd(10)}
+		spendOn(6, 2)
+		first := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := spendPastTotal(first)
+		stop(first)
+		settlesAs(id, session.StateSuspended)
+
+		second := env.boot(orchestrator.InteractivePolicy{}, nil)
+		resp, err := raise(second, id, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.SpentUsd).To(BeNumerically("~", 6, 0.01))
+		Expect(sessionOf(id).BudgetMaxUSD).To(Equal(10.0))
+
+		env.chat.spend = nil
+		send(second, id, "one more thing")
+		Eventually(turnsEnded(id), "20s").Should(Equal(3))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(turns(id, session.TurnEnded)[2].Outcome).To(Equal(session.TurnOutcomeReply))
 	})
 })

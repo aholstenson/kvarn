@@ -315,9 +315,13 @@ func (r *interactiveRun) start() bool {
 	log.Info("interactive session started", "repo", spec.proj.RepoURL)
 	userDefaults := s.loadUserDefaults(r.ctx, log)
 	r.costLimits = limits.ResolveInteractive(spec.proj, userDefaults, modeName)
+	// The run is registered already, so a raise after this read reaches the
+	// run, and a raise before it is in the store.
+	s.budgetMu.Lock()
 	if sess, err := s.sessionMgr.Get(r.ctx, r.id); err == nil {
 		r.applyRaisedBudget(sess)
 	}
+	s.budgetMu.Unlock()
 
 	if err := os.RemoveAll(r.clonePath); err != nil {
 		return fail(fmt.Errorf("prepare the session directory: %w", err))
