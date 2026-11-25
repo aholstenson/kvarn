@@ -1,0 +1,429 @@
+package chat
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/gen/kvarn/v1/kvarnv1connect"
+	"github.com/aholstenson/kvarn/internal/cmd/client"
+	"github.com/aholstenson/kvarn/internal/session"
+)
+
+// view is the line-based chat with one interactive session. It prints the
+// session's events as they arrive and reads lines from the user: a plain line
+// is a message to the agent, a line that starts with "/" is a command.
+//
+// One goroutine owns all of its state and does all of its output. The event
+// stream and the input each feed it through a channel, so a line the user types
+// and an event that arrives at the same time cannot interleave mid-line.
+type view struct {
+	oc        kvarnv1connect.OrchestratorServiceClient
+	sessionID string
+	term      terminal
+	printer   *client.Printer
+
+	// from is the sequence to replay after; 0 shows the whole history.
+	from int64
+	// resume asks the orchestrator to resume a suspended session when the
+	// view opens, so the VM is live by the time the user has typed a message.
+	resume bool
+
+	backoff func(attempt int) time.Duration
+	newKey  func() string
+
+	// state is the session state as the event stream last reported it.
+	state string
+	// turnActive is true between the start and the end of a turn.
+	turnActive bool
+	// interruptSent is true when Ctrl-C has already asked to interrupt the
+	// current turn, so a second Ctrl-C detaches instead of asking again.
+	interruptSent bool
+	// choices are the suggested answers to the question the agent asked last.
+	// They are cleared when the next turn starts.
+	choices []string
+	// staged are files added with /attach, sent with the next message.
+	staged []*v1.Attachment
+	// confirmEnd holds the reason of an /end that waits for confirmation.
+	confirmEnd *string
+	// promptShown is true while the prompt is the last thing on the screen.
+	promptShown bool
+}
+
+func newView(oc kvarnv1connect.OrchestratorServiceClient, sessionID string, t terminal) *view {
+	return &view{
+		oc:        oc,
+		sessionID: sessionID,
+		term:      t,
+		printer:   client.NewPrinterTo(t.out, t.errOut),
+		backoff:   defaultBackoff,
+		newKey:    newIdempotencyKey,
+	}
+}
+
+// run shows the chat until the session finishes or the user detaches.
+// Detaching leaves the session as it is.
+func (v *view) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	if err := v.open(ctx); err != nil {
+		return err
+	}
+
+	events := make(chan followEvent, 256)
+	f := &follower{oc: v.oc, sessionID: v.sessionID, backoff: v.backoff}
+	go f.run(ctx, v.from, events)
+
+	fmt.Fprintf(v.term.out, "Chat with session %s. Type a message and press Enter; /help lists the commands.\n", v.sessionID)
+	fmt.Fprintln(v.term.out, "Ctrl-C interrupts a running turn. Ctrl-D or /quit detaches; the session stays open.")
+	v.showPrompt()
+
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return ctx.Err()
+			}
+			if ev.done {
+				v.clearPrompt()
+				if ev.err != nil {
+					return ev.err
+				}
+				fmt.Fprintf(v.term.out, "Session %s has finished.\n", v.sessionID)
+				return nil
+			}
+			v.handleEvent(ev)
+			// Draw the prompt only once a burst of events has been printed,
+			// so a replayed history does not redraw it for every line.
+			if len(events) > 0 {
+				continue
+			}
+		case line, ok := <-v.term.lines:
+			if !ok {
+				v.detach()
+				return nil
+			}
+			// The user pressed Enter, so the prompt line is used up.
+			v.promptShown = false
+			if v.handleLine(ctx, line) {
+				return nil
+			}
+		case <-v.term.signals:
+			if v.handleSignal(ctx) {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		v.showPrompt()
+	}
+}
+
+// open reads the session before the stream starts, so the view knows the
+// state even when the history no longer holds the event that set it.
+func (v *view) open(ctx context.Context) error {
+	callCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	sess, err := v.oc.GetSession(callCtx, &v1.GetSessionRequest{SessionId: v.sessionID})
+	if err != nil {
+		return fmt.Errorf("get session: %w", err)
+	}
+	v.state = sess.State
+	if !sess.Interactive {
+		fmt.Fprintf(v.term.errOut, "Session %s is not interactive: it does not take messages. Its events follow.\n", v.sessionID)
+	}
+	if v.resume && sess.Interactive && isSuspended(session.State(sess.State)) {
+		if _, err := v.oc.ResumeSession(callCtx, &v1.ResumeSessionRequest{SessionId: v.sessionID}); err != nil {
+			fmt.Fprintf(v.term.errOut, "Could not resume the session: %v\n", err)
+		}
+	}
+	return nil
+}
+
+func isSuspended(s session.State) bool {
+	return s == session.StateSuspended || s == session.StateSuspending
+}
+
+// handleEvent records what an event says about the session, then prints it.
+func (v *view) handleEvent(ev followEvent) {
+	v.clearPrompt()
+	if ev.notice != "" {
+		fmt.Fprintln(v.term.errOut, ev.notice)
+		return
+	}
+	switch e := ev.update.Event.(type) {
+	case *v1.SessionUpdate_StateChange:
+		v.state = e.StateChange.State
+	case *v1.SessionUpdate_Turn:
+		switch e.Turn.Phase {
+		case v1.TurnPhase_TURN_PHASE_STARTED:
+			v.turnActive = true
+			v.choices = nil
+		case v1.TurnPhase_TURN_PHASE_ENDED:
+			v.turnActive = false
+			v.interruptSent = false
+			// Every outcome leaves the session waiting. The state change
+			// that says so can come a moment later.
+			if session.State(v.state) == session.StateRunning {
+				v.state = string(session.StateAwaitingInput)
+			}
+		}
+	case *v1.SessionUpdate_InputRequested:
+		v.choices = e.InputRequested.Choices
+	}
+	v.printer.Print(ev.update)
+}
+
+// working reports whether the agent is busy with a turn. A message sent now
+// joins that turn, and Ctrl-C interrupts it.
+func (v *view) working() bool {
+	return v.turnActive || session.State(v.state) == session.StateRunning
+}
+
+// mode names what the session does now, for the prompt.
+func (v *view) mode() string {
+	switch {
+	case v.working():
+		return "working"
+	case session.State(v.state) == session.StateAwaitingInput:
+		if len(v.choices) > 0 {
+			return fmt.Sprintf("answer 1-%d", len(v.choices))
+		}
+		return "waiting"
+	case v.state == "":
+		return "connecting"
+	default:
+		return v.state
+	}
+}
+
+// showPrompt draws the prompt when a person types at a terminal. The mode in
+// front of it says whether the agent waits for the user or works on a turn.
+func (v *view) showPrompt() {
+	if !v.term.tty || v.promptShown {
+		return
+	}
+	if v.confirmEnd != nil {
+		fmt.Fprint(v.term.out, "End the session? Type yes to confirm: ")
+	} else {
+		fmt.Fprintf(v.term.out, "[%s] you> ", v.mode())
+	}
+	v.promptShown = true
+}
+
+// clearPrompt removes the prompt before other output takes its line.
+func (v *view) clearPrompt() {
+	if !v.promptShown {
+		return
+	}
+	fmt.Fprint(v.term.out, "\r\x1b[K")
+	v.promptShown = false
+}
+
+// handleLine acts on one line of input. It returns true when the user
+// detaches.
+func (v *view) handleLine(ctx context.Context, line string) bool {
+	if v.confirmEnd != nil {
+		reason := *v.confirmEnd
+		v.confirmEnd = nil
+		if answer := strings.ToLower(strings.TrimSpace(line)); answer == "yes" || answer == "y" {
+			v.end(ctx, reason)
+		} else {
+			fmt.Fprintln(v.term.out, "The session stays open.")
+		}
+		return false
+	}
+
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case trimmed == "":
+		return false
+	case strings.HasPrefix(trimmed, "//"):
+		// The escape for a message that starts with a slash.
+		v.send(ctx, trimmed[1:])
+		return false
+	case strings.HasPrefix(trimmed, "/"):
+		return v.command(ctx, trimmed)
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 && n <= len(v.choices) {
+		v.send(ctx, v.choices[n-1])
+		return false
+	}
+	v.send(ctx, line)
+	return false
+}
+
+// send sends one message with a key of its own. The retries inside sendMessage
+// reuse that key, so a message is never recorded twice.
+func (v *view) send(ctx context.Context, text string) {
+	req := &v1.SendMessageRequest{
+		SessionId:      v.sessionID,
+		Text:           text,
+		Attachments:    v.staged,
+		IdempotencyKey: v.newKey(),
+	}
+	resp, err := sendMessage(ctx, v.oc, req, v.backoff)
+	if err != nil {
+		fmt.Fprintf(v.term.errOut, "Message not sent: %v\n", err)
+		return
+	}
+	v.staged = nil
+	v.choices = nil
+	switch {
+	case resp.Duplicate:
+		fmt.Fprintln(v.term.out, "The session already has this message.")
+	case resp.Queued:
+		fmt.Fprintln(v.term.out, "Queued: the agent reads the message between two of its steps.")
+	}
+}
+
+const helpText = `Type a message and press Enter to send it to the agent. When the agent asks
+a question with numbered choices, type the number to answer with that choice.
+
+  /submit            Validate the work and open or update the pull request.
+  /interrupt         Stop the running turn. The session stays open.
+  /suspend           Save the VM to disk and give back its capacity now.
+  /resume            Get a live VM again for a suspended session.
+  /diff [MAX-BYTES]  Show the changes against the starting commit.
+  /attach [D=]PATH   Send a file with the next message (D: auto, vm, prompt, both).
+  /end [REASON]      End the session. Work since the last submit is discarded.
+  /quit              Detach. The session stays open (also Ctrl-D).
+  /help              Show this help.
+
+Start a line with // to send a message that starts with /.
+Ctrl-C interrupts a running turn; at the prompt it detaches.`
+
+// command runs one slash command. It returns true when the user detaches.
+func (v *view) command(ctx context.Context, line string) bool {
+	name, arg, _ := strings.Cut(line, " ")
+	arg = strings.TrimSpace(arg)
+
+	callCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	id := v.sessionID
+
+	switch name {
+	case "/help", "/?":
+		fmt.Fprintln(v.term.out, helpText)
+	case "/quit", "/exit", "/detach":
+		v.detach()
+		return true
+	case "/interrupt":
+		v.report("Interrupt", wrap(v.oc.InterruptSession(callCtx, &v1.InterruptSessionRequest{SessionId: id})))
+	case "/submit":
+		v.report("Submit", wrap(v.oc.SubmitSession(callCtx, &v1.SubmitSessionRequest{SessionId: id})))
+	case "/suspend":
+		v.report("Suspend", wrap(v.oc.SuspendSession(callCtx, &v1.SuspendSessionRequest{SessionId: id})))
+	case "/resume":
+		v.report("Resume", wrap(v.oc.ResumeSession(callCtx, &v1.ResumeSessionRequest{SessionId: id})))
+	case "/diff":
+		var maxBytes int64
+		if arg != "" {
+			n, err := strconv.ParseInt(arg, 10, 64)
+			if err != nil || n < 0 {
+				fmt.Fprintln(v.term.errOut, "Usage: /diff [MAX-BYTES]")
+				break
+			}
+			maxBytes = n
+		}
+		resp, err := v.oc.GetSessionDiff(callCtx, &v1.GetSessionDiffRequest{SessionId: id, MaxBytes: maxBytes})
+		if err != nil {
+			fmt.Fprintf(v.term.errOut, "Diff failed: %v\n", err)
+			break
+		}
+		printDiff(v.term.out, v.term.errOut, resp, false)
+	case "/attach":
+		v.attach(arg)
+	case "/end":
+		reason := arg
+		v.confirmEnd = &reason
+		fmt.Fprintln(v.term.out, "Ending the session discards the work done since the last submit.")
+		if !v.term.tty {
+			fmt.Fprintln(v.term.out, "Type yes to confirm.")
+		}
+	default:
+		fmt.Fprintf(v.term.errOut, "Unknown command %s. Type /help for the commands, or start the line with // to send it as a message.\n", name)
+	}
+	return false
+}
+
+// attach stages files for the next message, or lists the staged files when
+// arg is empty.
+func (v *view) attach(arg string) {
+	if arg == "" {
+		if len(v.staged) == 0 {
+			fmt.Fprintln(v.term.out, "No files wait for the next message.")
+		}
+		for _, a := range v.staged {
+			fmt.Fprintf(v.term.out, "Waits for the next message: %s (%d bytes)\n", a.Name, len(a.Data))
+		}
+		return
+	}
+	files, err := client.Attachments([]string{arg})
+	if err != nil {
+		fmt.Fprintf(v.term.errOut, "Attach failed: %v\n", err)
+		return
+	}
+	v.staged = append(v.staged, files...)
+	fmt.Fprintf(v.term.out, "%s goes with the next message.\n", files[0].Name)
+}
+
+func (v *view) end(ctx context.Context, reason string) {
+	callCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	v.report("End", wrap(v.oc.EndSession(callCtx, &v1.EndSessionRequest{SessionId: v.sessionID, Reason: reason})))
+}
+
+// handleSignal acts on Ctrl-C: the first one during a turn asks to interrupt
+// it, any other one detaches. It returns true when the user detaches.
+func (v *view) handleSignal(ctx context.Context) bool {
+	v.clearPrompt()
+	if !v.working() || v.interruptSent {
+		v.detach()
+		return true
+	}
+	v.interruptSent = true
+	callCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	if _, err := v.oc.InterruptSession(callCtx, &v1.InterruptSessionRequest{SessionId: v.sessionID}); err != nil {
+		fmt.Fprintf(v.term.errOut, "Interrupt failed: %v\n", err)
+	} else {
+		fmt.Fprintln(v.term.out, "Interrupting the turn. Press Ctrl-C again to detach.")
+	}
+	return false
+}
+
+func (v *view) detach() {
+	v.clearPrompt()
+	fmt.Fprintf(v.term.out, "Detached. The session stays open; return with: kvarn chat attach %s\n", v.sessionID)
+}
+
+// stateful is a response that says the state the session was in.
+type stateful interface {
+	GetPreviousState() string
+}
+
+// wrap turns a typed response and its error into one value for report.
+func wrap[T stateful](resp T, err error) func() (string, error) {
+	return func() (string, error) {
+		if err != nil {
+			return "", err
+		}
+		return resp.GetPreviousState(), nil
+	}
+}
+
+// report prints the result of a command. Its progress arrives on the event
+// stream, so a short confirmation is enough here.
+func (v *view) report(what string, result func() (string, error)) {
+	prev, err := result()
+	if err != nil {
+		fmt.Fprintf(v.term.errOut, "%s failed: %v\n", what, err)
+		return
+	}
+	fmt.Fprintf(v.term.out, "%s requested (the session was %s).\n", what, prev)
+}

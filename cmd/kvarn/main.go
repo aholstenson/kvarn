@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/aholstenson/kvarn/internal/buildinfo"
 	cachecmd "github.com/aholstenson/kvarn/internal/cmd/cache"
+	chatcmd "github.com/aholstenson/kvarn/internal/cmd/chat"
 	imagecmd "github.com/aholstenson/kvarn/internal/cmd/image"
 	imagecachecmd "github.com/aholstenson/kvarn/internal/cmd/imagecache"
 	jobscmd "github.com/aholstenson/kvarn/internal/cmd/jobs"
@@ -23,6 +24,7 @@ import (
 type CLI struct {
 	Orchestrator orchestrator.Cmd  `cmd:"" help:"Run the orchestrator."`
 	Jobs         jobscmd.Cmd       `cmd:"" help:"Start, list, inspect and manage jobs."`
+	Chat         chatcmd.Cmd       `cmd:"" help:"Chat with the agent in an interactive session."`
 	Queue        queuecmd.Cmd      `cmd:"" help:"Inspect the job queue."`
 	Preview      previewcmd.Cmd    `cmd:"" help:"Start, list and inspect preview environments."`
 	Modes        modescmd.Cmd      `cmd:"" help:"List the agent modes a job can run in."`
