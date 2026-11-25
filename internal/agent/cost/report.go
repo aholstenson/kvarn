@@ -7,6 +7,11 @@ import "errors"
 // errors.Is(ctx.Err()-cause, ErrBudgetExceeded).
 var ErrBudgetExceeded = errors.New("cost: budget exceeded")
 
+// ErrTurnBudgetExceeded is the cause a Tracker cancels with when one turn
+// window reaches its turn cap. It is distinct from ErrBudgetExceeded because
+// the session total is not spent: the next turn may run.
+var ErrTurnBudgetExceeded = errors.New("cost: turn budget exceeded")
+
 // Limit describes the cost budget for a job.
 //
 // MaxUSD is the hard cap. A non-positive value disables enforcement (no

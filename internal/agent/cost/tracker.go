@@ -11,25 +11,47 @@ import (
 // Tracker is the single source of truth for an in-flight job's LLM spend.
 // It wraps an llms-go MetricsRecorder that captures per-service token usage as
 // provider calls complete, and combines it with a PricingManager to translate
-// tokens into USD. Snapshot, OverBudget, RemainingBudget, ConsumeWarning and
-// CheckBudget are safe to call concurrently.
+// tokens into USD. Every method is safe to call concurrently.
+//
+// An interactive session also uses a turn window: BeginTurn and EndTurn
+// bracket one turn, and TrackerOpts.TurnMaxUSD caps the spend inside it. The
+// total keeps counting across turns; the turn cap only measures what was spent
+// since the window opened.
 type Tracker struct {
 	recorder *llms.DefaultMetricsRecorder
 	pricing  *llms.PricingManager
-	limit    Limit
 	cancel   context.CancelCauseFunc
 	// prior is the spend recorded before this tracker existed. It is added to
 	// every snapshot, so the budget covers the whole session and not only
 	// the calls of this process.
 	prior Report
 
-	mu             sync.Mutex
+	mu sync.Mutex
+	// limit is guarded by mu, because SetMaxUSD can change it while a turn
+	// runs.
+	limit          Limit
 	warnFired      bool
 	warnConsumed   bool
 	overFired      bool
 	onWarning      func(Report)
 	onOverBudget   func(Report)
 	lastWarnReport Report
+
+	turnMaxUSD    float64
+	onTurnOver    func(TurnReport)
+	turnActive    bool
+	turnStartUSD  float64
+	turnOverFired bool
+}
+
+// TurnReport is the spend of one turn window when its cap is reached.
+type TurnReport struct {
+	// Total is the snapshot of the whole session at that moment.
+	Total Report
+	// TurnUSD is what the turn spent since BeginTurn.
+	TurnUSD float64
+	// TurnMaxUSD is the turn cap.
+	TurnMaxUSD float64
 }
 
 // TrackerOpts configures a Tracker.
@@ -57,6 +79,14 @@ type TrackerOpts struct {
 	// but the agent still gets the warning note once. A prior spend at or
 	// above MaxUSD cancels at the first CheckBudget.
 	Prior Report
+	// TurnMaxUSD caps the spend of one turn window, between BeginTurn and
+	// EndTurn. When a turn reaches it, Cancel is called with
+	// ErrTurnBudgetExceeded. A non-positive value disables the turn cap.
+	// Outside a turn window nothing counts toward it.
+	TurnMaxUSD float64
+	// OnTurnOverBudget fires once per turn window, immediately before Cancel
+	// is called with ErrTurnBudgetExceeded. May be nil.
+	OnTurnOverBudget func(TurnReport)
 }
 
 // NewTracker builds a Tracker from the given options.
@@ -69,6 +99,8 @@ func NewTracker(opts TrackerOpts) *Tracker {
 		onWarning:    opts.OnWarning,
 		onOverBudget: opts.OnOverBudget,
 		prior:        cloneReport(opts.Prior),
+		turnMaxUSD:   opts.TurnMaxUSD,
+		onTurnOver:   opts.OnTurnOverBudget,
 	}
 	if l := opts.Limit; l.MaxUSD > 0 && l.WarnFraction > 0 && opts.Prior.TotalUSD >= l.MaxUSD*l.WarnFraction {
 		t.warnFired = true
@@ -94,8 +126,13 @@ func cloneReport(r Report) Report {
 // llms.WithMetrics so each provider call accrues to this tracker.
 func (t *Tracker) Recorder() llms.MetricsRecorder { return t.recorder }
 
-// Limit returns the configured budget. Useful for warning text and UI.
-func (t *Tracker) Limit() Limit { return t.limit }
+// Limit returns the configured budget. Useful for warning text and UI. After
+// SetMaxUSD it returns the new budget.
+func (t *Tracker) Limit() Limit {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.limit
+}
 
 // Snapshot returns the current totals across all models, computed from the
 // underlying recorder and the configured pricing manager.
@@ -161,27 +198,36 @@ func (t *Tracker) Snapshot() Report {
 // OverBudget reports whether the configured budget has been reached or
 // exceeded. Returns false when no limit is set.
 func (t *Tracker) OverBudget() bool {
-	if t.limit.MaxUSD <= 0 {
+	limit := t.Limit()
+	if limit.MaxUSD <= 0 {
 		return false
 	}
-	return t.Snapshot().TotalUSD >= t.limit.MaxUSD
+	return t.Snapshot().TotalUSD >= limit.MaxUSD
 }
 
 // RemainingBudget returns MaxUSD minus current spend. Negative when over
 // budget. Returns 0 when no limit is set.
 func (t *Tracker) RemainingBudget() float64 {
-	if t.limit.MaxUSD <= 0 {
+	limit := t.Limit()
+	if limit.MaxUSD <= 0 {
 		return 0
 	}
-	return t.limit.MaxUSD - t.Snapshot().TotalUSD
+	return limit.MaxUSD - t.Snapshot().TotalUSD
 }
 
 // CheckBudget recomputes the snapshot, fires the warning callback if the warn
 // threshold was just crossed, and triggers ctx cancellation when the hard
-// limit is reached. Both transitions only ever fire once. Safe to call from
-// any goroutine.
+// limit is reached. Both transitions only ever fire once, until SetMaxUSD
+// arms them again. Inside a turn window it also cancels with
+// ErrTurnBudgetExceeded when the turn reaches TurnMaxUSD, once per window.
+// When both caps are reached at once, only the session total is reported.
+// Safe to call from any goroutine.
 func (t *Tracker) CheckBudget() {
-	if t.limit.MaxUSD <= 0 {
+	t.mu.Lock()
+	limited := t.limit.MaxUSD > 0
+	turnLimited := t.turnActive && t.turnMaxUSD > 0 && !t.turnOverFired
+	t.mu.Unlock()
+	if !limited && !turnLimited {
 		return
 	}
 	report := t.Snapshot()
@@ -189,13 +235,22 @@ func (t *Tracker) CheckBudget() {
 	t.mu.Lock()
 	fireWarn := false
 	fireOver := false
+	fireTurn := false
+	var turn TurnReport
 
-	if !t.overFired && report.TotalUSD >= t.limit.MaxUSD {
+	if t.limit.MaxUSD > 0 && !t.overFired && report.TotalUSD >= t.limit.MaxUSD {
 		t.overFired = true
 		fireOver = true
 	}
+	if !fireOver && t.turnActive && t.turnMaxUSD > 0 && !t.turnOverFired {
+		if spent := report.TotalUSD - t.turnStartUSD; spent >= t.turnMaxUSD {
+			t.turnOverFired = true
+			fireTurn = true
+			turn = TurnReport{Total: report, TurnUSD: spent, TurnMaxUSD: t.turnMaxUSD}
+		}
+	}
 
-	if !t.warnFired && t.limit.WarnFraction > 0 {
+	if t.limit.MaxUSD > 0 && !t.warnFired && t.limit.WarnFraction > 0 {
 		threshold := t.limit.MaxUSD * t.limit.WarnFraction
 		if report.TotalUSD >= threshold {
 			t.warnFired = true
@@ -205,6 +260,7 @@ func (t *Tracker) CheckBudget() {
 	}
 	onWarning := t.onWarning
 	onOverBudget := t.onOverBudget
+	onTurnOver := t.onTurnOver
 	cancel := t.cancel
 	t.mu.Unlock()
 
@@ -219,6 +275,83 @@ func (t *Tracker) CheckBudget() {
 			cancel(ErrBudgetExceeded)
 		}
 	}
+	if fireTurn {
+		if onTurnOver != nil {
+			onTurnOver(turn)
+		}
+		if cancel != nil {
+			cancel(ErrTurnBudgetExceeded)
+		}
+	}
+}
+
+// BeginTurn opens a turn window: from now on, the spend since this call counts
+// toward TurnMaxUSD. It arms the turn cap again after an earlier turn reached
+// it. A window that is already open restarts from the current spend.
+func (t *Tracker) BeginTurn() {
+	total := t.Snapshot().TotalUSD
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.turnActive = true
+	t.turnStartUSD = total
+	t.turnOverFired = false
+}
+
+// EndTurn closes the turn window. Spend after it, such as the summary of a
+// submit, counts toward the session total only.
+func (t *Tracker) EndTurn() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.turnActive = false
+}
+
+// TurnSpent returns what the open turn window has spent, or 0 when no window
+// is open.
+func (t *Tracker) TurnSpent() float64 {
+	total := t.Snapshot().TotalUSD
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.turnActive {
+		return 0
+	}
+	return total - t.turnStartUSD
+}
+
+// SetMaxUSD replaces the session total, for a client that raises the budget
+// of an interactive session. It does not check the value against a ceiling;
+// limits.ValidateRaise does that before the call. It returns the new limit.
+//
+// The new total arms the caps again relative to itself:
+//
+//   - When the spend is below the new total, the over-budget transition can
+//     fire again, so the next turn may run until it reaches the new total.
+//   - When the spend is below the new warn threshold, the warning can fire
+//     again: OnWarning runs and the agent gets a new note when the spend
+//     crosses it.
+//   - When the spend is already at or above the new warn threshold, the
+//     warning counts as fired, as for a Prior spend: OnWarning does not run,
+//     but the agent gets one note with the new numbers.
+//
+// A non-positive value disables enforcement, as in Limit.
+func (t *Tracker) SetMaxUSD(maxUSD float64) Limit {
+	report := t.Snapshot()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.limit.MaxUSD = maxUSD
+	if maxUSD <= 0 || report.TotalUSD < maxUSD {
+		t.overFired = false
+	}
+	threshold := maxUSD * t.limit.WarnFraction
+	switch {
+	case maxUSD <= 0 || t.limit.WarnFraction <= 0:
+		t.warnFired, t.warnConsumed = false, false
+	case report.TotalUSD < threshold:
+		t.warnFired, t.warnConsumed = false, false
+	default:
+		t.warnFired, t.warnConsumed = true, false
+		t.lastWarnReport = report
+	}
+	return t.limit
 }
 
 // ConsumeWarning returns the budget-warning note exactly once, after the warn
