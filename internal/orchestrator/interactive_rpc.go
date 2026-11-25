@@ -136,7 +136,7 @@ func (s *Service) SendMessage(ctx context.Context, req *v1.SendMessageRequest) (
 	if duplicate {
 		return &v1.SendMessageResponse{Sequence: seq, Duplicate: true}, nil
 	}
-	queued, err := run.sendMessage(context.WithoutCancel(ctx), req.Text, files)
+	queued, err := run.sendMessage(context.WithoutCancel(ctx), seq, req.Text, files)
 	if err != nil {
 		return nil, connect.Errorf(connect.CodeUnavailable,
 			"session %s is closing; the message was recorded but will not be answered", sess.ID)

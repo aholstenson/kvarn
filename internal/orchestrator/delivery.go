@@ -46,6 +46,14 @@ type deliveryPlan struct {
 	// ClonePath is the durable host clone of an interactive session. A landed
 	// delivery records its commit there as the base of the next submit.
 	ClonePath string `json:"clone_path,omitempty"`
+	// RequestsThrough is the event sequence of the newest user message an
+	// interactive submit quotes, and WorklogEntries how many entries of the
+	// work log of the run RunToken names it carries. A landed delivery
+	// drops those from what the next submit quotes, and keeps what came in
+	// while it was under way.
+	RequestsThrough int64  `json:"requests_through,omitempty"`
+	WorklogEntries  int    `json:"worklog_entries,omitempty"`
+	RunToken        string `json:"run_token,omitempty"`
 
 	Push        *pushStep        `json:"push,omitempty"`
 	PullRequest *pullRequestStep `json:"pull_request,omitempty"`

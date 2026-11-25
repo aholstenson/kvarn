@@ -710,7 +710,7 @@ func (r *interactiveRun) sessionAttachments() ([]session.Attachment, error) {
 	for _, a := range r.spec.attachments {
 		add(a)
 	}
-	err := r.s.eachEvent(r.termCtx, r.id, func(e session.Event) {
+	err := r.s.eachEvent(r.termCtx, r.id, func(_ int64, e session.Event) {
 		if m, ok := e.(session.UserMessageEvent); ok {
 			for _, a := range m.Attachments {
 				add(a)
@@ -720,8 +720,9 @@ func (r *interactiveRun) sessionAttachments() ([]session.Attachment, error) {
 	return out, err
 }
 
-// eachEvent calls fn with every recorded event of a session, oldest first.
-func (s *Service) eachEvent(ctx context.Context, sessionID string, fn func(session.Event)) error {
+// eachEvent calls fn with every recorded event of a session and its
+// sequence, oldest first.
+func (s *Service) eachEvent(ctx context.Context, sessionID string, fn func(int64, session.Event)) error {
 	var after int64
 	for {
 		events, err := s.sessionMgr.ListEvents(ctx, sessionID, after, 500)
@@ -732,7 +733,7 @@ func (s *Service) eachEvent(ctx context.Context, sessionID string, fn func(sessi
 			return nil
 		}
 		for _, we := range events {
-			fn(we.Event)
+			fn(we.Seq, we.Event)
 			after = we.Seq
 		}
 	}
@@ -850,15 +851,15 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 	// next submit quotes are every message, unless the session has a pull
 	// request already: which of them it carries is not known here.
 	if sess.PRRef == "" {
-		r.requests = []string{r.spec.userPrompt}
+		r.requests = []chatRequest{{seq: 0, text: r.spec.userPrompt}}
 	}
-	err = s.eachEvent(ctx, r.id, func(e session.Event) {
+	err = s.eachEvent(ctx, r.id, func(seq int64, e session.Event) {
 		switch e := e.(type) {
 		case session.TurnEvent:
 			r.turn = max(r.turn, e.Turn)
 		case session.UserMessageEvent:
 			if sess.PRRef == "" {
-				r.requests = append(r.requests, e.Text)
+				r.requests = append(r.requests, chatRequest{seq: seq, text: e.Text})
 			}
 		}
 	})

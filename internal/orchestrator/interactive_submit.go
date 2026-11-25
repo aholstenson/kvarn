@@ -164,8 +164,15 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 	}
 	r.mu.Lock()
 	checkpoint := r.checkpoint
-	requests := strings.Join(r.requests, "\n\n")
+	texts := make([]string, len(r.requests))
+	var requestsThrough int64
+	for i, req := range r.requests {
+		texts[i] = req.text
+		requestsThrough = max(requestsThrough, req.seq)
+	}
 	r.mu.Unlock()
+	requests := strings.Join(texts, "\n\n")
+	worklog := r.worklog.snapshot()
 
 	if r.mode.WritesChanges() {
 		paths, err := gitscm.ChangedPaths(r.termCtx, r.clonePath, parent, checkpoint)
@@ -224,7 +231,7 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 		pr:          pr,
 		userPrompt:  requests,
 		metadata:    r.spec.metadata,
-		worklog:     r.worklog.snapshot(),
+		worklog:     worklog,
 		reviser:     reviser,
 		valResult:   outcome.result,
 		cost:        r.tracker.Snapshot(),
@@ -242,6 +249,9 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 	}
 	plan.Interactive = true
 	plan.ClonePath = r.clonePath
+	plan.RequestsThrough = requestsThrough
+	plan.WorklogEntries = len(worklog)
+	plan.RunToken = r.runToken
 
 	if plan.Push != nil {
 		// The squash commit comes back into the host clone now, before the
@@ -334,12 +344,21 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 	default:
 		msg = "Delivery failed: " + describeDeliveryError(deliverErr)
 	}
-	s.noteInteractive(plan.SessionID, msg, res == attemptDelivered)
+	var delivered *deliveredWork
+	if res == attemptDelivered {
+		delivered = &deliveredWork{
+			requestsThrough: plan.RequestsThrough,
+			worklogEntries:  plan.WorklogEntries,
+			runToken:        plan.RunToken,
+		}
+	}
+	s.noteInteractive(plan.SessionID, msg, delivered)
 }
 
 // noteInteractive changes the message an interactive session shows, without
-// changing its state.
-func (s *Service) noteInteractive(sessionID, msg string, delivered bool) {
+// changing its state. delivered, when set, is the work a landed delivery
+// carried.
+func (s *Service) noteInteractive(sessionID, msg string, delivered *deliveredWork) {
 	if r := s.interactiveRunFor(sessionID); r != nil {
 		if r.push(runCommand{kind: commandNote, text: msg, delivered: delivered}) == nil {
 			return

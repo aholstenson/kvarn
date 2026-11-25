@@ -102,12 +102,13 @@ func (w *worklogCollector) appendToolError(toolID, errLine string) {
 	w.mu.Unlock()
 }
 
-// reset drops every entry, for a log that starts again after its entries were
-// delivered.
-func (w *worklogCollector) reset() {
+// dropFirst drops the first n entries, for a log whose oldest entries were
+// delivered while newer ones came in.
+func (w *worklogCollector) dropFirst(n int) {
 	w.mu.Lock()
-	w.entries = nil
-	w.mu.Unlock()
+	defer w.mu.Unlock()
+	n = min(n, len(w.entries))
+	w.entries = append([]worklogEntry(nil), w.entries[n:]...)
 }
 
 func (w *worklogCollector) snapshot() []worklogEntry {

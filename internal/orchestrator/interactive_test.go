@@ -711,6 +711,40 @@ var _ = Describe("Interactive sessions", func() {
 			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring("turn2.txt"))
 		})
 
+		It("keeps a message sent while a delivery retries for the next submit", func() {
+			DeferCleanup(orchestrator.SetDeliveryBackoffForTest(time.Second))
+			boot()
+			forgeInst.commentErrs = []error{&forge.APIError{Op: "post comment", StatusCode: 502, Body: "bad gateway"}}
+			id := startIdle()
+			submit(id)
+			Eventually(func() string { return sessionOf(id).Message }, "20s").Should(ContainSubstring("retrying"))
+			send(id, "a later request", "")
+			comments := func() []string {
+				forgeInst.mu.Lock()
+				defer forgeInst.mu.Unlock()
+				return append([]string(nil), forgeInst.comments...)
+			}
+			Eventually(comments, "20s").Should(HaveLen(1))
+			Expect(comments()[0]).To(ContainSubstring("add a greeting"))
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			settlesAs(id, session.StateAwaitingInput)
+
+			branch := prBranch()
+			forgeInst.mu.Lock()
+			forgeInst.pullRequests["1"] = &forge.PullRequestDetails{
+				Ref: "1", State: "open", HeadBranch: branch, HeadSHA: branchCommits(branch)[0], BaseBranch: "main",
+				URL: "https://github.com/test/repo/pull/1",
+			}
+			forgeInst.mu.Unlock()
+			Eventually(func() error {
+				_, err := svc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+				return err
+			}, "10s", "50ms").Should(Succeed())
+			Eventually(comments, "20s").Should(HaveLen(2))
+			Expect(comments()[1]).To(ContainSubstring("a later request"))
+			Expect(comments()[1]).NotTo(ContainSubstring("add a greeting"), "the first submit carried the job prompt")
+		})
+
 		It("says so when there is nothing new to submit", func() {
 			boot()
 			id := startIdle()

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -144,8 +146,11 @@ type interactiveRun struct {
 	note string
 	// requests are the user's messages since the last submit, quoted in the
 	// comment the next submit posts.
-	requests []string
+	requests []chatRequest
 	worklog  *worklogCollector
+	// runToken tells the runs of one session apart, so a delivery knows
+	// whether the work log it quoted is this run's.
+	runToken string
 	// sawFinal records that the agent reported its reply itself during the
 	// current turn.
 	sawFinal atomic.Bool
@@ -173,6 +178,22 @@ type interactiveRun struct {
 
 	wake      chan struct{}
 	startedAt time.Time
+}
+
+// chatRequest is one message of the user, with the sequence of the event that
+// recorded it. The job prompt has sequence 0.
+type chatRequest struct {
+	seq  int64
+	text string
+}
+
+// deliveredWork is what a landed delivery carried: the requests through a
+// sequence and the first entries of a run's work log. The next submit quotes
+// only what came after.
+type deliveredWork struct {
+	requestsThrough int64
+	worklogEntries  int
+	runToken        string
 }
 
 // runActivity is what the run's loop is doing.
@@ -210,9 +231,9 @@ type runCommand struct {
 	// prepared is the message already planned and shipped into the guest, for
 	// a message that missed the turn it was meant for.
 	prepared *agent.UserMessage
-	// delivered marks a note about a delivery that landed: the work it
-	// carried is on the forge, so the next submit's comment starts afresh.
-	delivered bool
+	// delivered is set on a note about a delivery that landed: the work it
+	// carried is on the forge, so the next submit's comment leaves it out.
+	delivered *deliveredWork
 	// reason is why a suspend or a resume was asked for.
 	reason string
 	// done, when set, is closed after the loop has handled the command.
@@ -243,7 +264,7 @@ func (r *interactiveRun) idle() bool {
 // closed. rootCtx and cancelJob come from beginJob, like runJob's.
 func (s *Service) runInteractive(rootCtx context.Context, cancelJob context.CancelCauseFunc, spec jobSpec) {
 	r := s.newInteractiveRun(rootCtx, cancelJob, spec)
-	r.requests = []string{spec.userPrompt}
+	r.requests = []chatRequest{{seq: 0, text: spec.userPrompt}}
 	// The job prompt is the first turn. It is in the mailbox before the run
 	// is registered, so a message sent while the VM boots comes after it.
 	r.queue = []runCommand{{kind: commandMessage, first: true}}
@@ -272,6 +293,7 @@ func (s *Service) newInteractiveRun(rootCtx context.Context, cancelJob context.C
 		termCtx:   context.WithoutCancel(rootCtx),
 		log:       reqid.LoggerFrom(rootCtx).With("session_id", spec.sessionID, "project", spec.proj.Name, "interactive", true),
 		worklog:   &worklogCollector{},
+		runToken:  newRunToken(),
 		wake:      make(chan struct{}, 1),
 		startedAt: time.Now(),
 		clonePath: s.deliveries.interactiveDir(spec.sessionID),
@@ -644,9 +666,8 @@ func (r *interactiveRun) loop() {
 		case commandNote:
 			r.mu.Lock()
 			r.note = cmd.text
-			if cmd.delivered {
-				r.requests = nil
-				r.worklog.reset()
+			if cmd.delivered != nil {
+				r.forgetDelivered(cmd.delivered)
 			}
 			r.mu.Unlock()
 		}
@@ -657,6 +678,23 @@ func (r *interactiveRun) loop() {
 			return
 		}
 		r.settle()
+	}
+}
+
+// forgetDelivered drops the requests and work log entries a landed delivery
+// carried. Whatever came after it stays for the next submit. The work log is
+// only this run's: a run restored after a restart starts with an empty one.
+// The caller holds r.mu.
+func (r *interactiveRun) forgetDelivered(d *deliveredWork) {
+	kept := r.requests[:0]
+	for _, req := range r.requests {
+		if req.seq > d.requestsThrough {
+			kept = append(kept, req)
+		}
+	}
+	r.requests = kept
+	if d.runToken == r.runToken {
+		r.worklog.dropFirst(d.worklogEntries)
 	}
 }
 
@@ -1000,9 +1038,9 @@ func (r *interactiveRun) prepareMessage(ctx context.Context, conv agent.Interact
 // or it waits for the suspended session to resume. Otherwise the message
 // waits in the mailbox and starts a turn of its own. It fails when the run is
 // closing and the message cannot be handled.
-func (r *interactiveRun) sendMessage(ctx context.Context, text string, files []attachment.File) (bool, error) {
+func (r *interactiveRun) sendMessage(ctx context.Context, seq int64, text string, files []attachment.File) (bool, error) {
 	r.mu.Lock()
-	r.requests = append(r.requests, text)
+	r.requests = append(r.requests, chatRequest{seq: seq, text: text})
 	conv, sb, active, suspended := r.conv, r.sandbox, r.turnActive, r.suspended
 	r.mu.Unlock()
 
@@ -1179,6 +1217,13 @@ func (s *Service) removeInteractiveWork(ctx context.Context, sessionID, clonePat
 // outside work/ and pending/, so the delivery worker's sweep leaves it alone.
 func (w *deliveryWorker) interactiveDir(sessionID string) string {
 	return filepath.Join(w.dir, "interactive", sessionID)
+}
+
+// newRunToken returns a random token for one run.
+func newRunToken() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // gzipBytes compresses the conversation state, which is mostly JSON text.

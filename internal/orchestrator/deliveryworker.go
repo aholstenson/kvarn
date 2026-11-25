@@ -405,7 +405,7 @@ func (w *deliveryWorker) attempt(
 	if plan.Interactive {
 		// The session goes on while its delivery waits, so its state is the
 		// run's to set.
-		w.s.noteInteractive(plan.SessionID, msg, false)
+		w.s.noteInteractive(plan.SessionID, msg, nil)
 	} else {
 		_ = w.s.sessionMgr.UpdateState(context.Background(), plan.SessionID, session.StateSubmitting, msg)
 	}
