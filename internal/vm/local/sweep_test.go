@@ -61,6 +61,17 @@ var _ = Describe("sweepStaleVMFiles", func() {
 		}
 	})
 
+	It("leaves a snapshot directory in the temp directory alone", func() {
+		snap := filepath.Join(dir, "session-snapshot")
+		Expect(os.Mkdir(snap, 0o700)).To(Succeed())
+		disk := filepath.Join(snap, "disk.img")
+		Expect(os.WriteFile(disk, []byte("x"), 0o600)).To(Succeed())
+
+		local.SweepStaleVMFiles(dir)
+
+		Expect(exists(disk)).To(BeTrue())
+	})
+
 	It("is a no-op on a directory with nothing to sweep", func() {
 		Expect(func() { local.SweepStaleVMFiles(dir) }).NotTo(Panic())
 	})

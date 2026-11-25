@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"runtime"
 	"sync"
@@ -21,10 +22,16 @@ import (
 	"github.com/aholstenson/kvarn/internal/runnerbin"
 	"github.com/aholstenson/kvarn/internal/vm"
 	"github.com/aholstenson/kvarn/internal/vm/disk"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 const vsockPort = 1024
+
+// gatewayMAC is the address of the host side of every VM's link. It is fixed
+// so that a restored guest, which remembers it in its neighbour cache, still
+// reaches a rebuilt gateway.
+const gatewayMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
 
 type Provider struct {
 	mu  sync.Mutex
@@ -41,15 +48,58 @@ func NewProvider() *Provider {
 	return &Provider{}
 }
 
+var (
+	_ vm.Provider  = (*Provider)(nil)
+	_ vm.Pauser    = (*Provider)(nil)
+	_ vm.Suspender = (*Provider)(nil)
+)
+
 type vmInstance struct {
-	machine     *vz.VirtualMachine
-	tmpDisk     string
-	tmpSeed     string
-	nvramPath   string
-	serialFiles []*os.File // keep serial port file handles alive for VM lifetime
-	netCancel   context.CancelFunc
-	netFiles    []*os.File
-	network     *link.Network
+	id      string
+	token   string
+	machine *vz.VirtualMachine
+	config  *vz.VirtualMachineConfiguration
+	spec    machineSpec
+	files   vmFiles
+	ca      *egressproxy.CA
+	console *consoleLink
+	net     *hostNetwork
+}
+
+// vmFiles are the per-VM files a VM runs from. All of them are in the temp
+// directory under the kvarn-disk- prefix, so the startup sweep removes what a
+// crash leaves behind.
+type vmFiles struct {
+	disk  string
+	seed  string
+	nvram string
+}
+
+// newVMFiles reserves a unique disk name in the temp directory and derives
+// the other names from it. The disk file itself is not kept: the clone or
+// copy that fills it must create it.
+func newVMFiles() (vmFiles, error) {
+	f, err := os.CreateTemp("", "kvarn-disk-*.img")
+	if err != nil {
+		return vmFiles{}, fmt.Errorf("create temp disk file: %w", err)
+	}
+	name := f.Name()
+	f.Close()
+	if err := os.Remove(name); err != nil {
+		return vmFiles{}, fmt.Errorf("clear temp disk file: %w", err)
+	}
+	return vmFiles{disk: name, seed: name + ".cidata.iso", nvram: name + ".nvram"}, nil
+}
+
+func (f vmFiles) remove() {
+	for _, p := range []string{f.disk, f.seed, f.nvram} {
+		if p == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			slog.Warn("failed to remove temp file", "path", p, "error", err)
+		}
+	}
 }
 
 func (p *Provider) Name() string { return "local" }
@@ -71,37 +121,23 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 
 	log := slog.With("disk", base.DiskImagePath)
 
-	// Track temp files for cleanup on failure.
-	var tmpDisk, tmpSeed, nvramPath string
-	var serialFiles []*os.File
-	var netFiles []*os.File
-	var network *link.Network
-	var netCancel context.CancelFunc
-	success := false
+	var (
+		files   vmFiles
+		console *consoleLink
+		hostNet *hostNetwork
+		success bool
+	)
 	defer func() {
 		if success {
 			return
 		}
-		for _, f := range serialFiles {
-			f.Close()
+		if console != nil {
+			console.Close()
 		}
-		for _, f := range netFiles {
-			f.Close()
+		if hostNet != nil {
+			hostNet.Close()
 		}
-		if netCancel != nil {
-			netCancel()
-		}
-		if network != nil {
-			network.Close()
-		}
-		for _, p := range []string{tmpDisk, tmpSeed, nvramPath} {
-			if p == "" {
-				continue
-			}
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				slog.Warn("failed to remove temp file", "path", p, "error", err)
-			}
-		}
+		files.remove()
 	}()
 
 	// Verify disk image exists.
@@ -112,13 +148,11 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	log.Info("image file", "file", "disk", "size", info.Size())
 
 	// Give this VM its own raw disk.
-	tmpDiskFile, err := os.CreateTemp("", "kvarn-disk-*.img")
+	files, err = newVMFiles()
 	if err != nil {
-		return nil, nil, fmt.Errorf("create temp disk file: %w", err)
+		return nil, nil, err
 	}
-	tmpDisk = tmpDiskFile.Name()
-	tmpDiskFile.Close()
-	if err := materializeDisk(base.DiskImagePath, tmpDisk); err != nil {
+	if err := materializeDisk(base.DiskImagePath, files.disk); err != nil {
 		return nil, nil, err
 	}
 
@@ -127,7 +161,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	if diskSize == 0 {
 		diskSize = project.DefaultDiskSize
 	}
-	if err := disk.ResizeDisk(tmpDisk, diskSize); err != nil {
+	if err := disk.ResizeDisk(files.disk, diskSize); err != nil {
 		return nil, nil, fmt.Errorf("resize disk: %w", err)
 	}
 	token := opts.Token
@@ -147,167 +181,77 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 		return nil, nil, fmt.Errorf("load embedded runner: %w", err)
 	}
 
+	spec := machineSpec{
+		CPUs:          opts.CPUs,
+		MemoryBytes:   opts.MemoryBytes,
+		DiskSizeBytes: diskSize,
+		VsockPort:     vsockPort,
+	}
+	if spec.CPUs == 0 {
+		spec.CPUs = project.DefaultCPUs
+	}
+	if spec.MemoryBytes == 0 {
+		spec.MemoryBytes = project.DefaultMemory
+	}
+	if opts.Network.ImageCacheHandler != nil && opts.Network.ImageCachePort != 0 {
+		spec.ImageCachePort = opts.Network.ImageCachePort
+	}
+	if opts.Network.NixCacheHandler != nil && opts.Network.NixCachePort != 0 {
+		spec.NixCachePort = opts.Network.NixCachePort
+	}
+
+	mac, err := vz.NewRandomLocallyAdministeredMACAddress()
+	if err != nil {
+		return nil, nil, fmt.Errorf("create MAC address: %w", err)
+	}
+	spec.MAC = mac.String()
+
+	// An explicit machine identifier is what lets a later restore match this
+	// configuration. Without one, the VM still boots but cannot be saved.
+	if id, err := vz.NewGenericMachineIdentifier(); err == nil {
+		spec.MachineID = id.DataRepresentation()
+	} else {
+		log.Warn("could not create a machine identifier; this VM cannot be suspended", "error", err)
+	}
+
 	// Create cloud-init seed disk with per-VM token, vsock port, and the
 	// runner binary the in-VM setup script stages.
-	tmpSeed = tmpDisk + ".cidata.iso"
 	cloudInit := disk.CloudInitOpts{
 		Token:                     token,
-		VsockPort:                 vsockPort,
+		VsockPort:                 spec.VsockPort,
 		Runner:                    runnerBin,
 		ImageCacheUpstreams:       opts.Network.ImageCacheUpstreams,
 		NixCacheUpstreams:         opts.Network.NixCacheUpstreams,
 		NixCacheTrustedPublicKeys: opts.Network.NixCacheTrustedPublicKeys,
 	}
-	if opts.Network.ImageCacheHandler != nil && opts.Network.ImageCachePort != 0 {
-		cloudInit.ImageCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, opts.Network.ImageCachePort)
+	if spec.ImageCachePort != 0 {
+		cloudInit.ImageCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, spec.ImageCachePort)
 	}
-	if opts.Network.NixCacheHandler != nil && opts.Network.NixCachePort != 0 {
-		cloudInit.NixCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, opts.Network.NixCachePort)
+	if spec.NixCachePort != 0 {
+		cloudInit.NixCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, spec.NixCachePort)
 	}
-	if err := disk.CreateCloudInitDisk(tmpSeed, cloudInit); err != nil {
+	if err := disk.CreateCloudInitDisk(files.seed, cloudInit); err != nil {
 		return nil, nil, fmt.Errorf("create cloud-init seed disk: %w", err)
 	}
 
-	// Create NVRAM for EFI variable store.
-	nvramPath = tmpDisk + ".nvram"
-	efiStore, err := vz.NewEFIVariableStore(nvramPath, vz.WithCreatingEFIVariableStore())
-	if err != nil {
-		return nil, nil, fmt.Errorf("create EFI variable store: %w", err)
-	}
-
-	bootLoader, err := vz.NewEFIBootLoader(vz.WithEFIVariableStore(efiStore))
-	if err != nil {
-		return nil, nil, fmt.Errorf("create EFI boot loader: %w", err)
-	}
-
-	cpus := uint(opts.CPUs)
-	if cpus == 0 {
-		cpus = project.DefaultCPUs
-	}
-	memory := uint64(opts.MemoryBytes)
-	if memory == 0 {
-		memory = project.DefaultMemory
-	}
-
-	config, err := vz.NewVirtualMachineConfiguration(bootLoader, cpus, memory)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create VM config: %w", err)
-	}
-
-	// Disk attachment — use cached mode to avoid disk corruption on ARM Macs
-	diskAttachment, err := vz.NewDiskImageStorageDeviceAttachmentWithCacheAndSync(tmpDisk, false, vz.DiskImageCachingModeCached, vz.DiskImageSynchronizationModeFsync)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create disk attachment: %w", err)
-	}
-	blockDevice, err := vz.NewVirtioBlockDeviceConfiguration(diskAttachment)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create block device: %w", err)
-	}
-
-	// Cloud-init seed disk (read-only).
-	seedAttachment, err := vz.NewDiskImageStorageDeviceAttachment(tmpSeed, true)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create seed disk attachment: %w", err)
-	}
-	seedDevice, err := vz.NewVirtioBlockDeviceConfiguration(seedAttachment)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create seed block device: %w", err)
-	}
-
-	config.SetStorageDevicesVirtualMachineConfiguration([]vz.StorageDeviceConfiguration{blockDevice, seedDevice})
-
-	// Userspace network: a SOCK_DGRAM socketpair carries raw ethernet
-	// frames between vz and our gvisor netstack. The orchestrator owns
-	// the entire L3 fabric the VM sees, so the egress proxy is the only
-	// reachable network endpoint.
-	hostFile, vmFile, err := link.CreateSocketPair()
-	if err != nil {
-		return nil, nil, fmt.Errorf("create network socket pair: %w", err)
-	}
-	netFiles = []*os.File{hostFile, vmFile}
-
-	netAttachment, err := vz.NewFileHandleNetworkDeviceAttachment(vmFile)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create file handle attachment: %w", err)
-	}
-	networkDevice, err := vz.NewVirtioNetworkDeviceConfiguration(netAttachment)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create network device: %w", err)
-	}
-	config.SetNetworkDevicesVirtualMachineConfiguration([]*vz.VirtioNetworkDeviceConfiguration{networkDevice})
-
 	// Bring up the userspace netstack and proxy so they are ready before
 	// the VM starts emitting frames.
-	rw := link.NewSocketPairFrameRW(hostFile)
-	gatewayMAC := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
-	ethEndpoint := link.NewEthernetEndpoint(rw, gatewayMAC, "", link.DefaultMTU)
-
-	network, err = link.New(link.Config{Endpoint: ethEndpoint, HostAliases: opts.Network.HostAliases})
+	hostNet, err = startHostNetwork(ca, opts.Network)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create userspace network: %w", err)
+		return nil, nil, err
 	}
 
-	netCtx, cancel := context.WithCancel(context.Background())
-	netCancel = cancel
-	go ethEndpoint.Run(netCtx)
-	go func() { _ = network.Run(netCtx) }()
-
-	if err := startProxy(netCtx, network, ca, opts.Network); err != nil {
-		return nil, nil, fmt.Errorf("start egress proxy: %w", err)
-	}
-
-	// Vsock device for runner communication.
-	vsockDevice, err := vz.NewVirtioSocketDeviceConfiguration()
+	console, err = startConsole(opts.OnConsoleOutput)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create vsock device: %w", err)
-	}
-	config.SetSocketDevicesVirtualMachineConfiguration([]vz.SocketDeviceConfiguration{vsockDevice})
-
-	// Serial console — always attached so boot diagnostics are available.
-	{
-		devNull, err := os.Open(os.DevNull)
-		if err != nil {
-			return nil, nil, fmt.Errorf("open devnull: %w", err)
-		}
-
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			devNull.Close()
-			return nil, nil, fmt.Errorf("create serial pipe: %w", err)
-		}
-		serialFiles = []*os.File{devNull, pr, pw}
-
-		serialAttachment, err := vz.NewFileHandleSerialPortAttachment(devNull, pw)
-		if err != nil {
-			return nil, nil, fmt.Errorf("create serial attachment: %w", err)
-		}
-		consoleConfig, err := vz.NewVirtioConsoleDeviceSerialPortConfiguration(serialAttachment)
-		if err != nil {
-			return nil, nil, fmt.Errorf("create console config: %w", err)
-		}
-		config.SetSerialPortsVirtualMachineConfiguration([]*vz.VirtioConsoleDeviceSerialPortConfiguration{consoleConfig})
-
-		go func() {
-			scanner := bufio.NewScanner(pr)
-			scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-			for scanner.Scan() {
-				line := scanner.Text()
-				if opts.OnConsoleOutput != nil {
-					opts.OnConsoleOutput(line + "\n")
-				}
-			}
-			if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-				slog.Debug("serial console reader stopped", "error", err)
-			}
-		}()
+		return nil, nil, err
 	}
 
-	valid, err := config.Validate()
-	if err != nil || !valid {
-		return nil, nil, fmt.Errorf("invalid VM config: %w", err)
+	config, err := buildConfig(spec, files, true, hostNet.vmFile, console.vmFile)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	log.Info("VM config validated, creating VM", "cpus", cpus, "memory", memory, "diskSize", diskSize)
+	log.Info("VM config validated, creating VM", "cpus", spec.CPUs, "memory", spec.MemoryBytes, "diskSize", diskSize)
 
 	machine, err := vz.NewVirtualMachine(config)
 	if err != nil {
@@ -315,13 +259,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	}
 
 	log.Info("VM created", "state", machine.State(), "canStart", machine.CanStart())
-
-	// Watch for state changes in the background for diagnostics.
-	go func() {
-		for state := range machine.StateChangedNotify() {
-			log.Info("VM state changed", "state", state)
-		}
-	}()
+	watchState(log, machine)
 
 	if err := machine.Start(); err != nil {
 		log.Error("VM failed to start", "state", machine.State(), "error", err)
@@ -330,52 +268,282 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 
 	log.Info("VM started", "state", machine.State())
 
-	// Listen on vsock for the runner to connect.
-	socketDevices := machine.SocketDevices()
-	if len(socketDevices) == 0 {
-		machine.Stop()
-		return nil, nil, errors.New("no socket devices found on VM")
-	}
-
-	listener, err := socketDevices[0].Listen(vsockPort)
+	listener, err := listenRunner(machine, spec.VsockPort)
 	if err != nil {
-		machine.Stop()
-		return nil, nil, fmt.Errorf("vsock listen: %w", err)
+		_ = machine.Stop()
+		return nil, nil, err
 	}
 
 	id := fmt.Sprintf("local-%d", time.Now().UnixNano())
-
+	inst := &vmInstance{
+		id:      id,
+		token:   token,
+		machine: machine,
+		config:  config,
+		spec:    spec,
+		files:   files,
+		ca:      ca,
+		console: console,
+		net:     hostNet,
+	}
 	p.mu.Lock()
 	if p.vms == nil {
 		p.vms = make(map[string]*vmInstance)
 	}
-	p.vms[id] = &vmInstance{
-		machine:     machine,
-		tmpDisk:     tmpDisk,
-		tmpSeed:     tmpSeed,
-		nvramPath:   nvramPath,
-		serialFiles: serialFiles,
-		netCancel:   netCancel,
-		netFiles:    netFiles,
-		network:     network,
-	}
+	p.vms[id] = inst
 	p.mu.Unlock()
 
 	slog.Info("local VM started", "vm", id)
 
 	success = true
+	return inst.vm(), runnerConn(listener), nil
+}
+
+func (inst *vmInstance) vm() *vm.VM {
 	return &vm.VM{
-			ID:         id,
-			Token:      token,
-			ProxyCAPEM: ca.CertPEM(),
-			DialGuest:  network.DialGuest,
-		}, &vm.RunnerConn{
-			Listener: listener,
-			// vz does not surface the guest CID on accepted connections, so
-			// leave ExpectedPeerCID at 0 and let the dispatch wrapper use
-			// trust-on-first-use to bind the runner to its first peer.
-			ExpectedPeerCID: 0,
-		}, nil
+		ID:         inst.id,
+		Token:      inst.token,
+		ProxyCAPEM: inst.ca.CertPEM(),
+		DialGuest:  inst.net.network.DialGuest,
+	}
+}
+
+func runnerConn(listener net.Listener) *vm.RunnerConn {
+	return &vm.RunnerConn{
+		Listener: listener,
+		// vz does not surface the guest CID on accepted connections, so
+		// leave ExpectedPeerCID at 0 and let the dispatch wrapper use
+		// trust-on-first-use to bind the runner to its first peer.
+		ExpectedPeerCID: 0,
+	}
+}
+
+// listenRunner listens on the VM's vsock device for the runner to connect.
+func listenRunner(machine *vz.VirtualMachine, port uint32) (net.Listener, error) {
+	socketDevices := machine.SocketDevices()
+	if len(socketDevices) == 0 {
+		return nil, errors.New("no socket devices found on VM")
+	}
+	listener, err := socketDevices[0].Listen(port)
+	if err != nil {
+		return nil, fmt.Errorf("vsock listen: %w", err)
+	}
+	return listener, nil
+}
+
+// watchState logs state changes in the background for diagnostics.
+func watchState(log *slog.Logger, machine *vz.VirtualMachine) {
+	go func() {
+		for state := range machine.StateChangedNotify() {
+			log.Info("VM state changed", "state", state)
+		}
+	}()
+}
+
+// buildConfig builds the VM configuration from spec. Create and Resume both
+// use it, because a restore succeeds only into a configuration that matches
+// the saved one device for device.
+//
+// Every device here can be saved and restored. That rules out two otherwise
+// natural choices for the serial console: a /dev/null read handle makes a
+// save fail with "permission denied", and a pipe makes a restore fail the same
+// way. A socket pair works for both.
+func buildConfig(spec machineSpec, files vmFiles, createNVRAM bool, netFile, consoleFile *os.File) (*vz.VirtualMachineConfiguration, error) {
+	var storeOpts []vz.NewEFIVariableStoreOption
+	if createNVRAM {
+		storeOpts = append(storeOpts, vz.WithCreatingEFIVariableStore())
+	}
+	efiStore, err := vz.NewEFIVariableStore(files.nvram, storeOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("create EFI variable store: %w", err)
+	}
+
+	bootLoader, err := vz.NewEFIBootLoader(vz.WithEFIVariableStore(efiStore))
+	if err != nil {
+		return nil, fmt.Errorf("create EFI boot loader: %w", err)
+	}
+
+	config, err := vz.NewVirtualMachineConfiguration(bootLoader, spec.CPUs, spec.MemoryBytes)
+	if err != nil {
+		return nil, fmt.Errorf("create VM config: %w", err)
+	}
+
+	if len(spec.MachineID) > 0 {
+		machineID, err := vz.NewGenericMachineIdentifierWithData(spec.MachineID)
+		if err != nil {
+			return nil, fmt.Errorf("load machine identifier: %w", err)
+		}
+		platform, err := vz.NewGenericPlatformConfiguration(vz.WithGenericMachineIdentifier(machineID))
+		if err != nil {
+			return nil, fmt.Errorf("create platform config: %w", err)
+		}
+		config.SetPlatformVirtualMachineConfiguration(platform)
+	}
+
+	// Disk attachment — use cached mode to avoid disk corruption on ARM Macs
+	diskAttachment, err := vz.NewDiskImageStorageDeviceAttachmentWithCacheAndSync(files.disk, false, vz.DiskImageCachingModeCached, vz.DiskImageSynchronizationModeFsync)
+	if err != nil {
+		return nil, fmt.Errorf("create disk attachment: %w", err)
+	}
+	blockDevice, err := vz.NewVirtioBlockDeviceConfiguration(diskAttachment)
+	if err != nil {
+		return nil, fmt.Errorf("create block device: %w", err)
+	}
+
+	// Cloud-init seed disk (read-only).
+	seedAttachment, err := vz.NewDiskImageStorageDeviceAttachment(files.seed, true)
+	if err != nil {
+		return nil, fmt.Errorf("create seed disk attachment: %w", err)
+	}
+	seedDevice, err := vz.NewVirtioBlockDeviceConfiguration(seedAttachment)
+	if err != nil {
+		return nil, fmt.Errorf("create seed block device: %w", err)
+	}
+
+	config.SetStorageDevicesVirtualMachineConfiguration([]vz.StorageDeviceConfiguration{blockDevice, seedDevice})
+
+	// Userspace network: a SOCK_DGRAM socketpair carries raw ethernet
+	// frames between vz and our gvisor netstack. The orchestrator owns
+	// the entire L3 fabric the VM sees, so the egress proxy is the only
+	// reachable network endpoint.
+	netAttachment, err := vz.NewFileHandleNetworkDeviceAttachment(netFile)
+	if err != nil {
+		return nil, fmt.Errorf("create file handle attachment: %w", err)
+	}
+	networkDevice, err := vz.NewVirtioNetworkDeviceConfiguration(netAttachment)
+	if err != nil {
+		return nil, fmt.Errorf("create network device: %w", err)
+	}
+	hw, err := net.ParseMAC(spec.MAC)
+	if err != nil {
+		return nil, fmt.Errorf("parse MAC address: %w", err)
+	}
+	mac, err := vz.NewMACAddress(hw)
+	if err != nil {
+		return nil, fmt.Errorf("create MAC address: %w", err)
+	}
+	networkDevice.SetMACAddress(mac)
+	config.SetNetworkDevicesVirtualMachineConfiguration([]*vz.VirtioNetworkDeviceConfiguration{networkDevice})
+
+	// Vsock device for runner communication.
+	vsockDevice, err := vz.NewVirtioSocketDeviceConfiguration()
+	if err != nil {
+		return nil, fmt.Errorf("create vsock device: %w", err)
+	}
+	config.SetSocketDevicesVirtualMachineConfiguration([]vz.SocketDeviceConfiguration{vsockDevice})
+
+	// Serial console — always attached so boot diagnostics are available.
+	serialAttachment, err := vz.NewFileHandleSerialPortAttachment(consoleFile, consoleFile)
+	if err != nil {
+		return nil, fmt.Errorf("create serial attachment: %w", err)
+	}
+	consoleConfig, err := vz.NewVirtioConsoleDeviceSerialPortConfiguration(serialAttachment)
+	if err != nil {
+		return nil, fmt.Errorf("create console config: %w", err)
+	}
+	config.SetSerialPortsVirtualMachineConfiguration([]*vz.VirtioConsoleDeviceSerialPortConfiguration{consoleConfig})
+
+	valid, err := config.Validate()
+	if err != nil || !valid {
+		return nil, fmt.Errorf("invalid VM config: %w", err)
+	}
+	return config, nil
+}
+
+// hostNetwork is the host side of one VM's network: the netstack the guest
+// NIC is wired to, the DNS forwarder in it, and the egress proxy and caches
+// bound on the gateway.
+type hostNetwork struct {
+	network *link.Network
+	cancel  context.CancelFunc
+	// vmFile is the socket pair end that the VM's NIC attachment uses.
+	vmFile   *os.File
+	hostFile *os.File
+}
+
+// startHostNetwork brings up the host side of a VM's network. Every value
+// the guest can see — the gateway address and MAC, the DNS forwarder, the
+// proxy CA — is fixed or comes from the arguments, so a call with the same
+// CA gives a restored guest the same network it was saved with.
+func startHostNetwork(ca *egressproxy.CA, cfg vm.NetworkConfig) (_ *hostNetwork, err error) {
+	hostFile, vmFile, err := link.CreateSocketPair()
+	if err != nil {
+		return nil, fmt.Errorf("create network socket pair: %w", err)
+	}
+	h := &hostNetwork{hostFile: hostFile, vmFile: vmFile}
+	defer func() {
+		if err != nil {
+			h.Close()
+		}
+	}()
+
+	rw := link.NewSocketPairFrameRW(hostFile)
+	ethEndpoint := link.NewEthernetEndpoint(rw, gatewayMAC, "", link.DefaultMTU)
+
+	h.network, err = link.New(link.Config{Endpoint: ethEndpoint, HostAliases: cfg.HostAliases})
+	if err != nil {
+		return nil, fmt.Errorf("create userspace network: %w", err)
+	}
+
+	netCtx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	go ethEndpoint.Run(netCtx)
+	go func() { _ = h.network.Run(netCtx) }()
+
+	if err := startProxy(netCtx, h.network, ca, cfg); err != nil {
+		return nil, fmt.Errorf("start egress proxy: %w", err)
+	}
+	return h, nil
+}
+
+func (h *hostNetwork) Close() {
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.network != nil {
+		h.network.Close()
+	}
+	h.hostFile.Close()
+	h.vmFile.Close()
+}
+
+// consoleLink carries the guest serial console to the host over a socket
+// pair: vz reads and writes vmFile, and a goroutine reads hostFile.
+type consoleLink struct {
+	vmFile   *os.File
+	hostFile *os.File
+}
+
+func startConsole(onOutput func(string)) (*consoleLink, error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, fmt.Errorf("create serial socket pair: %w", err)
+	}
+	unix.CloseOnExec(fds[0])
+	unix.CloseOnExec(fds[1])
+	c := &consoleLink{
+		hostFile: os.NewFile(uintptr(fds[0]), "kvarn-vm-console-host"),
+		vmFile:   os.NewFile(uintptr(fds[1]), "kvarn-vm-console-vm"),
+	}
+
+	go func() {
+		scanner := bufio.NewScanner(c.hostFile)
+		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+		for scanner.Scan() {
+			if onOutput != nil {
+				onOutput(scanner.Text() + "\n")
+			}
+		}
+		if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrClosed) {
+			slog.Debug("serial console reader stopped", "error", err)
+		}
+	}()
+	return c, nil
+}
+
+func (c *consoleLink) Close() {
+	c.vmFile.Close()
+	c.hostFile.Close()
 }
 
 // materializeDisk writes the per-VM boot disk at dst from the qcow2 image at
@@ -394,10 +562,6 @@ func materializeDisk(src, dst string) error {
 		return convertDisk(src, dst)
 	}
 
-	// The clone creates dst itself, so give up the reserved temp file first.
-	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear temp disk file: %w", err)
-	}
 	if err := disk.CloneFile(raw, dst); err != nil {
 		slog.Warn("could not clone the raw disk image; copying the image for this VM", "error", err)
 		return convertDisk(src, dst)
@@ -412,39 +576,68 @@ func convertDisk(src, dst string) error {
 	return nil
 }
 
-func (p *Provider) Destroy(_ context.Context, id string) error {
+// lookup returns the running instance with id.
+func (p *Provider) lookup(id string) (*vmInstance, error) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	inst, ok := p.vms[id]
-	if ok {
-		delete(p.vms, id)
-	}
-	p.mu.Unlock()
-
 	if !ok {
-		return fmt.Errorf("VM %s not found", id)
+		return nil, fmt.Errorf("VM %s not found", id)
 	}
+	return inst, nil
+}
 
-	if err := inst.machine.Stop(); err != nil {
-		slog.Warn("failed to stop VM", "vm", id, "error", err)
+// take removes the instance with id from the table and returns it, so that
+// no other call can act on the VM while the caller tears it down.
+func (p *Provider) take(id string) (*vmInstance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inst, ok := p.vms[id]
+	if !ok {
+		return nil, fmt.Errorf("VM %s not found", id)
 	}
+	delete(p.vms, id)
+	return inst, nil
+}
 
-	if inst.netCancel != nil {
-		inst.netCancel()
+// put returns an instance to the table after an operation on it failed
+// without harm.
+func (p *Provider) put(inst *vmInstance) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.vms == nil {
+		p.vms = make(map[string]*vmInstance)
 	}
-	if inst.network != nil {
-		inst.network.Close()
+	p.vms[inst.id] = inst
+}
+
+func (p *Provider) Destroy(_ context.Context, id string) error {
+	inst, err := p.take(id)
+	if err != nil {
+		return err
 	}
-	for _, f := range inst.netFiles {
-		f.Close()
-	}
-	for _, f := range inst.serialFiles {
-		f.Close()
-	}
-	os.Remove(inst.tmpDisk)
-	os.Remove(inst.tmpSeed)
-	os.Remove(inst.nvramPath)
+	inst.stop()
+	inst.release()
+	inst.files.remove()
 	slog.Info("local VM destroyed", "vm", id)
 	return nil
+}
+
+// stop stops the VM. vz refuses to stop a VM that is not running or paused,
+// which leaves nothing to stop.
+func (inst *vmInstance) stop() {
+	if !inst.machine.CanStop() {
+		return
+	}
+	if err := inst.machine.Stop(); err != nil {
+		slog.Warn("failed to stop VM", "vm", inst.id, "error", err)
+	}
+}
+
+// release closes the host side of the VM: its network and its console.
+func (inst *vmInstance) release() {
+	inst.net.Close()
+	inst.console.Close()
 }
 
 func (p *Provider) List(_ context.Context) ([]*vm.VM, error) {
