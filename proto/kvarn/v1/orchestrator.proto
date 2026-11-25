@@ -913,10 +913,17 @@ message ListQueueResponse {
 //     two of its model calls, so the agent can change course without waiting
 //     for the turn to end.
 //   - "suspended", "suspending" or "resuming": the session is resumed first,
-//     and the message starts a turn when it is live again.
+//     and the message starts a turn when it is live again. While the host
+//     drains, a suspended session is not resumed: the message is recorded
+//     and runs when the drain ends or after the host restarts.
+//
+// A message recorded while the orchestrator stops is not lost: the next
+// orchestrator runs every message the agent did not get.
 //
 // A session that has finished, or one that is not interactive, refuses the
-// message with FAILED_PRECONDITION.
+// message with FAILED_PRECONDITION. After the session's budget is spent, the
+// message starts no turn; the session reports BUDGET_EVENT_KIND_REACHED
+// again, and the message must be sent again after RaiseSessionBudget.
 message SendMessageRequest {
   string session_id = 1;
   string text = 2;
@@ -997,7 +1004,8 @@ message SuspendSessionResponse {
 // so a client can resume it when its user opens the chat, before the first
 // message. The memory snapshot is used when there is one; otherwise a fresh
 // VM boots from the last checkpoint commit. A session that is already live or
-// resuming succeeds without doing anything.
+// resuming succeeds without doing anything. While the host drains, a resume is
+// refused with UNAVAILABLE, and so is SubmitSession on a suspended session.
 message ResumeSessionRequest {
   string session_id = 1;
 }
