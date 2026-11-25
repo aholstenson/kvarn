@@ -183,6 +183,39 @@ var _ = Describe("darwin suspend and resume", Ordered, func() {
 		Expect(provider.Destroy(ctx, resumed.ID)).To(Succeed())
 	})
 
+	// KVARN_VM_SNAPSHOT_DIR splits a suspend and its resume over two runs
+	// of the test binary, which is what an orchestrator restart does: run
+	// once with KVARN_VM_SNAPSHOT_PHASE=suspend, then again with =resume.
+	It("resumes a snapshot that another process made", func() {
+		dir := os.Getenv("KVARN_VM_SNAPSHOT_DIR")
+		phase := os.Getenv("KVARN_VM_SNAPSHOT_PHASE")
+		if dir == "" || phase == "" {
+			Skip("KVARN_VM_SNAPSHOT_DIR and KVARN_VM_SNAPSHOT_PHASE are not set")
+		}
+		switch phase {
+		case "suspend":
+			created, rc, err := provider.Create(ctx, vm.CreateOpts{
+				Image: &vm.ProviderImage{Base: &vm.BaseImage{DiskImagePath: image}},
+				Token: "restart-test",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			conn, _, err := acceptRunner(rc.Listener, 3*time.Minute)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(provider.Suspend(ctx, created.ID, dir)).To(Succeed())
+			conn.Close()
+			rc.Listener.Close()
+		case "resume":
+			resumed, _, err := provider.Resume(ctx, dir, vm.ResumeOpts{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() { _ = provider.Destroy(ctx, resumed.ID) })
+			Expect(resumed.Token).To(Equal("restart-test"))
+			Eventually(func() error { return guestAnswers(resumed, 5*time.Second) }).
+				WithTimeout(30 * time.Second).Should(Succeed())
+		default:
+			Fail("unknown KVARN_VM_SNAPSHOT_PHASE " + phase)
+		}
+	})
+
 	It("refuses to resume a directory without a snapshot", func() {
 		_, _, err := provider.Resume(ctx, GinkgoT().TempDir(), vm.ResumeOpts{})
 		Expect(err).To(MatchError(ContainSubstring("manifest")))
