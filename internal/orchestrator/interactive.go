@@ -934,7 +934,7 @@ func (r *interactiveRun) afterTurn(turn int) {
 // from the base commit.
 func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 	changed := 0
-	if _, paths, err := gitscm.DiffCommits(r.termCtx, r.clonePath, r.baseCommit, sha); err == nil {
+	if paths, err := gitscm.ChangedPaths(r.termCtx, r.clonePath, r.baseCommit, sha); err == nil {
 		changed = len(paths)
 	}
 	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.CheckpointEvent{

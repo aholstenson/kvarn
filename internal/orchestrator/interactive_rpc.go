@@ -413,16 +413,16 @@ func (s *Service) GetSessionDiff(ctx context.Context, req *v1.GetSessionDiffRequ
 		checkpoint = base
 	}
 
-	diff, paths, err := gitscm.DiffCommits(ctx, clonePath, base, checkpoint)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("diff the session's work: %w", err).Error())
-	}
 	limit := int(req.MaxBytes)
 	if limit <= 0 {
 		limit = defaultSessionDiffBytes
 	}
 	limit = min(limit, maxSessionDiffBytes)
-	truncated := false
+	// One byte more than the limit shows where the cut falls in a rune.
+	diff, truncated, paths, err := gitscm.DiffCommitsLimited(ctx, clonePath, base, checkpoint, limit+1)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("diff the session's work: %w", err).Error())
+	}
 	if len(diff) > limit {
 		cut := limit
 		for cut > 0 && !utf8RuneStart(diff[cut]) {

@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -188,6 +189,53 @@ func DiffCommits(ctx context.Context, repoDir, from, to string) (string, []strin
 		return "", nil, fmt.Errorf("diff: %w", err)
 	}
 	return diff, paths, nil
+}
+
+// DiffCommitsLimited is DiffCommits with the diff cut at maxBytes. git stops
+// once the limit is reached, so a large diff is never held in memory whole.
+// truncated reports whether the diff was cut. The paths are always complete.
+func DiffCommitsLimited(ctx context.Context, repoDir, from, to string, maxBytes int) (diff string, truncated bool, paths []string, err error) {
+	fromOID, toOID, err := resolvePair(ctx, repoDir, from, to)
+	if err != nil {
+		return "", false, nil, err
+	}
+	paths, err = changedPaths(ctx, repoDir, fromOID, toOID)
+	if err != nil {
+		return "", false, nil, err
+	}
+	out := &cappedBuffer{max: max(maxBytes, 0)}
+	_, err = Run(ctx, Cmd{
+		Dir:    repoDir,
+		Sub:    "diff",
+		Flags:  []string{"--no-color", "--no-ext-diff", "--binary", fromOID, toOID},
+		Stdout: out,
+	})
+	// A full buffer stops git on purpose, so the error that follows is the
+	// cut and not a failure.
+	if err != nil && !out.full {
+		return "", false, nil, fmt.Errorf("diff: %w", err)
+	}
+	return out.buf.String(), out.full, paths, nil
+}
+
+// errOutputLimit stops a command whose output reached its cap.
+var errOutputLimit = errors.New("output limit reached")
+
+// cappedBuffer keeps the first max bytes written to it and refuses the rest.
+type cappedBuffer struct {
+	buf  bytes.Buffer
+	max  int
+	full bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.max - c.buf.Len()
+	if len(p) > room {
+		c.buf.Write(p[:room])
+		c.full = true
+		return room, errOutputLimit
+	}
+	return c.buf.Write(p)
 }
 
 // SetRef points ref at the commit rev names.

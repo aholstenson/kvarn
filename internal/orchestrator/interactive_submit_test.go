@@ -338,3 +338,23 @@ var _ = Describe("A chat delivery that fails after its push", func() {
 		Expect(h.prCalls()).To(Equal(1))
 	})
 })
+
+var _ = Describe("The diff of a chat", func() {
+	It("is cut at the size asked for and lists every path", func() {
+		h := newChatHarness()
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+		h.turn(svc, id, "add a farewell")
+
+		resp, err := svc.GetSessionDiff(h.ctx, &v1.GetSessionDiffRequest{SessionId: id, MaxBytes: 40})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.Truncated).To(BeTrue())
+		Expect(len(resp.Diff)).To(BeNumerically("<=", 40))
+		Expect(resp.ChangedPaths).To(ConsistOf("turn1.txt", "turn2.txt"))
+
+		full, err := svc.GetSessionDiff(h.ctx, &v1.GetSessionDiffRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(full.Truncated).To(BeFalse())
+		Expect(full.Diff).To(HavePrefix(resp.Diff))
+	})
+})

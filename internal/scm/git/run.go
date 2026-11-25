@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -106,6 +107,10 @@ type Cmd struct {
 	Flags    []string // options and option values chosen by kvarn, not the caller
 	Operands []string // caller-supplied values (refs, branches, URLs, paths)
 	Stdin    string   // fed to the command's standard input
+	// Stdout, when set, receives the standard output, and Run returns an
+	// empty string. A writer that returns an error stops the command, which
+	// is how a caller reads only as much output as it needs.
+	Stdout io.Writer
 }
 
 // Run executes one git command and returns its standard output. Errors carry
@@ -138,6 +143,9 @@ func Run(ctx context.Context, c Cmd) (string, error) {
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
+	if c.Stdout != nil {
+		cmd.Stdout = c.Stdout
+	}
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {

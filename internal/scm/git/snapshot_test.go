@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -90,5 +91,22 @@ var _ = Describe("Snapshot commits", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(paths).To(ConsistOf("b.txt"))
 		Expect(diff).To(ContainSubstring("+b"))
+	})
+
+	It("cuts a diff at a limit and still lists every path", func() {
+		Expect(os.WriteFile(filepath.Join(repo, "big.txt"), []byte(strings.Repeat("line of text\n", 20000)), 0o644)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(repo, "z.txt"), []byte("z\n"), 0o644)).To(Succeed())
+		tip, _ := snapshot("turn 1")
+
+		diff, truncated, paths, err := scmgit.DiffCommitsLimited(ctx, repo, base, tip, 1000)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(truncated).To(BeTrue())
+		Expect(len(diff)).To(Equal(1000))
+		Expect(paths).To(ConsistOf("big.txt", "z.txt"))
+
+		full, truncated, _, err := scmgit.DiffCommitsLimited(ctx, repo, base, tip, 1<<20)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(truncated).To(BeFalse())
+		Expect(full).To(HavePrefix(diff))
 	})
 })
