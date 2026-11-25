@@ -34,7 +34,9 @@ func (c *Cmd) Run() error {
 // Connect is the in-VM entrypoint: it reads the bridge token + transport
 // from the systemd-loaded EnvironmentFile, unlinks the file so the token
 // doesn't persist on tmpfs, scrubs the token from its own environment, and
-// dials the orchestrator's bridge service.
+// dials the orchestrator's bridge service. It returns only when the bridge is
+// lost for good: a stream that breaks, as every vsock connection does when
+// the VM is restored from a memory snapshot, is registered again.
 func Connect() error {
 	token := os.Getenv(envBridgeToken)
 	if token == "" {
@@ -83,8 +85,11 @@ const consoleDevice = "/dev/console"
 // console. The runner's own log goes to the journal, which stays inside the
 // VM; the console is what the host quotes when it reports the runner gone, so
 // this is the one line that turns "runner disconnected" into a cause. The
-// runner cannot come back after this: the token it registered with was
-// unlinked at startup, so the restarted service has nothing to connect with.
+// runner gets here only when it could not register at all, or when a broken
+// bridge stayed broken for all of its reconnect attempts. It cannot come back
+// after this: the token it registered with was unlinked at startup and the
+// reconnect secret lived only in this process, so the restarted service has
+// nothing to connect with.
 func reportFatalToConsole(err error) {
 	f, openErr := os.OpenFile(consoleDevice, os.O_WRONLY|syscall.O_NOCTTY, 0)
 	if openErr != nil {
