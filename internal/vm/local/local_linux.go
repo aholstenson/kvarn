@@ -15,10 +15,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,10 +49,8 @@ type ovmfFirmware struct {
 }
 
 type Provider struct {
-	mu       sync.Mutex
-	vms      map[string]*vmInstance
-	nextCID  atomic.Uint32
-	nextPort atomic.Uint32
+	mu  sync.Mutex
+	vms map[string]*vmInstance
 	// run holds the temp files and the VM table of the VMs of this
 	// Provider.
 	run runHolder
@@ -71,9 +67,8 @@ var (
 // reaches a rebuilt gateway.
 const gatewayMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
 
-// NewProvider creates a Provider, cleans up after kvarn processes that have
-// exited, and seeds the vsock CID counter above any CIDs still in use so a
-// fresh start can't collide with surviving guests.
+// NewProvider creates a Provider and cleans up after kvarn processes that
+// have exited.
 //
 // The cleanup touches only the run directories that no live process holds,
 // so it is safe while other kvarn processes run VMs on this host. A QEMU
@@ -89,12 +84,6 @@ func NewProvider() *Provider {
 	sweepRunDirs(tmp, time.Now(), func(dir string) { reapRunDir(dir, "/proc", terminatePID) })
 	reapLegacyTable(vmtable.LegacyPath(), "/proc", terminatePID)
 	sweepLegacyVMFiles(tmp)
-
-	if highest := highestCID(walkQEMUProcs("/proc")); highest > 0 {
-		// allocateCID does nextCID.Add(1)+2, so storing (highest-2) makes the
-		// next call yield (highest+1), safely above all running guests.
-		p.nextCID.Store(highest - 2)
-	}
 	return p
 }
 
@@ -218,6 +207,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	// Track temp files for cleanup on failure.
 	var tmpDisk, tmpSeed, tmpVars, qmpSock string
 	var hostNet *qemuNetwork
+	var listener net.Listener
 	var cmd *exec.Cmd
 	success := false
 	defer func() {
@@ -227,6 +217,9 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 		if cmd != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
+		}
+		if listener != nil {
+			_ = listener.Close()
 		}
 		if hostNet != nil {
 			hostNet.Close()
@@ -252,9 +245,20 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 		return nil, nil, fmt.Errorf("create disk overlay: %w", err)
 	}
 
-	// Allocate unique CID and vsock port for this VM.
-	cid := p.allocateCID()
-	vsockPort := p.allocatePort()
+	// Pick the CID and bind the vsock port the runner dials before the seed
+	// ISO tells the guest about the port.
+	cid, err := p.allocateCID()
+	if err != nil {
+		return nil, nil, err
+	}
+	listener, vsockPort, err := listenVsockPort(randomVsockID,
+		func(port uint32) bool {
+			return p.inUse(func(inst *vmInstance) bool { return inst.spec.VsockPort == port })
+		},
+		func(port uint32) (net.Listener, error) { return vsock.Listen(port, nil) })
+	if err != nil {
+		return nil, nil, err
+	}
 
 	spec := machineSpec{
 		CPUs:          opts.CPUs,
@@ -380,12 +384,6 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	}
 	c.Close()
 	cancel()
-
-	// Listen on vsock for the runner to connect.
-	listener, err := vsock.Listen(vsockPort, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("vsock listen: %w", err)
-	}
 
 	id := fmt.Sprintf("local-%d", time.Now().UnixNano())
 
@@ -753,29 +751,13 @@ func (p *Provider) List(_ context.Context) ([]*vm.VM, error) {
 	return vms, nil
 }
 
-func (p *Provider) allocateCID() uint32 {
-	// CIDs 0-2 are reserved (hypervisor, local, host). nextCID starts at 0
-	// (yielding CID 3 on first call) or is pre-seeded by NewProvider() to
-	// avoid collisions with already-running VMs after an orchestrator restart.
-	// A resumed VM keeps the CID it was saved with, which the counter of
-	// this process may not have passed yet, so a CID in use is skipped.
-	for {
-		cid := p.nextCID.Add(1) + 2
-		if !p.inUse(func(inst *vmInstance) bool { return inst.cid == cid }) {
-			return cid
-		}
-	}
-}
-
-func (p *Provider) allocatePort() uint32 {
-	// Start vsock ports at 1024 to avoid privileged range. A resumed VM keeps
-	// its port, so a port in use is skipped.
-	for {
-		port := p.nextPort.Add(1) + 1023
-		if !p.inUse(func(inst *vmInstance) bool { return inst.spec.VsockPort == port }) {
-			return port
-		}
-	}
+// allocateCID picks a random guest CID that no VM on this host holds. A
+// resumed VM keeps the CID it was saved with, so the VMs of this Provider
+// are checked as well as the kernel.
+func (p *Provider) allocateCID() (uint32, error) {
+	return pickGuestCID(randomVsockID,
+		func(cid uint32) bool { return p.inUse(func(inst *vmInstance) bool { return inst.cid == cid }) },
+		guestCIDFree)
 }
 
 // inUse reports whether a VM in the map matches.
@@ -807,70 +789,6 @@ func terminatePID(pid int) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	_ = proc.Kill()
-}
-
-// procEntry is one /proc/<pid> snapshot used by CID seeding.
-// cid is 0 when the process is not a vhost-vsock-pci guest.
-type procEntry struct {
-	pid  int
-	cid  uint32
-	comm string
-}
-
-// walkQEMUProcs scans procRoot for numeric PID directories and returns a
-// snapshot of each one with its guest-cid (if any) and comm, for CID
-// seeding. procRoot is a parameter so tests can supply a fake tree.
-func walkQEMUProcs(procRoot string) []procEntry {
-	entries, err := os.ReadDir(procRoot)
-	if err != nil {
-		return nil
-	}
-	var out []procEntry
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		cid := readCIDFromCmdline(filepath.Join(procRoot, e.Name(), "cmdline"))
-		comm := readComm(filepath.Join(procRoot, e.Name(), "comm"))
-		if cid == 0 && !isQEMUComm(comm) {
-			continue
-		}
-		out = append(out, procEntry{pid: pid, cid: cid, comm: comm})
-	}
-	return out
-}
-
-// highestCID returns the largest cid in entries, or 0 if none have one.
-func highestCID(entries []procEntry) uint32 {
-	var highest uint32
-	for _, e := range entries {
-		if e.cid > highest {
-			highest = e.cid
-		}
-	}
-	return highest
-}
-
-// scanHighestQEMUCIDFromProc is the original highest-CID helper, kept as a thin
-// wrapper so existing tests in local_linux_test.go continue to assert against
-// the same surface.
-func scanHighestQEMUCIDFromProc(procRoot string) uint32 {
-	return highestCID(walkQEMUProcs(procRoot))
-}
-
-// readComm reads /proc/<pid>/comm and returns the trimmed value. Linux
-// truncates comm to 15 bytes, so callers must match by prefix rather than by
-// equality with a full executable name.
-func readComm(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimRight(string(data), "\n")
 }
 
 func findQEMU() (string, error) {

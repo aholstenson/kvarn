@@ -37,3 +37,11 @@ func RunDirOf(p *Provider) (string, error) {
 	}
 	return r.path, nil
 }
+
+// The vsock allocators, exported for unit tests with an injected random
+// source, probe and listen function.
+var (
+	PickGuestCID    = pickGuestCID
+	ListenVsockPort = listenVsockPort
+	RandomVsockID   = randomVsockID
+)
