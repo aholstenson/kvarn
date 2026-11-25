@@ -102,13 +102,18 @@ type interactiveRun struct {
 	mode       *coding.Mode
 	fr         *resolvedForge
 	prBehavior forgeconfig.Behavior
-	costLimits limits.Limits
+	costLimits limits.Interactive
 	rc         *repocontext.RepoContext
 	branch     string
 	baseCommit string
-	tracker    *cost.Tracker
 
 	mu sync.Mutex
+	// tracker is the session's cost tracker. It is set once, under mu, when
+	// the run is ready; a budget raise can reach the run before that.
+	tracker *cost.Tracker
+	// pendingMaxUSD is a session total raised before the tracker existed.
+	// The tracker takes it when it is made. Zero when there is none.
+	pendingMaxUSD float64
 	// The live half. All nil while the run is detached from a VM.
 	sandbox      Sandbox
 	lease        scheduler.Lease
@@ -309,7 +314,10 @@ func (r *interactiveRun) start() bool {
 
 	log.Info("interactive session started", "repo", spec.proj.RepoURL)
 	userDefaults := s.loadUserDefaults(r.ctx, log)
-	r.costLimits = limits.Resolve(spec.proj, userDefaults, modeName)
+	r.costLimits = limits.ResolveInteractive(spec.proj, userDefaults, modeName)
+	if sess, err := s.sessionMgr.Get(r.ctx, r.id); err == nil {
+		r.applyRaisedBudget(sess)
+	}
 
 	if err := os.RemoveAll(r.clonePath); err != nil {
 		return fail(fmt.Errorf("prepare the session directory: %w", err))
@@ -352,7 +360,7 @@ func (r *interactiveRun) start() bool {
 	r.baseCommit = base
 	r.checkpoint = base
 	r.extractBase = base
-	r.tracker = r.newTracker(cost.Report{})
+	r.setTracker(r.newTracker(cost.Report{}))
 	if err := r.saveSuspendInfo(); err != nil {
 		log.Warn("failed to record where the session's work is", "error", err)
 	}
@@ -445,17 +453,73 @@ func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []a
 	}
 }
 
+// applyRaisedBudget puts a session total a client raised in place of the
+// configured one. A raise is for one session and survives restarts, so it
+// wins over the configuration that was in force when the run was made.
+func (r *interactiveRun) applyRaisedBudget(sess *session.Session) {
+	if sess.BudgetMaxUSD > 0 {
+		r.costLimits.MaxCostUSD = sess.BudgetMaxUSD
+	}
+}
+
+// setTracker installs the session's tracker, with a raise that arrived while
+// the run was not ready yet.
+func (r *interactiveRun) setTracker(t *cost.Tracker) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pendingMaxUSD > 0 {
+		t.SetMaxUSD(r.pendingMaxUSD)
+		r.pendingMaxUSD = 0
+	}
+	r.tracker = t
+}
+
+// costTracker returns the session's tracker, or nil while the run is not
+// ready.
+func (r *interactiveRun) costTracker() *cost.Tracker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tracker
+}
+
+// currentTurn returns the turn in progress, or 0 between turns.
+func (r *interactiveRun) currentTurn() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.busy == activityIdle {
+		return 0
+	}
+	return r.turn
+}
+
+// budgetSpentText says that the session total is spent and what the user can
+// do about it.
+func (r *interactiveRun) budgetSpentText() string {
+	limit := r.tracker.Limit().MaxUSD
+	ceiling := max(r.costLimits.MaxCostCeilingUSD, limit)
+	if ceiling > limit {
+		return fmt.Sprintf("the session's budget of $%.2f is spent; raise it with RaiseSessionBudget "+
+			"(kvarn chat budget) up to $%.2f, or submit the work that exists", limit, ceiling)
+	}
+	return fmt.Sprintf("the session's budget of $%.2f is spent and at its ceiling; submit the work that exists or end the session", limit)
+}
+
 // newTracker builds the session's cost tracker. prior is what the session
 // spent before, in an earlier process; the budget applies to the sum.
+//
+// The tracker has two caps. The session total stops the turn in progress and
+// every later turn until a client raises it. The turn cap stops only the turn
+// that reached it. Both report a BudgetEvent before the turn ends.
 func (r *interactiveRun) newTracker(prior cost.Report) *cost.Tracker {
 	s := r.s
-	limit := cost.Limit{MaxUSD: r.costLimits.MaxCostUSD, WarnFraction: r.costLimits.WarnThreshold}
+	ceiling := r.costLimits.MaxCostCeilingUSD
 	return cost.NewTracker(cost.TrackerOpts{
-		Pricing: s.pricingManager,
-		Limit:   limit,
-		Prior:   prior,
+		Pricing:    s.pricingManager,
+		Limit:      cost.Limit{MaxUSD: r.costLimits.MaxCostUSD, WarnFraction: r.costLimits.WarnThreshold},
+		Prior:      prior,
+		TurnMaxUSD: r.costLimits.MaxTurnCostUSD,
 		// A spent budget stops the work in progress. The session survives, so
-		// the user can still end it or submit what is there.
+		// the user can still raise the budget, submit, or end the session.
 		Cancel: func(cause error) {
 			r.mu.Lock()
 			cancel := r.turnCancel
@@ -465,6 +529,7 @@ func (r *interactiveRun) newTracker(prior cost.Report) *cost.Tracker {
 			}
 		},
 		OnWarning: func(report cost.Report) {
+			limit := r.costTracker().Limit()
 			r.log.Info("cost warning threshold crossed", "usd", report.TotalUSD, "limit_usd", limit.MaxUSD)
 			s.sessionMgr.EmitEvent(r.termCtx, r.id, session.CostEvent{
 				SessionID: r.id, Kind: session.CostUpdateWarning, Report: report, Limit: limit,
@@ -472,11 +537,26 @@ func (r *interactiveRun) newTracker(prior cost.Report) *cost.Tracker {
 			s.sessionMgr.UpdateCost(r.termCtx, r.id, report)
 		},
 		OnOverBudget: func(report cost.Report) {
-			r.log.Warn("cost limit exceeded; stopping the current turn", "usd", report.TotalUSD, "limit_usd", limit.MaxUSD)
+			limit := r.costTracker().Limit()
+			r.log.Warn("session budget reached; stopping the current turn", "usd", report.TotalUSD, "limit_usd", limit.MaxUSD)
 			s.sessionMgr.EmitEvent(r.termCtx, r.id, session.CostEvent{
 				SessionID: r.id, Kind: session.CostUpdateOverBudget, Report: report, Limit: limit,
 			})
+			s.sessionMgr.EmitEvent(r.termCtx, r.id, session.BudgetEvent{
+				SessionID: r.id, Kind: session.BudgetReached, SpentUSD: report.TotalUSD,
+				LimitUSD: limit.MaxUSD, CeilingUSD: max(ceiling, limit.MaxUSD), Turn: r.currentTurn(),
+			})
 			s.sessionMgr.UpdateCost(r.termCtx, r.id, report)
+		},
+		OnTurnOverBudget: func(report cost.TurnReport) {
+			limit := r.costTracker().Limit()
+			r.log.Warn("turn reached its cap; stopping it", "turn_usd", report.TurnUSD, "turn_limit_usd", report.TurnMaxUSD)
+			s.sessionMgr.EmitEvent(r.termCtx, r.id, session.BudgetEvent{
+				SessionID: r.id, Kind: session.BudgetTurnCapReached, SpentUSD: report.Total.TotalUSD,
+				LimitUSD: limit.MaxUSD, CeilingUSD: max(ceiling, limit.MaxUSD),
+				TurnSpentUSD: report.TurnUSD, TurnLimitUSD: report.TurnMaxUSD, Turn: r.currentTurn(),
+			})
+			s.sessionMgr.UpdateCost(r.termCtx, r.id, report.Total)
 		},
 	})
 }
@@ -596,6 +676,19 @@ func (r *interactiveRun) failTurn(errText string) {
 	})
 }
 
+// refuseOverBudget answers a message that arrives after the session total
+// is spent. No turn starts; the session reports the budget again, so a
+// client that missed the first report learns how to raise it.
+func (r *interactiveRun) refuseOverBudget() {
+	report := r.tracker.Snapshot()
+	limit := r.tracker.Limit().MaxUSD
+	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.BudgetEvent{
+		SessionID: r.id, Kind: session.BudgetReached, SpentUSD: report.TotalUSD,
+		LimitUSD: limit, CeilingUSD: max(r.costLimits.MaxCostCeilingUSD, limit),
+	})
+	r.setNote("Message not run: " + r.budgetSpentText() + "; then send the message again")
+}
+
 // settle moves the session to awaiting_input once the mailbox is empty. The
 // state is written from the loop only, so it cannot race the next turn.
 //
@@ -652,8 +745,16 @@ func (r *interactiveRun) beginStep() (context.Context, func()) {
 
 // runTurn runs one turn and reports how it ended. It never ends the session:
 // a turn that fails is reported, and the session waits for the next message.
+//
+// A message that arrives after the session total is spent starts no turn. The
+// session reports the budget again and says how to raise it.
 func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	s, log := r.s, r.log
+	if r.tracker.OverBudget() {
+		r.refuseOverBudget()
+		return ""
+	}
+
 	r.mu.Lock()
 	r.turn++
 	turn := r.turn
@@ -674,11 +775,6 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 
 	if conv == nil || sb == nil {
 		end(session.TurnOutcomeFailed, "the session has no VM", "Turn failed: the session has no VM")
-		return ""
-	}
-	if r.tracker.OverBudget() {
-		msg := fmt.Sprintf("the session's cost budget of $%.2f is spent", r.costLimits.MaxCostUSD)
-		end(session.TurnOutcomeFailed, msg, "Turn not run: "+msg)
 		return ""
 	}
 
@@ -702,7 +798,9 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	r.mu.Lock()
 	r.turnActive = true
 	r.mu.Unlock()
+	r.tracker.BeginTurn()
 	res, err := conv.RunTurn(ctx, *msg)
+	r.tracker.EndTurn()
 	r.mu.Lock()
 	r.turnActive = false
 	r.mu.Unlock()
@@ -716,11 +814,25 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 		return agent.OutcomeInterrupted
 	}
 
+	// A budget stop is reported as such even when the agent returned
+	// without an error: the turn did not end on its own.
+	switch {
+	case errors.Is(cause, cost.ErrBudgetExceeded):
+		log.Warn("turn stopped: the session budget is spent", "turn", turn)
+		r.afterTurn(turn)
+		text := r.budgetSpentText()
+		end(session.TurnOutcomeBudget, text, "Turn stopped: "+text)
+		return ""
+	case errors.Is(cause, cost.ErrTurnBudgetExceeded):
+		log.Warn("turn stopped at its cap", "turn", turn)
+		r.afterTurn(turn)
+		text := fmt.Sprintf("the turn reached its cap of $%.2f", r.costLimits.MaxTurnCostUSD)
+		end(session.TurnOutcomeBudget, text, "Turn stopped: "+text+"; send a message to continue")
+		return ""
+	}
+
 	if err != nil {
 		errText := err.Error()
-		if errors.Is(cause, cost.ErrBudgetExceeded) {
-			errText = fmt.Sprintf("the session's cost budget of $%.2f is spent", r.costLimits.MaxCostUSD)
-		}
 		log.Error("turn failed", "turn", turn, "error", err)
 		r.afterTurn(turn)
 		end(session.TurnOutcomeFailed, errText, "Turn failed: "+errText)

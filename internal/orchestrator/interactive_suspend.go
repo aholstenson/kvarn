@@ -838,12 +838,13 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 	r.cfg, r.rc, r.mode, r.fr = cfg, rc, mode, fr
 	r.log = log.With("mode", mode.Name)
 	r.prBehavior = s.resolvePRBehavior(ctx, r.spec.proj, fr.cfg, cfg, userDefaults, mode.Name, log)
-	r.costLimits = limits.Resolve(r.spec.proj, userDefaults, mode.Name)
+	r.costLimits = limits.ResolveInteractive(r.spec.proj, userDefaults, mode.Name)
+	r.applyRaisedBudget(sess)
 	r.branch = r.spec.baseBranch
 	if r.spec.pr != nil {
 		r.branch = r.spec.pr.headBranch
 	}
-	r.tracker = r.newTracker(sess.Cost)
+	r.setTracker(r.newTracker(sess.Cost))
 
 	// The turn count goes on from the last turn recorded. The requests the
 	// next submit quotes are every message, unless the session has a pull

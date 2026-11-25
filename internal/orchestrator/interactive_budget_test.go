@@ -2,14 +2,19 @@ package orchestrator_test
 
 import (
 	"context"
+	"io"
+	"log/slog"
 
 	"connectrpc.com/connect/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	llms "github.com/aholstenson/llms-go"
+
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/cmd/client"
 	"github.com/aholstenson/kvarn/internal/config/apikey"
+	"github.com/aholstenson/kvarn/internal/config/project"
 	"github.com/aholstenson/kvarn/internal/orchestrator"
 	"github.com/aholstenson/kvarn/internal/orchestrator/auth"
 	"github.com/aholstenson/kvarn/internal/session"
@@ -108,5 +113,140 @@ var _ = Describe("Budget events on the wire", func() {
 		Expect(raised.LimitUsd).To(Equal(40.0))
 		Expect(raised.PreviousLimitUsd).To(Equal(20.0))
 		Expect(raised.RaisedByKeyId).To(Equal("key-1"))
+	})
+})
+
+var _ = Describe("Chat budgets", func() {
+	var (
+		ctx context.Context
+		env *suspendEnv
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		env = newSuspendEnv()
+		env.pricing = llms.NewPricingManager(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	})
+
+	sessionOf := func(id string) *session.Session {
+		GinkgoHelper()
+		sess, err := env.sessionMgr.Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		return sess
+	}
+	settlesAs := func(id string, state session.State) {
+		GinkgoHelper()
+		Eventually(func() session.State { return sessionOf(id).State }, "20s", "20ms").Should(Equal(state))
+	}
+	eventsOf := func(id string) []session.Event {
+		GinkgoHelper()
+		list, err := env.sessionMgr.ListEvents(ctx, id, 0, 10000)
+		Expect(err).NotTo(HaveOccurred())
+		out := make([]session.Event, len(list))
+		for i, we := range list {
+			out[i] = we.Event
+		}
+		return out
+	}
+	budgetEvents := func(id string) []session.BudgetEvent {
+		var out []session.BudgetEvent
+		for _, e := range eventsOf(id) {
+			if b, ok := e.(session.BudgetEvent); ok {
+				out = append(out, b)
+			}
+		}
+		return out
+	}
+	turns := func(id string, phase session.TurnPhase) []session.TurnEvent {
+		var out []session.TurnEvent
+		for _, e := range eventsOf(id) {
+			if t, ok := e.(session.TurnEvent); ok && t.Phase == phase {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	turnsEnded := func(id string) func() int {
+		return func() int { return len(turns(id, session.TurnEnded)) }
+	}
+	startIdle := func(svc *orchestrator.Service) string {
+		GinkgoHelper()
+		resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "add a greeting", Interactive: true})
+		Expect(err).NotTo(HaveOccurred())
+		settlesAs(resp.SessionId, session.StateAwaitingInput)
+		return resp.SessionId
+	}
+	send := func(svc *orchestrator.Service, id, text string) {
+		GinkgoHelper()
+		_, err := svc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: id, Text: text})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	usd := func(v float64) *float64 { return &v }
+	// spendOn makes the given turns spend dollars each.
+	spendOn := func(dollars float64, turnNumbers ...int) {
+		env.chat.spend = func(turn int) int {
+			for _, n := range turnNumbers {
+				if n == turn {
+					return int(dollars / 3 * 1_000_000)
+				}
+			}
+			return 0
+		}
+	}
+
+	It("stops a turn at the turn cap and runs the next message", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(20), MaxTurnCostUSD: usd(2)}
+		spendOn(3, 2)
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+
+		send(svc, id, "do a lot")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+		ended := turns(id, session.TurnEnded)
+		Expect(ended[1].Outcome).To(Equal(session.TurnOutcomeBudget))
+		Expect(ended[1].Error).To(ContainSubstring("$2.00"))
+		Expect(budgetEvents(id)).To(ConsistOf(
+			And(
+				HaveField("Kind", session.BudgetTurnCapReached),
+				HaveField("Turn", 2),
+				HaveField("TurnLimitUSD", 2.0),
+				HaveField("TurnSpentUSD", BeNumerically("~", 3, 0.01)),
+				HaveField("LimitUSD", 20.0),
+				HaveField("CeilingUSD", 80.0),
+			),
+		))
+
+		send(svc, id, "a small change")
+		Eventually(turnsEnded(id), "20s").Should(Equal(3))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(turns(id, session.TurnEnded)[2].Outcome).To(Equal(session.TurnOutcomeReply))
+	})
+
+	It("stops the session at its total and refuses the next message", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(5), MaxTurnCostUSD: usd(10)}
+		spendOn(6, 2)
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+
+		send(svc, id, "do a lot")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+		ended := turns(id, session.TurnEnded)
+		Expect(ended[1].Outcome).To(Equal(session.TurnOutcomeBudget))
+		Expect(ended[1].Error).To(ContainSubstring("budget of $5.00 is spent"))
+		Expect(budgetEvents(id)).To(ConsistOf(And(
+			HaveField("Kind", session.BudgetReached),
+			HaveField("Turn", 2),
+			HaveField("LimitUSD", 5.0),
+			HaveField("CeilingUSD", 20.0),
+			HaveField("SpentUSD", BeNumerically("~", 6, 0.01)),
+		)))
+
+		send(svc, id, "one more thing")
+		Eventually(func() []session.BudgetEvent { return budgetEvents(id) }, "10s").Should(HaveLen(2))
+		Eventually(func() string { return sessionOf(id).Message }, "10s").Should(ContainSubstring("RaiseSessionBudget"))
+		Expect(turns(id, session.TurnStarted)).To(HaveLen(2), "no turn starts over the session total")
+		Expect(sessionOf(id).State).To(Equal(session.StateAwaitingInput), "the session stays open")
 	})
 })

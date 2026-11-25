@@ -17,6 +17,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	llms "github.com/aholstenson/llms-go"
+
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/config/credential"
@@ -257,6 +259,10 @@ type suspendEnv struct {
 
 	// caPEM is the proxy CA every new VM reports.
 	caPEM []byte
+	// limits is the project's interactive budget, and pricing what turns
+	// are priced with. Both are read when a process boots.
+	limits  project.InteractiveLimits
+	pricing *llms.PricingManager
 
 	mu         sync.Mutex
 	sandboxes  []*snapSandbox
@@ -340,7 +346,7 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		JobsDir:  e.jobsDir,
 		Provider: e.provider,
 		ProjectStore: &memProjectStore{projects: map[string]*project.Project{
-			"test-project": {Name: "test-project", RepoURL: e.bareDir, DefaultBranch: "main", Forge: "test-forge"},
+			"test-project": {Name: "test-project", RepoURL: e.bareDir, DefaultBranch: "main", Forge: "test-forge", Interactive: e.limits},
 		}},
 		CredentialStore: &memCredentialStore{creds: map[string]*credential.Credential{
 			"test-cred": {Name: "test-cred", Config: map[string]string{"token": "ghp_fake"}},
@@ -355,6 +361,7 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		SandboxReattacher: reattach,
 		Scheduler:         sched,
 		Interactive:       policy,
+		PricingManager:    e.pricing,
 	})
 	DeferCleanup(stop, svc)
 	return svc

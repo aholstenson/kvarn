@@ -19,6 +19,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	llms "github.com/aholstenson/llms-go"
+
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/attachment"
@@ -50,8 +52,26 @@ type chatAgent struct {
 	onTurn func(workDir string, msg agent.UserMessage)
 	// marksFinal makes the agent report its reply as a final message itself.
 	marksFinal bool
-	running    atomic.Bool
+	// spend, when set, gives the input tokens of a priced model that turn n
+	// of the conversation spends. A turn that its budget stops returns the
+	// context's error, as the real agent does.
+	spend   func(turn int) int
+	running atomic.Bool
 }
+
+// spendModel is the model a chatAgent's spend is recorded against. Its price
+// is $3 per million input tokens.
+const spendModel = "anthropic/claude-sonnet-4-6"
+
+// spendRecorder records token use the way a provider call does.
+type spendRecorder struct{ counters map[string]int }
+
+func (s *spendRecorder) Counter(string) llms.Counter     { return noopLLMCounter{} }
+func (s *spendRecorder) GetCounters() map[string]int { return s.counters }
+
+type noopLLMCounter struct{}
+
+func (noopLLMCounter) Add(int) {}
 
 func (a *chatAgent) Start(_ context.Context, actx *agent.Context) (agent.Conversation, error) {
 	return &scriptedConversation{a: &scriptedAgent{title: "batch"}, agentCtx: actx}, nil
@@ -108,7 +128,7 @@ func (c *chatConversation) RunTurn(ctx context.Context, msg agent.UserMessage) (
 	a := c.a
 	a.mu.Lock()
 	a.messages = append(a.messages, msg)
-	hold, question, onTurn := a.hold, a.question, a.onTurn
+	hold, question, onTurn, spend := a.hold, a.question, a.onTurn, a.spend
 	a.question = nil
 	a.mu.Unlock()
 
@@ -135,6 +155,16 @@ func (c *chatConversation) RunTurn(ctx context.Context, msg agent.UserMessage) (
 		}
 	}
 	c.actx.OnProgress(agent.ProgressToolUse{ToolID: "write_file", ArgumentsJSON: `{}`})
+
+	if spend != nil && c.actx.Cost != nil {
+		if tokens := spend(turn); tokens > 0 {
+			c.actx.Cost.Recorder().RecordSuccess(spendModel, &spendRecorder{counters: map[string]int{"input_tokens": tokens}})
+			c.actx.Cost.CheckBudget()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+	}
 
 	if hold != nil {
 		select {
