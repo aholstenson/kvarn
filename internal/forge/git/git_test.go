@@ -2,6 +2,7 @@ package forgegit_test
 
 import (
 	"context"
+	"errors"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -97,6 +98,9 @@ var _ = Describe("Git Forge", func() {
 			_, err := g.FindPullRequest(context.Background(), forge.FindPROpts{})
 			Expect(err).To(MatchError(ContainSubstring("not supported")))
 			Expect(forge.IsTransient(err)).To(BeFalse())
+			// A plain git host has no pull requests, which a caller can only
+			// tell from a refusal by this marker.
+			Expect(errors.Is(err, errors.ErrUnsupported)).To(BeTrue())
 
 			err = g.AddLabels(context.Background(), forge.AddLabelsOpts{})
 			Expect(err).To(MatchError(ContainSubstring("not supported")))

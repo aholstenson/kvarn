@@ -491,6 +491,7 @@ func (w *deliveryWorker) finish(
 	od *ownedDelivery, d *session.Delivery, plan *deliveryPlan, res attemptResult, err error, log *slog.Logger,
 ) {
 	ctx := context.Background()
+	w.s.recordAbandonedBranch(plan, res)
 	outcome := "delivered"
 	if plan.Interactive {
 		switch res {

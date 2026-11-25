@@ -388,7 +388,8 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 // A commit that reached a pull request is where the next submit continues
 // from, as after a delivery that landed. A branch pushed without a pull
 // request is left alone, and the next submit opens its pull request from a
-// new branch.
+// new branch. The delivery worker records that branch in the session store,
+// and the sweep in branchsweep.go deletes it from the forge later.
 func recoverPushedDelivery(ctx context.Context, plan *deliveryPlan) string {
 	if plan.ClonePath == "" || !dirExists(plan.ClonePath) {
 		return ""

@@ -294,6 +294,11 @@ var _ = Describe("A chat delivery that fails after its push", func() {
 		h.settlesAs(id, session.StateAwaitingInput)
 		Expect(branches()).To(HaveLen(1))
 		first := branches()[0]
+		abandoned, err := h.env.sessionMgr.ListAbandonedBranches(h.ctx, time.Now().Add(time.Second))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(abandoned).To(HaveLen(1))
+		Expect(abandoned[0].Branch).To(Equal(first))
+		Expect(abandoned[0].Commit).To(Equal(gitIn(h.env.bareDir, "rev-parse", "refs/heads/"+first)))
 
 		h.env.forgeInst.mu.Lock()
 		h.env.forgeInst.prErr = nil

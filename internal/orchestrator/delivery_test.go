@@ -218,6 +218,21 @@ var _ = Describe("Delivery retries", func() {
 		Expect(forgeInst.commentCalls).To(Equal(1))
 	})
 
+	It("records the branch of a run whose pull request the forge refuses", func() {
+		forgeInst.prErr = &forge.APIError{Op: "create PR", StatusCode: 422, Body: "head branch is protected"}
+
+		id := start(newService(0))
+		Eventually(stateOf(id), 5*time.Second).Should(Equal(session.StateFailed))
+
+		branches, err := sessionMgr.ListAbandonedBranches(context.Background(), time.Now().Add(time.Second))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(branches).To(HaveLen(1))
+		Expect(branches[0].Project).To(Equal("test-project"))
+		Expect(branches[0].SessionID).To(Equal(id))
+		Expect(branches[0].Branch).To(Equal(mockScm.lastPushOpts.Branch))
+		Expect(branches[0].Commit).NotTo(BeEmpty())
+	})
+
 	It("fails the run once the retry window has run out", func() {
 		mockScm.pushErr = unreachable
 
@@ -229,6 +244,9 @@ var _ = Describe("Delivery retries", func() {
 		Expect(sess.Error).To(MatchRegexp(`gave up after \d+ attempts`))
 		Expect(forgeInst.prCalls).To(BeZero())
 		Expect(pendingClones()).To(BeEmpty())
+		branches, err := sessionMgr.ListAbandonedBranches(context.Background(), time.Now().Add(time.Second))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(branches).To(BeEmpty(), "nothing reached the forge")
 	})
 
 	It("cancels a delivery that waits for its next attempt", func() {

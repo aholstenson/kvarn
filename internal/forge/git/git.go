@@ -3,6 +3,7 @@ package forgegit
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/aholstenson/kvarn/internal/forge"
 	"github.com/aholstenson/kvarn/internal/scm"
@@ -76,8 +77,11 @@ func (g *Git) UpdatePullRequest(_ context.Context, _ forge.UpdatePROpts) error {
 	return forge.Permanent(errors.New("updating pull requests is not supported by the git forge"))
 }
 
+// FindPullRequest wraps errors.ErrUnsupported, because a caller that asks
+// whether a pull request uses a branch can read that as "no": a plain git
+// host has none.
 func (g *Git) FindPullRequest(_ context.Context, _ forge.FindPROpts) (*forge.PullRequest, error) {
-	return nil, forge.Permanent(errors.New("finding pull requests is not supported by the git forge"))
+	return nil, forge.Permanent(fmt.Errorf("finding pull requests is not supported by the git forge: %w", errors.ErrUnsupported))
 }
 
 func (g *Git) AddLabels(_ context.Context, _ forge.AddLabelsOpts) error {
