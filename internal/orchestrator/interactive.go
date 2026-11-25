@@ -1123,7 +1123,14 @@ func (r *interactiveRun) requestSubmit() error {
 		return errors.New("the previous submit is still being delivered; wait for it to finish")
 	}
 	r.mu.Lock()
-	if !r.started || r.busy != activityIdle || r.hasWork() {
+	switch {
+	case !r.started:
+		r.mu.Unlock()
+		return errors.New("the session is still starting; submit once it waits for input")
+	case r.busy == activitySubmit:
+		r.mu.Unlock()
+		return errors.New("a submit is running already")
+	case r.busy != activityIdle || r.hasWork():
 		r.mu.Unlock()
 		return errors.New("a turn is running; interrupt it or wait for it to end")
 	}
