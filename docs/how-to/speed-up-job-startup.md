@@ -171,6 +171,53 @@ stay byte-stable while any VM is using it. Cached images satisfy this; a local
 `task image:build`, which rewrites `dist/<arch>/disk.qcow2` in place, does not —
 don't rebuild the image while jobs are running against it.
 
+## Where the boot time goes
+
+Each boot that succeeds reports how long each of its phases took. Use it to
+find the phase to make faster before you change a setting above. A boot is
+the first start of a job or a chat, and also each resume of a suspended chat.
+
+`kvarn jobs watch` and `kvarn chat` show one line when the sandbox is ready:
+
+```
+14:02:44 [boot] booted in 41s (backlog 1.2s, clone 1.8s, vm_create 9.1s, runner_connect 2.4s, dependencies 25s)
+```
+
+The line names only phases of 0.1 s or more. The total starts when the job
+entered the backlog, or when the resume started, and it is a little more than
+the sum of the phases, because the short steps between them are not phases.
+The same data is in the orchestrator log as one `sandbox ready` line, with a
+`<phase>_ms` field for each phase and `total_ms` for the whole boot.
+
+| Phase | What it measures | What makes it faster |
+| --- | --- | --- |
+| `backlog` | Wait in the backlog until the run started | More capacity; see [Tune host capacity](tune-host-capacity.md) |
+| `staging` | Wait for a clone permit | A higher `max_concurrent_clones` |
+| `clone` | Clone of the repository on the host | A warm mirror, a smaller `clone_depth` |
+| `config` | Read `kvarn.yml`, settle the mode, plan the attachments | — |
+| `merge_base` | Fetch of a pull request's base branch | A warm mirror |
+| `admission` | Wait in the scheduler for capacity | More capacity, smaller VM requests |
+| `vm_create` | The provider's VM create, all attempts added together | A pre-pulled disk image (`kvarn image pull`) |
+| `runner_connect` | Wait for the runner in the guest to register | — (guest boot time) |
+| `guest_config` | Proxy CA, host aliases and git identity in the guest | — |
+| `transfer` | Upload of the repository and checkout in the guest | A smaller `clone_depth` |
+| `cache_restore` | Restore of the tool caches | Smaller cache paths |
+| `dependencies` | Install of the `kvarn.yml` dependencies | The Nix binary cache, fewer dependencies |
+| `tools` | Profile scripts, shell session and tool provisioning | — |
+| `setup` | The `kvarn.yml` setup steps and health checks | Faster setup steps |
+| `snapshot_restore` | Restore of a chat's VM from a memory snapshot | — |
+
+With `--otel-metrics-enabled`, the histogram `kvarn.sandbox.boot_phase_seconds`
+records every phase with the labels `project`, `kind` and `phase`. The phase
+`total` is the whole boot. `kind` is `start` for the first boot,
+`snapshot_resume` for a chat that resumed from a memory snapshot, and
+`cold_resume` for a chat that resumed on a new VM from its checkpoint. A cold
+resume also keeps the time of a snapshot that did not resume. Compare one
+project's phases across many boots: a large `dependencies` share means a
+prepared disk per project would help, and a large `vm_create` plus
+`runner_connect` share means VMs that are already booted would help. A boot
+that fails is not reported.
+
 ## What the log tells you
 
 At info level the orchestrator logs the work it actually did and the time it
