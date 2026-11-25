@@ -3,8 +3,11 @@ package orchestrator_test
 import (
 	"time"
 
+	"connectrpc.com/connect/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 
 	"github.com/aholstenson/kvarn/internal/orchestrator"
 	"github.com/aholstenson/kvarn/internal/session"
@@ -88,5 +91,69 @@ var _ = Describe("Messages across a restart", func() {
 		Consistently(h.state(id), "500ms").Should(Equal(session.StateSuspended))
 		h.turn(second, id, "and a toast")
 		Expect(texts()).To(Equal([]string{h.env.chat.received()[0].Text, "add a farewell", "and a toast"}))
+	})
+})
+
+var _ = Describe("Chats on a draining host", func() {
+	var h *chatHarness
+
+	BeforeEach(func() {
+		h = newChatHarness()
+	})
+
+	texts := func() []string {
+		var out []string
+		for _, m := range h.env.chat.received() {
+			out = append(out, m.Text)
+		}
+		return out
+	}
+	suspendedChat := func(svc *orchestrator.Service) string {
+		GinkgoHelper()
+		id := h.startIdle(svc)
+		_, err := svc.SuspendSession(h.ctx, &v1.SuspendSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		h.settlesAs(id, session.StateSuspended)
+		return id
+	}
+	drain := func(svc *orchestrator.Service, on bool) {
+		GinkgoHelper()
+		_, err := svc.SetDrain(h.ctx, &v1.SetDrainRequest{Draining: on, Reason: "upgrade"})
+		Expect(err).NotTo(HaveOccurred())
+	}
+
+	It("refuses a resume, keeps a message and runs it when the drain ends", func() {
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := suspendedChat(svc)
+		drain(svc, true)
+
+		_, err := svc.ResumeSession(h.ctx, &v1.ResumeSessionRequest{SessionId: id})
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnavailable))
+		Expect(err.Error()).To(ContainSubstring("draining"))
+		_, err = svc.SubmitSession(h.ctx, &v1.SubmitSessionRequest{SessionId: id})
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnavailable))
+
+		resp := h.send(svc, id, "add a farewell")
+		Expect(resp.Queued).To(BeTrue())
+		Eventually(h.message(id), "10s").Should(ContainSubstring("draining"))
+		Consistently(h.state(id), "500ms").Should(Equal(session.StateSuspended))
+		Expect(texts()).NotTo(ContainElement("add a farewell"))
+
+		drain(svc, false)
+		Eventually(texts, "20s").Should(ContainElement("add a farewell"))
+		h.settlesAs(id, session.StateAwaitingInput)
+	})
+
+	It("runs a message sent during a drain after a restart", func() {
+		first := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := suspendedChat(first)
+		drain(first, true)
+		h.send(first, id, "add a farewell")
+		Eventually(h.message(id), "10s").Should(ContainSubstring("draining"))
+		stop(first)
+
+		h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		Eventually(texts, "20s").Should(ContainElement("add a farewell"))
+		h.settlesAs(id, session.StateAwaitingInput)
 	})
 })

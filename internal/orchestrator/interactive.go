@@ -184,6 +184,12 @@ type interactiveRun struct {
 	// or capacity pressure asked for waits in the mailbox, so the policy does
 	// not ask twice.
 	suspendPending bool
+	// held are the commands that need a VM while the session is suspended
+	// and the host drains. They wait, in order, until the drain ends. A
+	// process that stops first loses them from memory, but a message is in
+	// the event log after the newest one the agent had, so the next process
+	// runs it.
+	held []runCommand
 
 	wake      chan struct{}
 	startedAt time.Time
@@ -667,6 +673,13 @@ func (r *interactiveRun) loop() {
 		if !ok {
 			return
 		}
+		if r.holdForDrain(cmd) {
+			if cmd.done != nil {
+				close(cmd.done)
+			}
+			r.settle()
+			continue
+		}
 		switch cmd.kind {
 		case commandMessage:
 			// A message to a suspended session resumes it first.
@@ -738,6 +751,46 @@ func (r *interactiveRun) consumeLocked(prompt bool, seq int64) {
 		r.consumed.Prompt = true
 	}
 	r.consumed.MessagesThrough = max(r.consumed.MessagesThrough, seq)
+}
+
+// holdForDrain keeps a command that needs a VM from resuming the session
+// while the host drains: a drain comes before a restart, and a VM started now
+// would be suspended again or lost. A message or a submit waits for the drain
+// to end; a resume is dropped, since the next message resumes the session
+// anyway. A command also waits when an earlier one waits, so the order stays.
+func (r *interactiveRun) holdForDrain(cmd runCommand) bool {
+	switch cmd.kind {
+	case commandMessage, commandSubmit, commandResume:
+	default:
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.suspended || (len(r.held) == 0 && !r.s.isDraining()) {
+		return false
+	}
+	if cmd.kind != commandResume {
+		r.held = append(r.held, cmd)
+		r.note = "Message recorded; the host is draining, so the session resumes when the drain ends or after a restart"
+	}
+	return true
+}
+
+// releaseHeld puts the commands held during a drain back at the front of the
+// mailbox, in their order.
+func (r *interactiveRun) releaseHeld() {
+	r.mu.Lock()
+	if len(r.held) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	r.queue = append(r.held, r.queue...)
+	r.held = nil
+	r.mu.Unlock()
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 // setNote sets the message the session shows when it next waits.

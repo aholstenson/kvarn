@@ -219,6 +219,9 @@ func (s *Service) SubmitSession(ctx context.Context, req *v1.SubmitSessionReques
 		return nil, connect.Errorf(connect.CodeFailedPrecondition,
 			"session %s is %s; a submit needs it to wait for input", sess.ID, sess.State)
 	}
+	if sess.State == session.StateSuspended && s.isDraining() {
+		return nil, errDrainingResume(sess.ID)
+	}
 	run, err := s.liveRun(ctx, sess)
 	if err != nil {
 		return nil, err
@@ -286,6 +289,9 @@ func (s *Service) ResumeSession(ctx context.Context, req *v1.ResumeSessionReques
 		// Live or resuming already.
 		return resp, nil
 	}
+	if s.isDraining() {
+		return nil, errDrainingResume(sess.ID)
+	}
 	run, err := s.liveRun(ctx, sess)
 	if err != nil {
 		return nil, err
@@ -294,6 +300,15 @@ func (s *Service) ResumeSession(ctx context.Context, req *v1.ResumeSessionReques
 		return nil, connect.Errorf(connect.CodeUnavailable, "session %s is closing", sess.ID)
 	}
 	return resp, nil
+}
+
+// errDrainingResume refuses a call that would resume a session while the
+// host drains. A message is still accepted; it runs once the session can
+// resume.
+func errDrainingResume(sessionID string) error {
+	return connect.Errorf(connect.CodeUnavailable,
+		"session %s is suspended and the host is draining; it resumes when the drain ends or after a restart, "+
+			"and a message sent now is recorded and runs then", sessionID)
 }
 
 // EndSession closes an interactive session without delivering more. The

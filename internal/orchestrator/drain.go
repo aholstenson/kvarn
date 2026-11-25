@@ -124,6 +124,10 @@ func (s *Service) SetDrain(ctx context.Context, req *v1.SetDrainRequest) (*v1.Se
 		// Resuming has to wake the dispatcher: every pass while drained was a
 		// no-op, so without this the backlog waits for the next tick.
 		s.dispatcher.poke()
+		// The messages that suspended chats got during the drain run now.
+		for _, r := range s.liveRuns() {
+			r.releaseHeld()
+		}
 		log.Info("orchestrator resumed", "backlog_waiting", s.dispatchedCount())
 	}
 
