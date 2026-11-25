@@ -22,7 +22,9 @@ import (
 type deliveryRequest struct {
 	mode      *coding.Mode
 	sessionID string
-	sandbox   Sandbox
+	// sandbox is where the changes come from: the run's VM, or for an
+	// interactive submit the difference between two commits.
+	sandbox   changeSource
 	forgeImpl forge.Forge
 	proj      *project.Project
 	// cfg is the branch's kvarn.yml, read here for the preview sites a comment
@@ -65,6 +67,12 @@ type deliveryRequest struct {
 	// labels, commit author, and what the pull request and its comments say.
 	behavior forgeconfig.Behavior
 	log      *slog.Logger
+}
+
+// changeSource is what delivery reads the run's changes from.
+type changeSource interface {
+	ChangedFiles(ctx context.Context) ([]string, error)
+	ExtractChanges(ctx context.Context, destDir string) error
 }
 
 // deliverySinkOrder is the order sinks are attempted in, which is not the order

@@ -158,6 +158,10 @@ func (w *deliveryWorker) start(plan *deliveryPlan, cloneDir string, extras *deli
 	fail := func(err error) bool {
 		settle()
 		log.Error("failed to deliver", "error", err)
+		if plan.Interactive {
+			w.s.noteInteractiveDelivery(plan, attemptFailed, err)
+			return false
+		}
 		_ = w.s.sessionMgr.Fail(termCtx, plan.SessionID, err)
 		return false
 	}
@@ -398,7 +402,13 @@ func (w *deliveryWorker) attempt(
 	log.Warn("delivery failed; retrying", "error", err, "attempt", d.Attempts, "wait", wait)
 	msg := fmt.Sprintf("Delivery failed (%s); retrying in %s (attempt %d), until %s",
 		describeDeliveryError(err), wait.Round(time.Second), d.Attempts+1, d.Deadline.Format("15:04 MST"))
-	_ = w.s.sessionMgr.UpdateState(context.Background(), plan.SessionID, session.StateSubmitting, msg)
+	if plan.Interactive {
+		// The session goes on while its delivery waits, so its state is the
+		// run's to set.
+		w.s.noteInteractive(plan.SessionID, msg, false)
+	} else {
+		_ = w.s.sessionMgr.UpdateState(context.Background(), plan.SessionID, session.StateSubmitting, msg)
+	}
 	return attemptRetry, nil
 }
 
@@ -460,6 +470,21 @@ func (w *deliveryWorker) finish(
 ) {
 	ctx := context.Background()
 	outcome := "delivered"
+	if plan.Interactive {
+		switch res {
+		case attemptDelivered:
+		case attemptCancelled:
+			outcome = "cancelled"
+		default:
+			outcome = "failed"
+			log.Error("failed to deliver", "error", err, "attempts", d.Attempts)
+		}
+		w.s.noteInteractiveDelivery(plan, res, err)
+		w.s.instruments.RecordDeliveryEnd(ctx, plan.Project, outcome, d.Attempts)
+		w.drop(plan.SessionID)
+		w.release(plan.SessionID, od)
+		return
+	}
 	switch res {
 	case attemptDelivered:
 		if plan.FailAfter != "" {

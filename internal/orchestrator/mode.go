@@ -64,7 +64,13 @@ func resolveSubmittedMode(p startJobParams) (modeChoice, error) {
 	// A continuation defaults to the mode written for it. Nothing stops a
 	// caller naming another one — reviewing a pull request is as reasonable as
 	// revising it — so the starting point picks the default and never more.
-	if name == "" && p.modeSpec == nil && p.continues() {
+	//
+	// An interactive session defaults to the mode written for a chat. Any
+	// other mode works too: the agent runs it in its interactive form.
+	switch {
+	case name == "" && p.modeSpec == nil && p.interactive:
+		name = coding.ModeInteractive.Name
+	case name == "" && p.modeSpec == nil && p.continues():
 		name = coding.ModeFeedback.Name
 	}
 
@@ -119,9 +125,15 @@ func resolveSubmittedMode(p startJobParams) (modeChoice, error) {
 // It applies only to a resolved mode; the same check runs again on the resolved
 // mode inside the run, which is where a project-defined mode meets it — still
 // before the VM boots.
-func checkModeFeasible(mode *coding.Mode, continues bool) error {
+//
+// A mode written for a chat is refused for a one-shot job: it never delivers
+// on its own, so such a job would run to its end and deliver nothing.
+func checkModeFeasible(mode *coding.Mode, continues, interactive bool) error {
 	if mode == nil {
 		return nil
+	}
+	if mode.Interactive() && !interactive {
+		return fmt.Errorf("mode %q is for interactive sessions; start the job as an interactive session or pick another mode", mode.Name)
 	}
 	switch {
 	case mode.Start == coding.StartPullRequest && !continues:

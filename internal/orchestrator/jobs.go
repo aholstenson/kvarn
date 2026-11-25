@@ -102,6 +102,7 @@ func (s *Service) RetryJob(ctx context.Context, req *v1.RetryJobRequest) (*v1.Re
 		metadata:    sess.Metadata,
 		validation:  validation,
 		attachments: attachments,
+		interactive: sess.Interactive,
 		procedure:   kvarnv1connect.OrchestratorServiceRetryJobProcedure,
 	}
 	if sess.Continuation {

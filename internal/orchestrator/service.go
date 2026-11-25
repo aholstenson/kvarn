@@ -24,7 +24,6 @@ import (
 	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/agent/coding"
 	"github.com/aholstenson/kvarn/internal/agent/cost"
-	"github.com/aholstenson/kvarn/internal/agent/repocontext"
 	"github.com/aholstenson/kvarn/internal/attachment"
 	"github.com/aholstenson/kvarn/internal/config/apikey"
 	"github.com/aholstenson/kvarn/internal/config/credential"
@@ -36,8 +35,6 @@ import (
 	"github.com/aholstenson/kvarn/internal/dispatch"
 	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 	"github.com/aholstenson/kvarn/internal/forge"
-	"github.com/aholstenson/kvarn/internal/logging"
-	"github.com/aholstenson/kvarn/internal/nixpkgs"
 	"github.com/aholstenson/kvarn/internal/observability/metrics"
 	"github.com/aholstenson/kvarn/internal/observability/reqid"
 	"github.com/aholstenson/kvarn/internal/orchestrator/auth"
@@ -49,7 +46,6 @@ import (
 	"github.com/aholstenson/kvarn/internal/sandbox/cache"
 	"github.com/aholstenson/kvarn/internal/sandbox/transfer"
 	"github.com/aholstenson/kvarn/internal/scm"
-	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/scm/mirror"
 	"github.com/aholstenson/kvarn/internal/session"
 	"github.com/aholstenson/kvarn/internal/vm"
@@ -102,6 +98,14 @@ func (w *worklogCollector) appendToolUse(toolID, args string) {
 func (w *worklogCollector) appendToolError(toolID, errLine string) {
 	w.mu.Lock()
 	w.entries = append(w.entries, worklogEntry{kind: worklogToolError, toolID: toolID, text: errLine, isError: true})
+	w.mu.Unlock()
+}
+
+// reset drops every entry, for a log that starts again after its entries were
+// delivered.
+func (w *worklogCollector) reset() {
+	w.mu.Lock()
+	w.entries = nil
 	w.mu.Unlock()
 }
 
@@ -643,7 +647,13 @@ func (s *Service) startDispatcher(policy DispatchPolicy) {
 func (s *Service) dispatchedCount() int {
 	s.runningMu.Lock()
 	defer s.runningMu.Unlock()
-	return len(s.running)
+	n := 0
+	for _, job := range s.running {
+		if job.countsAsDispatched() {
+			n++
+		}
+	}
+	return n
 }
 
 // dispatchedPerProject counts in-flight runs by project, for the dispatcher's
@@ -653,7 +663,9 @@ func (s *Service) dispatchedPerProject() map[string]int {
 	defer s.runningMu.Unlock()
 	out := make(map[string]int, len(s.running))
 	for _, job := range s.running {
-		out[job.project]++
+		if job.countsAsDispatched() {
+			out[job.project]++
+		}
 	}
 	return out
 }
@@ -836,6 +848,10 @@ type startJobParams struct {
 	// them with the checked form from attachment.Prepare, so both arms store
 	// and compare the resolved media types.
 	attachments []attachment.File
+	// interactive asks for a chat session instead of a one-shot run: the
+	// prompt is the first turn, and nothing is delivered until the user
+	// submits.
+	interactive bool
 	// procedure names the RPC on whose behalf the submission is authorized, for
 	// the audit log that records a denial.
 	procedure string
@@ -881,6 +897,11 @@ func (s *Service) startJob(ctx context.Context, p startJobParams) (*submissionRe
 	if strings.TrimSpace(p.prompt) == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "prompt is required")
 	}
+	if p.interactive {
+		if _, ok := s.agent.(agent.InteractiveAgent); !ok {
+			return nil, connect.NewError(connect.CodeUnimplemented, "the configured agent cannot hold interactive sessions")
+		}
+	}
 	if len(p.idempotencyKey) > maxIdempotencyKeyLen {
 		return nil, connect.Errorf(connect.CodeInvalidArgument,
 			"idempotency key is %d bytes; the limit is %d", len(p.idempotencyKey), maxIdempotencyKeyLen)
@@ -905,7 +926,7 @@ func (s *Service) startJob(ctx context.Context, p startJobParams) (*submissionRe
 	if err != nil {
 		return nil, invalidArgument(err)
 	}
-	if err := checkModeFeasible(choice.resolved, p.continues()); err != nil {
+	if err := checkModeFeasible(choice.resolved, p.continues(), p.interactive); err != nil {
 		return nil, invalidArgument(err)
 	}
 
@@ -1020,6 +1041,7 @@ func (s *Service) startFresh(
 		IdempotencyKey: p.idempotencyKey,
 		Metadata:       p.metadata,
 		Attachments:    p.attachments,
+		Interactive:    p.interactive,
 	})
 	// Two copies of one retried request can both get past the lookup above; the
 	// store's uniqueness constraint is what decides between them, and the loser
@@ -1079,7 +1101,8 @@ func (s *Service) findClaimedSession(ctx context.Context, project, key string) (
 func sameSubmission(claimed *session.Session, p startJobParams, mode, modeSpecJSON, startFrom, claimedStartFrom string) error {
 	if claimed.Prompt == p.prompt && claimed.Mode == mode &&
 		claimed.ModeSpecJSON == modeSpecJSON && claimed.ValidationJSON == p.validationJSON &&
-		claimedStartFrom == startFrom && sameAttachments(claimed.Attachments, p.attachments) {
+		claimedStartFrom == startFrom && sameAttachments(claimed.Attachments, p.attachments) &&
+		claimed.Interactive == p.interactive {
 		return nil
 	}
 	return connect.Errorf(connect.CodeAlreadyExists,
@@ -1087,12 +1110,6 @@ func sameSubmission(claimed *session.Session, p startJobParams, mode, modeSpecJS
 }
 
 func (s *Service) StartJob(ctx context.Context, msg *v1.StartJobRequest) (*v1.StartJobResponse, error) {
-	// Refused rather than ignored: run as a one-shot job, an interactive
-	// request would deliver on its own, which is what the caller asked not to
-	// happen.
-	if msg.Interactive {
-		return nil, errInteractiveUnimplemented(kvarnv1connect.OrchestratorServiceStartJobProcedure)
-	}
 	validation, err := validationFromProto(msg.GetValidation())
 	if err != nil {
 		return nil, invalidArgument(err)
@@ -1110,6 +1127,7 @@ func (s *Service) StartJob(ctx context.Context, msg *v1.StartJobRequest) (*v1.St
 		metadata:       msg.GetMetadata(),
 		validation:     validation,
 		attachments:    attachments,
+		interactive:    msg.Interactive,
 		procedure:      kvarnv1connect.OrchestratorServiceStartJobProcedure,
 	}
 	// An unset start_from is the project's default branch. A set-but-empty one
@@ -1185,6 +1203,9 @@ type jobSpec struct {
 	// the run.
 	agentContext coding.ContextInput
 	pr           *prTarget
+	// interactive marks a chat session, which runs in runInteractive rather
+	// than runJob.
+	interactive bool
 }
 
 // resolvedForge carries the forge wiring for a project: its config, the
@@ -1316,15 +1337,7 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	// Resolve cost limits for this (project, mode) pair. Built-in fallbacks
 	// kick in when no user defaults or project overrides are configured, so
 	// the tracker is always created with a sane MaxCostUSD.
-	var userDefaults modelcfg.Defaults
-	if s.defaultsStore != nil {
-		d, err := s.defaultsStore.Defaults(ctx)
-		if err != nil {
-			log.Warn("failed to load user defaults; using built-in fallbacks", "error", err)
-		} else {
-			userDefaults = d
-		}
-	}
+	userDefaults := s.loadUserDefaults(ctx, log)
 	costLimits := limits.Resolve(proj, userDefaults, modeName)
 	tracker := cost.NewTracker(cost.TrackerOpts{
 		Pricing: s.pricingManager,
@@ -1352,17 +1365,8 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		},
 	})
 
-	fr, err := s.resolveForge(ctx, proj)
-	if err != nil {
-		log.Error("failed to resolve forge", "forge", proj.Forge, "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-	forgeCfg, forgeImpl, creds, cloneURL := fr.cfg, fr.impl, fr.creds, fr.cloneURL
-
-	// Clone repo first so we can read kvarn.yml before booting the VM. The
-	// clone is made in the jobs directory because a delivery that has to wait
-	// for the forge keeps it, and moving it there is then a rename.
+	// The clone is made in the jobs directory because a delivery that has to
+	// wait for the forge keeps it, and moving it there is then a rename.
 	cloneDir, err := s.deliveries.newCloneDir()
 	if err != nil {
 		log.Error("failed to create temp dir", "error", err)
@@ -1371,300 +1375,27 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	}
 	defer os.RemoveAll(cloneDir)
 
-	// The clone and the kvarn.yml read that follows it are bounded separately
-	// from the capacity pool, which cannot account for them: the footprint
-	// they resolve is the very thing the pool admits against.
-	releaseStaging, err := s.enterStaging(ctx, sessionID, log)
+	prep, err := s.prepareRun(ctx, spec, prepareOpts{
+		cloneDir:     cloneDir,
+		modeName:     modeName,
+		userDefaults: userDefaults,
+	}, log)
 	if err != nil {
-		log.Error("staging failed", "error", err)
 		s.failRun(termCtx, rootCtx, sessionID, err)
 		return
 	}
-	defer releaseStaging()
-
-	log.Info("cloning repository", "url", gitscm.RedactURL(cloneURL), "branch", branch, "destination", cloneDir)
-	s.sessionMgr.UpdateState(ctx, sessionID, session.StateCloning, "Cloning repository")
-	cloneStart := time.Now()
-
-	// Pick the SCM to use for cloning.
-	var scmImpl scm.SCM
-	if forgeImpl != nil {
-		scmImpl = forgeImpl.SCM()
-	} else {
-		scmImpl = &gitscm.Git{}
-	}
-
-	cloneDepth := scm.DefaultCloneDepth
-	if proj.CloneDepth != nil {
-		cloneDepth = *proj.CloneDepth
-	}
-	wantSHA := ""
-	if spec.pr != nil {
-		wantSHA = spec.pr.headSHA
-	}
-	if !s.cloneViaMirror(ctx, proj, cloneURL, branch, cloneDir, cloneDepth, creds, wantSHA, log) {
-		cloneOpts := scm.CloneOpts{
-			URL:         cloneURL,
-			Branch:      branch,
-			Destination: cloneDir,
-			Credentials: creds,
-			Depth:       cloneDepth,
-		}
-		if err := scmImpl.Clone(ctx, cloneOpts); err != nil {
-			log.Error("clone failed", "error", err)
-			s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("clone repository: %w", err))
-			return
-		}
-	}
-	log.Info("clone complete", "duration", logging.Elapsed(cloneStart))
-
-	// Load project config from cloned repo.
-	cfg, err := projconfig.Load(cloneDir)
-	if err != nil {
-		log.Error("failed to load project config", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("load project config: %w", err))
-		return
-	}
-
-	// The repository is on disk, so its `modes:` block is finally readable and
-	// the mode the submission asked for can be settled. Everything that reads a
-	// mode's capabilities — the agent's toolset, whether validation runs, where
-	// the result goes — happens below this point.
-	mode, err = resolveRunMode(cfg, modeName, spec.modeSpec)
-	if err != nil {
-		log.Error("failed to resolve mode", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-	if err := checkModeFeasible(mode, spec.pr != nil); err != nil {
-		log.Error("mode cannot run from here", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-	// Which attachments go into the first message is settled before the VM
-	// boots, so a file the model refuses fails the run while that is cheap,
-	// and the task message can say where each file is. A continuation lists
-	// only its own request's files, which are the only ones its session holds.
-	promptAttachments, err := s.planPromptAttachments(ctx, spec.attachments)
-	if err != nil {
-		log.Error("attachments cannot go into the prompt", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-	spec.agentContext.Attachments = attachmentRefs(spec.attachments, promptAttachments)
-	agentPrompt := mode.BuildPrompt(spec.agentContext)
-
-	// Settle what this run's pull request, commit and comments will say. Both
-	// the agent and the delivery read it, so it is resolved once, here, as soon
-	// as the repository's own block and the chosen mode are both known.
-	prBehavior := s.resolvePRBehavior(ctx, proj, forgeCfg, cfg, userDefaults, mode.Name, log)
-
-	// A run on a pull request that may commit is the one that can be asked to
-	// merge, so its base branch is fetched into the clone before the transfer
-	// ships that clone into the VM. A read-only run skips the work: it has
-	// nothing to merge with.
-	//
-	// A fork's base branch lives in another repository, so it is neither ours to
-	// merge from nor pushable — but a fork never reaches here, because a pull
-	// request from one is refused when the job is submitted.
-	mergeBaseSHA := ""
-	if spec.pr != nil && mode.WritesChanges() {
-		mergeBaseSHA = s.prepareMergeBase(ctx, proj, cloneURL, cloneDir, branch, spec.baseBranch, creds, log)
-	}
-
-	// The footprint is known, so the clone permit has done its job. Handing it
-	// back here rather than at the end of the run is the whole point: held
-	// across the wait for capacity, the number of permits would cap the queue
-	// instead of the clones.
-	releaseStaging()
-
-	// Reserve capacity before booting the VM. The footprint matches what
-	// sandbox.Start will request, so the scheduler accounts for what actually
-	// runs. Release is deferred so any provisioning failure returns the slot.
-	cpuCount := uint(0)
-	memBytes := uint64(0)
-	diskBytes := int64(0)
-	if cfg != nil {
-		cpuCount = cfg.CPUs()
-		memBytes = cfg.MemoryBytes()
-		diskBytes = cfg.DiskSizeBytes()
-	}
-	if cpuCount == 0 {
-		cpuCount = projconfig.DefaultCPUs
-	}
-	if memBytes == 0 {
-		memBytes = projconfig.DefaultMemory
-	}
-	if diskBytes == 0 {
-		diskBytes = projconfig.DefaultDiskSize
-	}
-	// Caps are read here, per job, so an operator's edit applies to the next
-	// job without a restart — the same hot-reload the stores give everything
-	// else. They then travel with the request, keeping the scheduler's policy
-	// free of config reads while it holds its lock.
-	projLimits, keyLim, err := s.resolveJobLimits(ctx, proj, spec.keyID)
-	if err != nil {
-		log.Error("failed to resolve tenant limits", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-	admitReq := scheduler.Request{
-		CPUMillis:     uint64(cpuCount) * 1000,
-		MemBytes:      memBytes,
-		DiskBytes:     uint64(diskBytes),
-		Tenant:        scheduler.Tenant{Project: proj.Name, KeyID: spec.keyID},
-		Priority:      jobPriority(proj, modeName),
-		ProjectLimits: projLimits,
-		KeyLimits:     keyLim,
-		OnWait: func(e scheduler.WaitEvent) {
-			need := fmt.Sprintf("need %d vCPU / %s memory / %s disk",
-				cpuCount, formatBytes(memBytes), formatBytes(uint64(diskBytes)))
-			if e.HostDiskLow {
-				// Free capacity is not the reason here and reporting it would
-				// send whoever reads this looking in the wrong place.
-				s.sessionMgr.UpdateState(ctx, sessionID, session.StateQueued,
-					fmt.Sprintf("Position %d in queue; host disk below reserve, admission paused (%s)",
-						e.Position, need))
-				return
-			}
-			s.sessionMgr.UpdateState(ctx, sessionID, session.StateQueued,
-				fmt.Sprintf("Position %d in queue; %s", e.Position, need))
-		},
-	}
-	admitStart := time.Now()
-	lease, err := s.scheduler.Acquire(ctx, admitReq)
-	if err != nil {
-		if errors.Is(err, scheduler.ErrTooLarge) {
-			log.Error("job exceeds scheduler capacity", "error", err)
-			s.instruments.RecordAdmissionDenied(ctx, proj.Name, "too_large")
-			s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("scheduler: job %d vCPU / %s memory / %s disk exceeds host capacity",
-				cpuCount, formatBytes(memBytes), formatBytes(uint64(diskBytes))))
-			return
-		}
-		if errors.Is(err, scheduler.ErrExceedsLimit) {
-			// Queueing would hide a misconfiguration behind a job that never
-			// starts, so this fails now and names the limit.
-			log.Error("job exceeds a configured tenant limit", "error", err)
-			s.instruments.RecordAdmissionDenied(ctx, proj.Name, "exceeds_limit")
-			s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf(
-				"scheduler: job %d vCPU / %s memory / %s disk exceeds a configured limit: %w",
-				cpuCount, formatBytes(memBytes), formatBytes(uint64(diskBytes)), err))
-			return
-		}
-		if errors.Is(err, scheduler.ErrQueueFull) {
-			// Backpressure, not a bad job: the same request would be taken
-			// against a shorter queue, so the message says to retry.
-			log.Warn("admission queue full", "error", err)
-			s.instruments.RecordAdmissionDenied(ctx, proj.Name, "queue_full")
-			s.failRun(termCtx, rootCtx, sessionID,
-				errors.New("scheduler: admission queue is full; retry when the host has caught up"))
-			return
-		}
-		log.Error("admission failed", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("admission: %w", err))
-		return
-	}
-	defer lease.Release()
-
-	waited := time.Since(admitStart)
-	s.instruments.RecordAdmissionWait(ctx, proj.Name, coding.MetricsModeLabel(modeName), waited.Seconds())
-	// The histogram gets every job; the log line is only for a wait an
-	// operator would be looking into by hand — "why did this one take so long
-	// to start" — which matches how every other wait here is logged.
-	if waited > time.Second {
-		log.Info("admitted after waiting for capacity", "duration", logging.Elapsed(admitStart))
-	}
-
-	// Load repo context (instructions + skills). Non-fatal on error.
-	rc, err := repocontext.Load(cloneDir)
-	if err != nil {
-		log.Warn("failed to load repo context", "error", err)
-		rc = &repocontext.RepoContext{}
-	}
-
-	// Resolve secrets declared in kvarn.yml. env-typed secrets become real
-	// env vars in the VM; managed secrets are exposed as per-job placeholders
-	// that the egress proxy substitutes for the real value (per scheme) just
-	// before the request leaves the host.
-	var secretEnv map[string]string
-	var managed map[string]secret.Managed
-	if cfg != nil && len(cfg.Secrets) > 0 {
-		secretEnv, managed, err = secret.Resolve(ctx, s.secretStore, proj.Name, secretRefs(cfg.Secrets))
-	}
-	if err != nil {
-		log.Error("failed to resolve secrets", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-
-	createOpts := s.createOpts
-	if len(managed) > 0 {
-		createOpts.Network.SecretInjector = egressproxy.NewPlaceholderInjector(managedSecrets(managed), log)
-	}
-
-	// The attachments' content is read only now, just before the VM boots, so
-	// a job that waited in the backlog held none of it in memory.
-	vmAttachments, err := loadAttachments(ctx, s.sessionMgr, spec.attachments,
-		func(f attachment.File) bool { return f.Delivery.InVM() })
-	if err != nil {
-		log.Error("failed to read attachments", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
-
-	// Boot VM, transfer files, configure firewall/tools/container.
-	create := s.sandboxFactory
-	if create == nil {
-		create = defaultSandboxFactory
-	}
-	sess, err := create(ctx, sandbox.Opts{
-		Provider:   s.provider,
-		CreateOpts: createOpts,
-		NixpkgsRev: nixpkgs.Shared().Rev,
-		Config:     cfg,
-		Transferer: s.transferer,
-		SourceDir:  cloneDir,
-		// The clone is untouched at this point, so its worktree is exactly
-		// HEAD: ship the repository alone and let the guest write the files.
-		PristineClone: true,
-		// The same author the host commits and pushes under, so a commit the
-		// guest makes — the merge the agent resolves, above all — is already
-		// attributed correctly before the host rebuilds it.
-		CommitIdentity: sandbox.Identity{
-			Name:  prBehavior.CommitAuthorName,
-			Email: prBehavior.CommitAuthorEmail,
-		},
-		WorkingDir:    s.workspaceDir,
-		Registry:      s.registry,
-		BridgeHandler: s.bridgeHandler,
-		CacheProvider: s.cacheProvider,
-		ProjectID:     cache.ProjectID(proj.RepoURL),
-		Namespace:     s.cacheNamespace,
-		Secrets:       secretEnv,
-		Attachments:   vmAttachments,
-		OnEvent:       s.makeEventAdapter(ctx, sessionID),
-	})
-	if err != nil {
-		log.Error("sandbox start failed", "error", err)
-		s.failRun(termCtx, rootCtx, sessionID, err)
-		return
-	}
+	defer prep.lease.Release()
+	sess := prep.sandbox
 	defer sess.Close()
 
-	// Run setup steps.
-	if cfg != nil && (len(cfg.Setup.Steps) > 0 || len(cfg.Setup.HealthChecks) > 0) {
-		log.Info("running setup steps")
-		s.sessionMgr.UpdateState(ctx, sessionID, session.StateSetup, "Running setup")
-
-		onStepDone := s.makeStepCallback(ctx, sessionID)
-		onOutput := s.makeOutputCallback(ctx, sessionID)
-		if _, err := sess.RunSetup(ctx, cfg, onStepDone, onOutput); err != nil {
-			log.Error("setup failed", "error", err)
-			s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("setup: %w", err))
-			return
-		}
-		log.Info("setup complete")
-	}
+	mode = prep.mode
+	cfg := prep.cfg
+	forgeImpl, creds, cloneURL := prep.fr.impl, prep.fr.creds, prep.fr.cloneURL
+	promptAttachments := prep.promptAttachments
+	agentPrompt := prep.agentPrompt
+	prBehavior := prep.prBehavior
+	mergeBaseSHA := prep.mergeBaseSHA
+	rc := prep.rc
 
 	// Hand off to agent.
 	log.Info("handing off to agent")
@@ -1703,85 +1434,7 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		MergeTarget: mergeTarget,
 		// Only the files the plan chose; the task message says which they are.
 		PromptAttachments: promptAttachments,
-		OnProgress: func(event agent.ProgressEvent) {
-			switch e := event.(type) {
-			case agent.ProgressTurn:
-				// The session message names what the run is doing right now.
-				// Only the start of a turn changes that answer: it replaces the
-				// tool the last state change named, which by then has finished.
-				if e.AgentID == "" && e.Phase == agent.TurnStarted {
-					s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, "thinking")
-				}
-				s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentTurnEvent{
-					SessionID: sessionID,
-					AgentID:   e.AgentID,
-					Phase:     turnPhaseToSession(e.Phase),
-					Step:      e.Step,
-					Model:     e.Model,
-					Final:     e.Final,
-				})
-			case agent.ProgressRetry:
-				s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentRetryEvent{
-					SessionID:   sessionID,
-					AgentID:     e.AgentID,
-					Step:        e.Step,
-					Attempt:     e.Attempt,
-					MaxAttempts: e.MaxAttempts,
-					Delay:       e.Delay,
-					StatusCode:  e.StatusCode,
-					Provider:    e.Provider,
-					Model:       e.Model,
-					Error:       e.Error,
-				})
-			case agent.ProgressToolUse:
-				// The worklog and the session message describe the parent's
-				// work. A sub-agent's reads are how the parent did that work,
-				// and they reach watchers through the event below.
-				if e.AgentID == "" {
-					s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, e.ToolID)
-					worklog.appendToolUse(e.ToolID, shortArgs(e.ArgumentsJSON))
-				}
-				s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentToolUseEvent{
-					SessionID:     sessionID,
-					AgentID:       e.AgentID,
-					ToolID:        e.ToolID,
-					ArgumentsJSON: e.ArgumentsJSON,
-				})
-			case agent.ProgressToolResult:
-				if e.IsError && e.AgentID == "" {
-					worklog.appendToolError(e.ToolID, firstLine(e.Result))
-				}
-				s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentToolResultEvent{
-					SessionID: sessionID,
-					AgentID:   e.AgentID,
-					ToolID:    e.ToolID,
-					Result:    e.Result,
-					IsError:   e.IsError,
-				})
-			case agent.ProgressTextMessage:
-				if e.AgentID == "" {
-					worklog.appendText(e.Text)
-				}
-				s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentMessageEvent{
-					SessionID: sessionID,
-					AgentID:   e.AgentID,
-					Text:      e.Text,
-					Final:     e.Final,
-				})
-			case agent.ProgressSubAgent:
-				s.sessionMgr.EmitEvent(ctx, sessionID, session.SubAgentEvent{
-					SessionID:   sessionID,
-					AgentID:     e.AgentID,
-					Name:        e.Name,
-					Description: e.Description,
-					Phase:       subAgentPhaseToSession(e.Phase),
-					Model:       e.Model,
-					Steps:       e.Steps,
-					Duration:    e.Duration,
-					Error:       e.Error,
-				})
-			}
-		},
+		OnProgress:        s.makeProgressHandler(ctx, sessionID, worklog),
 	}
 	// Assigned only when there is one, so the interface stays nil rather than
 	// holding a nil pointer the agent would treat as a working checkpointer.
@@ -1810,122 +1463,57 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		defer conv.Close()
 	}
 
-	// Whether the project's checks run is the mode's decision, not a
-	// consequence of it writing files: a read-only mode may exist precisely to
-	// run them against someone else's branch and report an honest verdict.
-	// The steps the submission added run with them, under the same decision.
-	valCfg := withRequestValidation(cfg, spec.validation)
-	validates := mode.Validation != coding.ValidationSkip && valCfg != nil &&
-		(len(valCfg.Validation.Required) > 0 || len(valCfg.Validation.Advisory) > 0)
-	// Prompt steps check the change from where the run started. A merge
-	// checkpoint moves the session's base later on, and a check measured from
-	// there would see only what came after the merge.
-	judge := agent.PromptJudge(conv, runBase)
-
-	var valResult *sandbox.ValidationResult
+	// The steps the submission added run with the project's own, under the
+	// mode's decision whether validation runs at all.
+	loop := &validationLoop{
+		sessionID: sessionID,
+		mode:      mode,
+		sandbox:   sess,
+		cfg:       withRequestValidation(cfg, spec.validation),
+		// Prompt steps check the change from where the run started. A merge
+		// checkpoint moves the session's base later on, and a check measured
+		// from there would see only what came after the merge.
+		judge:      agent.PromptJudge(conv, runBase),
+		maxRetries: costLimits.MaxValidationRetries,
+		gateOnDiff: func() bool { return mode.WritesChanges() && checkpointer.Count() == 0 },
+		tracker:    tracker,
+		log:        log,
+	}
 	var agentText string
-	// requiredFailed records a verdict the run has to deliver before it reports
-	// it. Under `require` a red required step ends the run, but ending it here
-	// would skip the delivery that is the entire output of a mode written to say
-	// whether someone else's branch passes.
-	requiredFailed := false
-	for attempt := 0; ; attempt++ {
-		followup := ""
-		if attempt > 0 {
-			followup = agent.BuildRetryPrompt(valResult, attempt, costLimits.MaxValidationRetries)
-			s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning,
-				fmt.Sprintf("Retrying after validation failure (attempt %d/%d)",
-					attempt, costLimits.MaxValidationRetries))
-		}
-
-		if conv != nil {
+	if conv != nil {
+		loop.fix = func(ctx context.Context, _ int, followup string) error {
+			var err error
 			agentText, err = conv.Run(ctx, followup)
 			// Persist partial cost regardless of success: spend up to a
 			// failure is still interesting to users.
 			s.sessionMgr.UpdateCost(termCtx, sessionID, tracker.Snapshot())
 			if err != nil {
 				log.Error("agent failed", "error", err)
-				cause := context.Cause(rootCtx)
-				if errors.Is(cause, cost.ErrBudgetExceeded) {
-					s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("agent: %w", cause))
-				} else {
-					s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("agent: %w", err))
-				}
-				return
+				return &agentRunError{err}
 			}
-		}
-
-		if !validates {
-			break
-		}
-
-		log.Info("running validation steps", "attempt", attempt+1)
-		s.sessionMgr.UpdateState(ctx, sessionID, session.StateValidating, "Running validation")
-
-		// Path-scoped steps are gated on the run's own diff, which only a mode
-		// that writes one has. A read-only run leaves the list nil so every step
-		// runs: gating it on an empty diff would skip each step that declares
-		// `paths:` and report the pass those skips add up to.
-		//
-		// A run that has merged leaves it nil for a related reason: the diff now
-		// describes only what came after the merge, so gating on it would skip
-		// exactly the steps a merge most needs run.
-		var changedFiles []string
-		if mode.WritesChanges() && checkpointer.Count() == 0 {
-			changedFiles, err = sess.ChangedFiles(ctx)
-			if err != nil {
-				log.Error("failed to get changed files", "error", err)
-				s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("changed files: %w", err))
-				return
-			}
-		}
-
-		onStepDone := s.makeStepCallback(ctx, sessionID)
-		onOutput := s.makeOutputCallback(ctx, sessionID)
-		valResult, err = sess.RunValidation(ctx, valCfg, changedFiles, judge, onStepDone, onOutput)
-		if err != nil {
-			log.Error("validation failed", "error", err)
-			s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("validation: %w", err))
-			return
-		}
-
-		if valResult.RequiredPassed {
-			log.Info("validation complete", "attempt", attempt+1)
-			break
-		}
-
-		// `require` is a verdict, not a repair loop: it settles on the first red
-		// required step, which is what lets a read-only mode report that someone
-		// else's branch does not build. The run is already lost, so it breaks
-		// out to deliver the verdict and fails once that has gone out.
-		if mode.Validation == coding.ValidationRequire {
-			log.Error("required validation steps failed")
-			requiredFailed = true
-			break
-		}
-		// A read-only run has nothing to fix and nothing to break, so under
-		// `run` a red step is reported and the run continues to deliver
-		// whatever the agent produced. A mode that wants the failure to count
-		// asks for `require`.
-		if mode.ReadOnly() {
-			log.Warn("required validation steps failed in a read-only run; reporting without failing the job")
-			break
-		}
-
-		if conv == nil || attempt >= costLimits.MaxValidationRetries {
-			log.Error("required validation steps failed", "attempts", attempt+1)
-			s.sessionMgr.Fail(termCtx, sessionID,
-				fmt.Errorf("required validation steps failed after %d attempts", attempt+1))
-			return
-		}
-		if tracker.OverBudget() {
-			log.Error("required validation failed; cost budget exhausted")
-			s.sessionMgr.Fail(termCtx, sessionID,
-				fmt.Errorf("required validation steps failed; cost budget exhausted: %w",
-					cost.ErrBudgetExceeded))
-			return
+			return nil
 		}
 	}
+	outcome, err := loop.run(ctx, s)
+	if err != nil {
+		var runErr *agentRunError
+		var valErr *validationRunError
+		switch {
+		case errors.As(err, &runErr):
+			cause := context.Cause(rootCtx)
+			if errors.Is(cause, cost.ErrBudgetExceeded) {
+				s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("agent: %w", cause))
+			} else {
+				s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("agent: %w", runErr.err))
+			}
+		case errors.As(err, &valErr):
+			s.failRun(termCtx, rootCtx, sessionID, valErr.err)
+		default:
+			s.sessionMgr.Fail(termCtx, sessionID, err)
+		}
+		return
+	}
+	valResult, requiredFailed := outcome.result, outcome.requiredFailed
 
 	// Every run has a result, including a read-only one: for a mode that
 	// commits it is the summary that becomes the commit message, and for one
@@ -2064,6 +1652,91 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	extras.settle = recordFinalCost
 	extras.jobCtx = rootCtx
 	handedOff = s.deliveries.start(plan, cloneDir, extras, log)
+}
+
+// makeProgressHandler maps the agent's progress to session events and to the
+// work log. A one-shot run and the turns of an interactive session report the
+// same way, so a client reads both with the same code.
+func (s *Service) makeProgressHandler(ctx context.Context, sessionID string, worklog *worklogCollector) func(agent.ProgressEvent) {
+	return func(event agent.ProgressEvent) {
+		switch e := event.(type) {
+		case agent.ProgressTurn:
+			// The session message names what the run is doing right now.
+			// Only the start of a turn changes that answer: it replaces the
+			// tool the last state change named, which by then has finished.
+			if e.AgentID == "" && e.Phase == agent.TurnStarted {
+				s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, "thinking")
+			}
+			s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentTurnEvent{
+				SessionID: sessionID,
+				AgentID:   e.AgentID,
+				Phase:     turnPhaseToSession(e.Phase),
+				Step:      e.Step,
+				Model:     e.Model,
+				Final:     e.Final,
+			})
+		case agent.ProgressRetry:
+			s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentRetryEvent{
+				SessionID:   sessionID,
+				AgentID:     e.AgentID,
+				Step:        e.Step,
+				Attempt:     e.Attempt,
+				MaxAttempts: e.MaxAttempts,
+				Delay:       e.Delay,
+				StatusCode:  e.StatusCode,
+				Provider:    e.Provider,
+				Model:       e.Model,
+				Error:       e.Error,
+			})
+		case agent.ProgressToolUse:
+			// The worklog and the session message describe the parent's
+			// work. A sub-agent's reads are how the parent did that work,
+			// and they reach watchers through the event below.
+			if e.AgentID == "" {
+				s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, e.ToolID)
+				worklog.appendToolUse(e.ToolID, shortArgs(e.ArgumentsJSON))
+			}
+			s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentToolUseEvent{
+				SessionID:     sessionID,
+				AgentID:       e.AgentID,
+				ToolID:        e.ToolID,
+				ArgumentsJSON: e.ArgumentsJSON,
+			})
+		case agent.ProgressToolResult:
+			if e.IsError && e.AgentID == "" {
+				worklog.appendToolError(e.ToolID, firstLine(e.Result))
+			}
+			s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentToolResultEvent{
+				SessionID: sessionID,
+				AgentID:   e.AgentID,
+				ToolID:    e.ToolID,
+				Result:    e.Result,
+				IsError:   e.IsError,
+			})
+		case agent.ProgressTextMessage:
+			if e.AgentID == "" {
+				worklog.appendText(e.Text)
+			}
+			s.sessionMgr.EmitEvent(ctx, sessionID, session.AgentMessageEvent{
+				SessionID: sessionID,
+				AgentID:   e.AgentID,
+				Text:      e.Text,
+				Final:     e.Final,
+			})
+		case agent.ProgressSubAgent:
+			s.sessionMgr.EmitEvent(ctx, sessionID, session.SubAgentEvent{
+				SessionID:   sessionID,
+				AgentID:     e.AgentID,
+				Name:        e.Name,
+				Description: e.Description,
+				Phase:       subAgentPhaseToSession(e.Phase),
+				Model:       e.Model,
+				Steps:       e.Steps,
+				Duration:    e.Duration,
+				Error:       e.Error,
+			})
+		}
+	}
 }
 
 // formatBytes renders a byte count using GiB/MiB units, matching the way kvarn.yml

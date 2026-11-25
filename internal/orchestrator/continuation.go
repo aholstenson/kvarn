@@ -151,6 +151,7 @@ func (s *Service) startContinuation(
 		IdempotencyKey:  p.idempotencyKey,
 		Metadata:        p.metadata,
 		Attachments:     p.attachments,
+		Interactive:     p.interactive,
 	})
 	// continuationMu serializes this against another request in the same process, so
 	// a conflict here means a second orchestrator sharing the store claimed the

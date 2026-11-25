@@ -24,6 +24,18 @@ var errJobCancelled = errors.New("job cancelled")
 type runningJob struct {
 	cancel  context.CancelCauseFunc
 	project string
+	// run is the live interactive session behind the entry, or nil for a
+	// one-shot job.
+	run *interactiveRun
+}
+
+// countsAsDispatched reports whether the entry takes a place in the
+// dispatcher's pipeline. An interactive session that waits for its user does
+// not: it holds a VM and a lease, which the scheduler accounts for, but the
+// pipeline bound is about work that clones and waits for capacity, and
+// counting a session that may wait for hours would starve the backlog.
+func (j runningJob) countsAsDispatched() bool {
+	return j.run == nil || !j.run.idle()
 }
 
 // beginJob creates the root context for a run and registers its cancel func so
@@ -69,6 +81,9 @@ func (s *Service) failRun(termCtx, rootCtx context.Context, sessionID string, er
 		s.sessionMgr.UpdateState(termCtx, sessionID, session.StateCancelled, cause.Error())
 	case errors.Is(cause, errJobCancelled):
 		s.sessionMgr.UpdateState(termCtx, sessionID, session.StateCancelled, cause.Error())
+	case errors.Is(cause, errSessionEnded):
+		// The user closed an interactive session before it was ready.
+		s.sessionMgr.UpdateState(termCtx, sessionID, session.StateCompleted, endMessage(cause))
 	default:
 		s.sessionMgr.Fail(termCtx, sessionID, err)
 	}
@@ -89,6 +104,9 @@ func (s *Service) cancelSession(ctx context.Context, sess *session.Session, caus
 	if sess.State.IsTerminal() {
 		return connect.Errorf(connect.CodeFailedPrecondition,
 			"session %s has already finished (%s)", sess.ID, sess.State)
+	}
+	if sess.Interactive {
+		return s.closeInteractive(ctx, sess, cause, session.StateCancelled, true)
 	}
 
 	// A delivery outlives its run, so it is asked first: between the run

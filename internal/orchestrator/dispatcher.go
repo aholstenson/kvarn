@@ -325,6 +325,10 @@ func (s *Service) startClaimed(rootCtx context.Context, cancelJob context.Cancel
 		s.jobsWG.Done()
 		return
 	}
+	if spec.interactive {
+		s.runInteractive(rootCtx, cancelJob, spec)
+		return
+	}
 	s.runJob(rootCtx, cancelJob, spec)
 }
 
@@ -367,6 +371,7 @@ func (s *Service) resolveSpec(ctx context.Context, sess *session.Session) (jobSp
 		attachments:  sess.Attachments,
 		agentContext: coding.ContextInput{Task: sess.Prompt},
 		baseBranch:   sess.BaseBranch,
+		interactive:  sess.Interactive,
 	}
 
 	if !sess.Continuation {

@@ -83,13 +83,18 @@ var _ = Describe("Interactive session RPCs", func() {
 		}
 	})
 
-	It("reports an authorized call as unimplemented", func() {
-		for name, err := range calls(client.NewOrchestrator(addr, scopedToken), allowedSession) {
-			Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnimplemented), name)
+	It("answers an authorized call on a session that has not started", func() {
+		out := calls(client.NewOrchestrator(addr, scopedToken), allowedSession)
+		for _, name := range []string{"SendMessage", "InterruptSession", "SubmitSession", "GetSessionDiff"} {
+			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeFailedPrecondition), name)
 		}
+		for _, name := range []string{"SuspendSession", "ResumeSession"} {
+			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeUnimplemented), name)
+		}
+		Expect(out["EndSession"]).NotTo(HaveOccurred(), "a queued session can be ended")
 	})
 
-	It("refuses to start an interactive job instead of running it as a one-shot job", func() {
+	It("refuses an interactive job when the agent cannot hold a chat", func() {
 		_, err := client.NewOrchestrator(addr, scopedToken).StartJob(ctx, &v1.StartJobRequest{
 			Project: "allowed-project", Prompt: "do", Interactive: true,
 		})

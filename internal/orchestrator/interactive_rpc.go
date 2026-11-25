@@ -2,24 +2,42 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 
 	"connectrpc.com/connect/v2"
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/gen/kvarn/v1/kvarnv1connect"
+	"github.com/aholstenson/kvarn/internal/attachment"
+	"github.com/aholstenson/kvarn/internal/observability/reqid"
+	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
 )
 
-// errInteractiveUnimplemented is what the interactive session RPCs return
-// after their checks pass, until this orchestrator can run interactive
-// sessions. The checks run first, so a caller learns about a missing session
-// or a missing permission before it learns about the missing feature.
+// errInteractiveUnimplemented is what the interactive session RPCs this
+// orchestrator cannot serve yet return after their checks pass. The checks
+// run first, so a caller learns about a missing session or a missing
+// permission before it learns about the missing feature.
 func errInteractiveUnimplemented(procedure string) error {
-	return connect.Errorf(connect.CodeUnimplemented, "%s: interactive sessions are not supported yet", procedure)
+	return connect.Errorf(connect.CodeUnimplemented, "%s: not supported yet", procedure)
 }
+
+// maxMessageBytes bounds the text of one message. The message is recorded as
+// an event, and an event's payload has a cap that has to leave room for the
+// rest of the record.
+const maxMessageBytes = 200 * 1024
+
+// Bounds on the diff GetSessionDiff returns.
+const (
+	defaultSessionDiffBytes = 1 << 20
+	maxSessionDiffBytes     = 16 << 20
+)
 
 // interactiveSession resolves the session an interactive session RPC names and
 // authorizes the caller against its project, the same way GetSession and
-// CancelJob do. The session is returned so the handler can check its state.
+// CancelJob do. A session that is not interactive is refused. The session is
+// returned so the handler can check its state.
 func (s *Service) interactiveSession(ctx context.Context, sessionID, procedure string) (*session.Session, error) {
 	if s.sessionMgr == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, "sessions not configured")
@@ -31,31 +49,173 @@ func (s *Service) interactiveSession(ctx context.Context, sessionID, procedure s
 	if err := s.authorizeProject(ctx, sess.ProjectName, procedure); err != nil {
 		return nil, err
 	}
+	if !sess.Interactive {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s is not an interactive session", sess.ID)
+	}
 	return sess, nil
 }
 
+// liveRun returns the live run of a session that is ready for messages, or
+// the reason it is not.
+func (s *Service) liveRun(sess *session.Session) (*interactiveRun, error) {
+	switch {
+	case sess.State.IsTerminal():
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has already finished (%s)", sess.ID, sess.State)
+	case sess.State == session.StateSuspended || sess.State == session.StateSuspending || sess.State == session.StateResuming:
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s is %s; this orchestrator cannot resume a suspended session yet", sess.ID, sess.State)
+	case sess.State == session.StatePending:
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has not started yet; send the message once it runs", sess.ID)
+	}
+	run := s.interactiveRunFor(sess.ID)
+	if run == nil {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s is not live on this orchestrator", sess.ID)
+	}
+	return run, nil
+}
+
+// SendMessage records a user message and gives it to the session: into the
+// running turn when one runs, or as the start of the next turn. The message is
+// recorded before it is routed, so a retry with the same idempotency key finds
+// it and changes nothing.
 func (s *Service) SendMessage(ctx context.Context, req *v1.SendMessageRequest) (*v1.SendMessageResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceSendMessageProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+	if len(req.Text) > maxMessageBytes {
+		return nil, connect.Errorf(connect.CodeInvalidArgument,
+			"message is %d bytes; the limit is %d", len(req.Text), maxMessageBytes)
+	}
+	if len(req.IdempotencyKey) > maxIdempotencyKeyLen {
+		return nil, connect.Errorf(connect.CodeInvalidArgument,
+			"idempotency key is %d bytes; the limit is %d", len(req.IdempotencyKey), maxIdempotencyKeyLen)
+	}
+	files, err := attachmentsFromProto(req.GetAttachments())
+	if err != nil {
+		return nil, invalidArgument(err)
+	}
+	if strings.TrimSpace(req.Text) == "" && len(files) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "message text is required")
+	}
+	files, err = attachment.Prepare(files)
+	if err != nil {
+		return nil, invalidArgument(err)
+	}
+
+	// A retry of a message that was already recorded is answered before the
+	// session's state matters: the first send got through, and the client
+	// only lost the answer.
+	run, runErr := s.liveRun(sess)
+	if runErr != nil && req.IdempotencyKey == "" {
+		return nil, runErr
+	}
+	if runErr == nil {
+		if err := s.checkPromptAttachments(ctx, files); err != nil {
+			return nil, err
+		}
+	}
+
+	seq, duplicate, err := s.recordMessage(ctx, sess.ID, runErr, session.UserMessage{
+		Text:           req.Text,
+		Attachments:    files,
+		KeyID:          callerKeyID(ctx),
+		IdempotencyKey: req.IdempotencyKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if duplicate {
+		return &v1.SendMessageResponse{Sequence: seq, Duplicate: true}, nil
+	}
+	queued := run.sendMessage(context.WithoutCancel(ctx), req.Text, files)
+	return &v1.SendMessageResponse{Sequence: seq, Queued: queued}, nil
 }
 
+// recordMessage records msg unless the session cannot take it. A session
+// that cannot take messages (runErr is set) only answers a duplicate: the
+// message is looked up by its key and never recorded anew.
+func (s *Service) recordMessage(ctx context.Context, sessionID string, runErr error, msg session.UserMessage) (int64, bool, error) {
+	if runErr != nil {
+		seq, found, err := s.findMessage(ctx, sessionID, msg.IdempotencyKey)
+		if err != nil {
+			return 0, false, err
+		}
+		if !found {
+			return 0, false, runErr
+		}
+		return seq, true, nil
+	}
+	seq, duplicate, err := s.sessionMgr.AddUserMessage(ctx, sessionID, msg)
+	if err != nil {
+		return 0, false, connect.NewError(connect.CodeInternal, fmt.Errorf("record message: %w", err).Error())
+	}
+	return seq, duplicate, nil
+}
+
+// findMessage looks for the recorded message with the given idempotency key.
+func (s *Service) findMessage(ctx context.Context, sessionID, key string) (int64, bool, error) {
+	var after int64
+	for {
+		events, err := s.sessionMgr.ListEvents(ctx, sessionID, after, 500)
+		if err != nil {
+			return 0, false, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+		}
+		if len(events) == 0 {
+			return 0, false, nil
+		}
+		for _, we := range events {
+			if m, ok := we.Event.(session.UserMessageEvent); ok && m.IdempotencyKey == key {
+				return we.Seq, true, nil
+			}
+			after = we.Seq
+		}
+	}
+}
+
+// InterruptSession stops the running turn. The session survives and waits
+// for input.
 func (s *Service) InterruptSession(ctx context.Context, req *v1.InterruptSessionRequest) (*v1.InterruptSessionResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceInterruptSessionProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+	run, err := s.liveRun(sess)
+	if err != nil {
+		return nil, err
+	}
+	if !run.interrupt() {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition, "session %s has no turn running", sess.ID)
+	}
+	return &v1.InterruptSessionResponse{PreviousState: string(sess.State)}, nil
 }
 
+// SubmitSession starts a submit of the session's work. It returns once the
+// submit is accepted; its progress arrives on WatchSession.
 func (s *Service) SubmitSession(ctx context.Context, req *v1.SubmitSessionRequest) (*v1.SubmitSessionResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceSubmitSessionProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+	run, err := s.liveRun(sess)
+	if err != nil {
+		return nil, err
+	}
+	if sess.State != session.StateAwaitingInput {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s is %s; a submit needs it to wait for input", sess.ID, sess.State)
+	}
+	if err := run.requestSubmit(); err != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err.Error())
+	}
+	return &v1.SubmitSessionResponse{PreviousState: string(sess.State)}, nil
 }
 
 func (s *Service) SuspendSession(ctx context.Context, req *v1.SuspendSessionRequest) (*v1.SuspendSessionResponse, error) {
@@ -74,20 +234,129 @@ func (s *Service) ResumeSession(ctx context.Context, req *v1.ResumeSessionReques
 	return nil, errInteractiveUnimplemented(procedure)
 }
 
+// EndSession closes an interactive session without delivering more. The
+// session is completed once its run has wound down; this returns as soon as
+// the close is signalled. A delivery already under way is left to finish,
+// because it carries work the user submitted.
 func (s *Service) EndSession(ctx context.Context, req *v1.EndSessionRequest) (*v1.EndSessionResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceEndSessionProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+	if sess.State.IsTerminal() {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has already finished (%s)", sess.ID, sess.State)
+	}
+	if err := s.closeInteractive(ctx, sess, endCause(req.Reason), session.StateCompleted, false); err != nil {
+		return nil, err
+	}
+	return &v1.EndSessionResponse{PreviousState: string(sess.State)}, nil
 }
 
+// closeInteractive closes an interactive session wherever it is: in the
+// backlog, live on this orchestrator, or without a run here (suspended, or
+// left by a process that is gone). cause is errSessionEnded or
+// errJobCancelled, and final the state it is recorded as. cancelDelivery
+// also stops a delivery under way.
+func (s *Service) closeInteractive(ctx context.Context, sess *session.Session, cause error, final session.State, cancelDelivery bool) error {
+	log := reqid.LoggerFrom(ctx).With("session_id", sess.ID, "project", sess.ProjectName)
+	if cancelDelivery && s.deliveries.cancel(sess.ID, cause) {
+		log.Info("delivery cancelled")
+	}
+	message := cause.Error()
+	if final == session.StateCompleted {
+		message = endMessage(cause)
+	}
+
+	if sess.State == session.StatePending {
+		moved, err := s.sessionMgr.TransitionPending(ctx, sess.ID, session.PendingTransition{State: final, Message: message})
+		if err != nil {
+			return connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+		}
+		if moved {
+			log.Info("queued interactive session closed", "state", final)
+			return nil
+		}
+	}
+
+	s.runningMu.Lock()
+	job, ok := s.running[sess.ID]
+	s.runningMu.Unlock()
+	if ok {
+		// The run records the final state and removes its work as it winds
+		// down.
+		job.cancel(cause)
+		log.Info("interactive session closing", "state", final)
+		return nil
+	}
+
+	s.removeInteractiveWork(ctx, sess.ID, "")
+	if err := s.sessionMgr.UpdateState(ctx, sess.ID, final, message); err != nil {
+		return connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+	}
+	log.Info("interactive session closed without a live run", "state", final)
+	return nil
+}
+
+// GetSessionDiff returns the session's changes from its base commit to its
+// newest checkpoint commit in the host clone. A live session and a suspended
+// one answer the same way, without a VM.
 func (s *Service) GetSessionDiff(ctx context.Context, req *v1.GetSessionDiffRequest) (*v1.GetSessionDiffResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceGetSessionDiffProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+
+	var clonePath, base, checkpoint string
+	if run := s.interactiveRunFor(sess.ID); run != nil {
+		run.mu.Lock()
+		if run.started {
+			clonePath, base, checkpoint = run.clonePath, run.baseCommit, run.checkpoint
+		}
+		run.mu.Unlock()
+	}
+	if clonePath == "" {
+		info, err := s.sessionMgr.GetSuspendInfo(ctx, sess.ID)
+		if errors.Is(err, session.ErrSuspendInfoNotFound) {
+			return nil, connect.Errorf(connect.CodeFailedPrecondition,
+				"session %s has no work on this host yet", sess.ID)
+		}
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+		}
+		clonePath, base, checkpoint = info.ClonePath, info.BaseCommit, info.CheckpointCommit
+	}
+	if checkpoint == "" {
+		checkpoint = base
+	}
+
+	diff, paths, err := gitscm.DiffCommits(ctx, clonePath, base, checkpoint)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("diff the session's work: %w", err).Error())
+	}
+	limit := int(req.MaxBytes)
+	if limit <= 0 {
+		limit = defaultSessionDiffBytes
+	}
+	limit = min(limit, maxSessionDiffBytes)
+	truncated := false
+	if len(diff) > limit {
+		cut := limit
+		for cut > 0 && !utf8RuneStart(diff[cut]) {
+			cut--
+		}
+		diff = diff[:cut]
+		truncated = true
+	}
+	return &v1.GetSessionDiffResponse{
+		BaseCommit:       base,
+		CheckpointCommit: checkpoint,
+		Diff:             diff,
+		Truncated:        truncated,
+		ChangedPaths:     paths,
+	}, nil
 }
 
 // interactiveEventToUpdate converts the events only an interactive session

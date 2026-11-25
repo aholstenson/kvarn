@@ -39,6 +39,13 @@ type deliveryPlan struct {
 	// landed, for a run whose verdict was negative but still had to be
 	// delivered. Empty when a delivered run is a completed one.
 	FailAfter string `json:"fail_after,omitempty"`
+	// Interactive marks the delivery of an interactive session's submit. Its
+	// end does not finish the session: the session stays open for more turns
+	// and submits.
+	Interactive bool `json:"interactive,omitempty"`
+	// ClonePath is the durable host clone of an interactive session. A landed
+	// delivery records its commit there as the base of the next submit.
+	ClonePath string `json:"clone_path,omitempty"`
 
 	Push        *pushStep        `json:"push,omitempty"`
 	PullRequest *pullRequestStep `json:"pull_request,omitempty"`
