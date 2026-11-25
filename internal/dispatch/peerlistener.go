@@ -94,3 +94,21 @@ func (l *peerListener) expectedCID() uint32 {
 	}
 	return l.expected
 }
+
+// ListenerPeerCID returns the peer CID a listener from WrapListener admits:
+// the expected CID it was given, or the CID trust-on-first-use locked onto.
+// The second return value is false when l is not such a listener or has no
+// CID yet.
+//
+// A VM restored from a memory snapshot keeps its CID but is served on a new
+// listener. Passing this value as the new listener's expected CID keeps the
+// lock that the first listener took, instead of trusting whichever peer
+// connects first again.
+func ListenerPeerCID(l net.Listener) (uint32, bool) {
+	pl, ok := l.(*peerListener)
+	if !ok {
+		return 0, false
+	}
+	cid := pl.expectedCID()
+	return cid, cid != 0
+}

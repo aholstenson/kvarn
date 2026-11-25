@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -312,39 +313,209 @@ var _ = Describe("Handler streaming", func() {
 	})
 })
 
-// Register-stream binding is tested at the PendingRunner level rather than
-// over the wire because the Register handler doesn't write a response until
-// it has a command to send — exercising the single-Register guarantee through
-// a real client.Register call would race the response-headers flush forever.
-// The semantics that matter are captured here directly.
-var _ = Describe("Register binding semantics", func() {
-	It("admits exactly one Register at a time and resets on stream end", func() {
-		var pr dispatch.PendingRunner
+var _ = Describe("Register", func() {
+	var (
+		registry *dispatch.Registry
+		client   kvarnv1connect.BridgeServiceClient
+		server   *http.Server
+		ctx      context.Context
+		cancel   context.CancelFunc
+	)
 
-		// First Register: claim succeeds.
-		Expect(pr.RegisteredOnce.CompareAndSwap(false, true)).To(BeTrue())
-		// Second Register while the first is live: rejected.
-		Expect(pr.RegisteredOnce.CompareAndSwap(false, true)).To(BeFalse())
+	BeforeEach(func() {
+		registry = dispatch.NewRegistry()
+		handler := dispatch.NewHandler(registry, dispatch.WithHeartbeatInterval(50*time.Millisecond))
 
-		// First stream ends → the handler's deferred Store(false) runs.
-		pr.RegisteredOnce.Store(false)
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).NotTo(HaveOccurred())
 
-		// A reconnect after the first stream ends must succeed (systemd
-		// Restart=on-failure path).
-		Expect(pr.RegisteredOnce.CompareAndSwap(false, true)).To(BeTrue())
+		mux := http.NewServeMux()
+		bridgeRPC := connect.NewServer()
+		kvarnv1connect.RegisterBridgeServiceHandler(bridgeRPC, handler)
+		connecthttp.Mount(mux, bridgeRPC)
+		server = &http.Server{Handler: h2c.NewHandler(mux, &http2.Server{})}
+		go server.Serve(listener)
+
+		client = kvarnv1connect.NewBridgeServiceClient(connect.NewClient(connecthttp.NewTransport(
+			http.DefaultClient,
+			fmt.Sprintf("http://%s", listener.Addr().String()),
+			connecthttp.WithReadMaxBytes(0),
+		)))
+		ctx, cancel = context.WithCancel(context.Background())
 	})
 
-	It("binds the token to a peer CID at Register time and clears it on stream end", func() {
-		var pr dispatch.PendingRunner
-		Expect(pr.ExpectedCID.Load()).To(Equal(uint32(0)))
+	AfterEach(func() {
+		cancel()
+		server.Close()
+	})
 
-		// Register handler stamps the observed CID; later RPCs must match.
-		pr.ExpectedCID.Store(42)
-		Expect(pr.ExpectedCID.Load()).To(Equal(uint32(42)))
+	// register opens a Register stream and reads its first message, which is
+	// where the host's verdict arrives.
+	register := func(ctx context.Context, token, secret string) (kvarnv1connect.BridgeServiceRegisterClientStream, error) {
+		stream, err := client.Register(ctx, &v1.RegisterRequest{Token: token, ReconnectSecret: secret})
+		if err != nil {
+			return stream, err
+		}
+		first, err := stream.Receive()
+		if err != nil {
+			stream.Close()
+			return stream, err
+		}
+		Expect(first.GetHeartbeat()).NotTo(BeNil(), "the first message confirms the registration")
+		return stream, nil
+	}
 
-		// Stream end clears the binding so the next Register can rebind.
-		pr.ExpectedCID.Store(0)
-		Expect(pr.ExpectedCID.Load()).To(Equal(uint32(0)))
+	It("confirms a registration with a heartbeat and keeps sending them", func() {
+		pr, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		stream, err := register(ctx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		defer stream.Close()
+		Expect(pr.DoneCh).To(BeClosed())
+		Eventually(pr.IsConnected).Should(BeTrue())
+
+		next, err := stream.Receive()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.GetHeartbeat()).NotTo(BeNil())
+	})
+
+	It("accepts the runner again with its reconnect secret after the stream ends", func() {
+		pr, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		firstCtx, firstCancel := context.WithCancel(ctx)
+		_, err = register(firstCtx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		gone := pr.Disconnected()
+		firstCancel()
+		Eventually(gone).Should(BeClosed())
+		Eventually(pr.IsConnected).Should(BeFalse())
+
+		stream, err := register(ctx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		defer stream.Close()
+		Eventually(pr.IsConnected).Should(BeTrue())
+
+		// The new stream carries commands for the same runner.
+		pr.CommandCh <- &v1.RunnerCommand{CommandId: "after-reconnect"}
+		Eventually(func() string {
+			msg, err := stream.Receive()
+			if err != nil {
+				return err.Error()
+			}
+			return msg.GetCommandId()
+		}).Should(Equal("after-reconnect"))
+	})
+
+	It("refuses a registration with the wrong reconnect secret", func() {
+		_, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		firstCtx, firstCancel := context.WithCancel(ctx)
+		_, err = register(firstCtx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		firstCancel()
+
+		_, err = register(ctx, "tok", "guess")
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodePermissionDenied))
+	})
+
+	It("refuses the bootstrap token alone once a reconnect secret is recorded", func() {
+		_, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		firstCtx, firstCancel := context.WithCancel(ctx)
+		_, err = register(firstCtx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		firstCancel()
+
+		_, err = register(ctx, "tok", "")
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodePermissionDenied))
+	})
+
+	It("lets the runner with the secret take over a stream the host still holds", func() {
+		pr, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		old, err := register(ctx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		defer old.Close()
+		oldGone := pr.Disconnected()
+
+		stream, err := register(ctx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		defer stream.Close()
+
+		// Callers of the replaced stream are told it is gone, and the runner
+		// is attached on the new one.
+		Expect(oldGone).To(BeClosed())
+		Expect(pr.IsConnected()).To(BeTrue())
+		Consistently(pr.Disconnected(), "200ms").ShouldNot(BeClosed())
+	})
+
+	It("refuses a second runner on a token without a reconnect secret", func() {
+		_, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		first, err := register(ctx, "tok", "")
+		Expect(err).NotTo(HaveOccurred())
+		defer first.Close()
+
+		_, err = register(ctx, "tok", "")
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeAlreadyExists))
+	})
+
+	It("drops a command left over from a stream that ended", func() {
+		pr, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+
+		firstCtx, firstCancel := context.WithCancel(ctx)
+		_, err = register(firstCtx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		firstCancel()
+		Eventually(pr.IsConnected).Should(BeFalse())
+
+		pr.CommandCh <- &v1.RunnerCommand{CommandId: "stale"}
+
+		stream, err := register(ctx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		defer stream.Close()
+
+		pr.CommandCh <- &v1.RunnerCommand{CommandId: "fresh"}
+		var ids []string
+		Eventually(func() []string {
+			msg, err := stream.Receive()
+			if err == nil && msg.GetCommandId() != "" {
+				ids = append(ids, msg.GetCommandId())
+			}
+			return ids
+		}).Should(ContainElement("fresh"))
+		Expect(ids).NotTo(ContainElement("stale"))
+	})
+
+	It("accepts a runner of an earlier process through Restore", func() {
+		pr, err := registry.Register("tok")
+		Expect(err).NotTo(HaveOccurred())
+		firstCtx, firstCancel := context.WithCancel(ctx)
+		_, err = register(firstCtx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		firstCancel()
+		verifier := pr.ReconnectVerifier()
+		Expect(verifier).To(HaveLen(32))
+
+		// A new process knows the token and the verifier, not the secret.
+		registry.Remove("tok")
+		restored, err := registry.Restore("tok", verifier)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = register(ctx, "tok", "guess")
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodePermissionDenied))
+
+		stream, err := register(ctx, "tok", "secret")
+		Expect(err).NotTo(HaveOccurred())
+		defer stream.Close()
+		Expect(restored.DoneCh).To(BeClosed())
 	})
 })
 

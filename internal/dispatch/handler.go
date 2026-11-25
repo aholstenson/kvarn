@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"io"
+	"time"
 
 	"errors"
 	"fmt"
@@ -20,16 +21,35 @@ const streamChunkSize = 512 * 1024 // 512KB
 // per open connection.
 const connChunkSize = 32 * 1024
 
+// DefaultHeartbeatInterval is how often the host sends a heartbeat on an
+// idle Register stream. The runner treats a stream as lost when nothing has
+// arrived for several intervals, so this also sets how long a runner takes to
+// notice a stream that died without an error.
+const DefaultHeartbeatInterval = 15 * time.Second
+
 // Handler implements kvarnv1connect.BridgeServiceHandler by dispatching
 // Register and ReportResult calls through a Registry.
 type Handler struct {
 	kvarnv1connect.UnimplementedBridgeServiceHandler
-	registry *Registry
+	registry          *Registry
+	heartbeatInterval time.Duration
+}
+
+// HandlerOption configures a Handler.
+type HandlerOption func(*Handler)
+
+// WithHeartbeatInterval replaces DefaultHeartbeatInterval.
+func WithHeartbeatInterval(d time.Duration) HandlerOption {
+	return func(h *Handler) { h.heartbeatInterval = d }
 }
 
 // NewHandler creates a Handler backed by the given registry.
-func NewHandler(registry *Registry) *Handler {
-	return &Handler{registry: registry}
+func NewHandler(registry *Registry, opts ...HandlerOption) *Handler {
+	h := &Handler{registry: registry, heartbeatInterval: DefaultHeartbeatInterval}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
 }
 
 // peerCIDFromContext returns the vsock CID of the request's underlying
@@ -66,51 +86,59 @@ func checkPeerBinding(ctx context.Context, pr *PendingRunner) error {
 	return nil
 }
 
-// Register implements BridgeServiceHandler. The runner calls this to receive commands.
+// Register implements BridgeServiceHandler. The runner calls this to receive
+// commands. It calls it again with the same token and its reconnect secret
+// when the stream breaks, and the new stream serves the same PendingRunner.
 func (h *Handler) Register(ctx context.Context, req *v1.RegisterRequest, stream kvarnv1connect.BridgeServiceRegisterServerStream) error {
-	token := req.Token
-	pr, ok := h.registry.Lookup(token)
+	pr, ok := h.registry.Lookup(req.Token)
 	if !ok {
 		return connect.NewError(connect.CodeNotFound, "unknown token")
 	}
 
-	// Only one Register stream may own the token at a time. The flag is
-	// released when this handler returns so a runner restart can re-register.
-	if !pr.RegisteredOnce.CompareAndSwap(false, true) {
-		return connect.NewError(connect.CodeAlreadyExists, "token already has an active runner")
+	// Only one Register stream owns the token at a time. Attaching arms the
+	// disconnect signal and detaching fires it: this stream is the only thing
+	// that drains CommandCh, so a caller whose command can no longer be
+	// delivered fails at once rather than waiting out a deadline meant for a
+	// runner that is still answering. Attaching also binds the token to the
+	// peer's vsock CID for the life of the stream, so unary RPCs on the same
+	// token are rejected if they come from a different peer.
+	cid, haveCID := peerCIDFromContext(ctx)
+	streamCtx, detach, err := pr.attach(ctx, req.ReconnectSecret, cid, haveCID)
+	if err != nil {
+		return err
 	}
-	defer pr.RegisteredOnce.Store(false)
-
-	// This stream is the only thing that drains CommandCh. Arming the signal
-	// here and firing it on the way out is what lets a caller whose command can
-	// no longer be delivered fail at once, rather than waiting out a deadline
-	// meant for a runner that is still answering.
-	pr.MarkConnected()
-	defer pr.MarkDisconnected()
-
-	// Bind the token to the peer's vsock CID for the lifetime of this
-	// Register stream so subsequent unary RPCs on the same token are
-	// rejected if they come from a different peer.
-	if cid, ok := peerCIDFromContext(ctx); ok {
-		pr.ExpectedCID.Store(cid)
-		defer pr.ExpectedCID.Store(0)
-	}
+	defer detach()
 
 	// Store VM info from the runner.
 	pr.VmInfo = req.VmInfo
 
+	// The first message goes out at once. It is how the runner learns that
+	// the host accepted it: an RPC error surfaces only when the runner reads
+	// the stream, so without a message a refused runner and an accepted one
+	// that has no work look the same.
+	if err := stream.Send(&v1.RunnerCommand{Command: &v1.RunnerCommand_Heartbeat{Heartbeat: &v1.Heartbeat{}}}); err != nil {
+		return err
+	}
+
 	// Signal that the runner is connected.
 	pr.MarkReady()
 
-	// Stream commands to the runner until context is done.
+	ticker := time.NewTicker(h.heartbeatInterval)
+	defer ticker.Stop()
+
+	// Stream commands to the runner until the stream ends or is taken over.
 	for {
 		select {
 		case cmd := <-pr.CommandCh:
 			if err := stream.Send(cmd); err != nil {
 				return err
 			}
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-ticker.C:
+			if err := stream.Send(&v1.RunnerCommand{Command: &v1.RunnerCommand_Heartbeat{Heartbeat: &v1.Heartbeat{}}}); err != nil {
+				return err
+			}
+		case <-streamCtx.Done():
+			return streamCtx.Err()
 		}
 	}
 }

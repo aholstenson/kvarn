@@ -16,7 +16,35 @@ message VmInfo {
 message RegisterRequest {
   string token = 1;
   VmInfo vm_info = 2;
+  // Secret the runner makes at startup and keeps in memory only. The host
+  // records it at the first registration that carries one, and from then on a
+  // Register for the token must present the same secret. This lets a runner
+  // whose bridge broke, as it does when its VM is restored from a memory
+  // snapshot, register again, while the bootstrap token alone cannot.
+  //
+  // The runner sends the secret with every attempt, the first one included.
+  // A secret the host issued instead would be lost when the stream that
+  // carried it broke before the runner read it.
+  string reconnect_secret = 3;
 }
+
+// Heartbeat keeps a Register stream that carries no commands observably
+// alive. The host sends one at the start of each stream, which is how the
+// runner knows the host accepted it, and then at an interval. A runner that
+// receives nothing for several intervals treats the stream as lost and
+// registers again.
+message Heartbeat {}
+
+// SetClockRequest sets the guest's wall clock. The guest has no network time
+// source, and its clock stands still while its VM is suspended, so the host
+// sets it after a resume.
+message SetClockRequest {
+  // Host wall clock when the command was sent, in nanoseconds since the Unix
+  // epoch.
+  int64 unix_nano = 1;
+}
+
+message SetClockResponse {}
 
 message RunnerCommand {
   string command_id = 1;
@@ -35,6 +63,9 @@ message RunnerCommand {
     StopProcessRequest stop_process = 14;
     ListProcessesRequest list_processes = 15;
     DialConnectionCommand dial_connection = 16;
+    // A heartbeat has no command ID and the runner does not answer it.
+    Heartbeat heartbeat = 17;
+    SetClockRequest set_clock = 18;
   }
   reserved 6;
 }
@@ -86,6 +117,7 @@ message CommandResult {
     StopProcessResponse stop_process = 16;
     ListProcessesResponse list_processes = 17;
     DialConnectionResult dial_connection = 18;
+    SetClockResponse set_clock = 19;
   }
   reserved 8;
   string error = 7;

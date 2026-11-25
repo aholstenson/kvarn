@@ -184,3 +184,24 @@ var _ = Describe("PendingRunner transfers", func() {
 		})
 	})
 })
+
+var _ = Describe("PendingRunner connection state", func() {
+	It("closes Connected while a stream is attached and reopens it after", func() {
+		var pr dispatch.PendingRunner
+		Expect(pr.IsConnected()).To(BeFalse())
+
+		waiting := pr.Connected()
+		pr.MarkConnected()
+		Expect(waiting).To(BeClosed())
+		Expect(pr.IsConnected()).To(BeTrue())
+
+		pr.MarkDisconnected()
+		Expect(pr.IsConnected()).To(BeFalse())
+		Expect(pr.Connected()).NotTo(BeClosed())
+	})
+
+	It("rejects a verifier that is not a SHA-256 digest", func() {
+		_, err := dispatch.NewRegistry().Restore("tok", []byte("short"))
+		Expect(err).To(HaveOccurred())
+	})
+})

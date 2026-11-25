@@ -63,6 +63,25 @@ var _ = Describe("WrapListener", func() {
 		c2.Close()
 	})
 
+	It("reports the CID that TOFU locked so a new listener can keep it", func() {
+		first := &fakeVsockConn{remote: &vsock.Addr{ContextID: 9, Port: 1}}
+		l := dispatch.WrapListener(newScriptedListener(first), 0)
+		_, ok := dispatch.ListenerPeerCID(l)
+		Expect(ok).To(BeFalse())
+
+		c, err := l.Accept()
+		Expect(err).NotTo(HaveOccurred())
+		defer c.Close()
+
+		cid, ok := dispatch.ListenerPeerCID(l)
+		Expect(ok).To(BeTrue())
+		Expect(cid).To(Equal(uint32(9)))
+
+		// A listener from somewhere else has no lock to report.
+		_, ok = dispatch.ListenerPeerCID(newScriptedListener())
+		Expect(ok).To(BeFalse())
+	})
+
 	It("accepts connections whose peer CID cannot be determined", func() {
 		// A non-vsock conn (e.g. TCP) returns ok=false from PeerCIDFromConn,
 		// which the wrapper treats as 'cannot enforce' rather than reject.
