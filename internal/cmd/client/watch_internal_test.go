@@ -131,4 +131,95 @@ var _ = Describe("Printer", func() {
 
 		Expect(out.String()).To(Equal("All done.\n"))
 	})
+
+	Describe("interactive session events", func() {
+		It("prints each line of a user message and its attachments", func() {
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(0),
+				Event: &v1.SessionUpdate_UserMessage{UserMessage: &v1.UserMessage{
+					Text:        "Use sqlite.\nKeep the API.\n",
+					Attachments: []*v1.AttachmentInfo{{Name: "schema.sql", Size: 120}},
+				}},
+			})
+
+			Expect(out.String()).To(Equal(
+				"14:02:03 [user] Use sqlite.\n" +
+					"14:02:03 [user] Keep the API.\n" +
+					"14:02:03 [user] attached schema.sql (120 bytes)\n"))
+		})
+
+		It("prints the agent's question and numbers its choices", func() {
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(0),
+				Event: &v1.SessionUpdate_InputRequested{InputRequested: &v1.InputRequested{
+					Turn: 2, Question: "Which database?", Choices: []string{"sqlite", "postgres"},
+				}},
+			})
+
+			Expect(out.String()).To(Equal(
+				"14:02:03 [input] the agent asks:\n" +
+					"Which database?\n" +
+					"  1. sqlite\n" +
+					"  2. postgres\n"))
+		})
+
+		It("prints how each turn ended, with failures on stderr", func() {
+			turn := func(phase v1.TurnPhase, outcome v1.TurnOutcome, err string) {
+				printer.Print(&v1.SessionUpdate{
+					Timestamp: at(0),
+					Event: &v1.SessionUpdate_Turn{Turn: &v1.Turn{
+						Phase: phase, Turn: 3, Outcome: outcome, Error: err,
+					}},
+				})
+			}
+			turn(v1.TurnPhase_TURN_PHASE_STARTED, 0, "")
+			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_REPLY, "")
+			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_INPUT_REQUESTED, "")
+			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_INTERRUPTED, "orchestrator restarted")
+			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_FAILED, "model error\nbody")
+
+			Expect(out.String()).To(Equal(
+				"14:02:03 [turn 3] started\n" +
+					"14:02:03 [turn 3] ended, waiting for a message\n" +
+					"14:02:03 [turn 3] ended, waiting for an answer\n"))
+			Expect(errOut.String()).To(Equal(
+				"14:02:03 [turn 3] interrupted: orchestrator restarted\n" +
+					"14:02:03 [turn 3] failed: model error\n"))
+		})
+
+		It("prints how a suspend and a resume were done", func() {
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(0),
+				Event: &v1.SessionUpdate_Lifecycle{Lifecycle: &v1.SessionLifecycle{
+					Phase:      v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_SUSPENDED,
+					Method:     v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_MEMORY_SNAPSHOT,
+					DurationMs: 2340, Reason: "idle",
+				}},
+			})
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(time.Minute),
+				Event: &v1.SessionUpdate_Lifecycle{Lifecycle: &v1.SessionLifecycle{
+					Phase:      v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_RESUMED,
+					Method:     v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_CHECKPOINT,
+					DurationMs: 9000, Error: "snapshot missing",
+				}},
+			})
+
+			Expect(out.String()).To(Equal(
+				"14:02:03 [vm] suspended (memory snapshot) in 2.3s, idle\n" +
+					"14:03:03 [vm] resumed (cold boot from checkpoint) in 9s\n"))
+			Expect(errOut.String()).To(Equal("14:03:03 [vm] memory snapshot not used: snapshot missing\n"))
+		})
+
+		It("prints a checkpoint with a short commit", func() {
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(0),
+				Event: &v1.SessionUpdate_Checkpoint{Checkpoint: &v1.Checkpoint{
+					Turn: 2, Commit: "0123456789abcdef0123", ChangedFiles: 1,
+				}},
+			})
+
+			Expect(out.String()).To(Equal("14:02:03 [checkpoint] 0123456789ab, 1 file changed\n"))
+		})
+	})
 })

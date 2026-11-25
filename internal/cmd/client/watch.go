@@ -148,7 +148,120 @@ func (p *Printer) Print(update *v1.SessionUpdate) {
 			action = "restoring"
 		}
 		p.line(p.out, at, "", "[cache] %s %s (%d/%d)", action, cp.Path, cp.Index, cp.Total)
+	case *v1.SessionUpdate_UserMessage:
+		p.printUserMessage(e.UserMessage, at)
+	case *v1.SessionUpdate_InputRequested:
+		p.printInputRequested(e.InputRequested, at)
+	case *v1.SessionUpdate_Turn:
+		p.printSessionTurn(e.Turn, at)
+	case *v1.SessionUpdate_Lifecycle:
+		p.printLifecycle(e.Lifecycle, at)
+	case *v1.SessionUpdate_Checkpoint:
+		ck := e.Checkpoint
+		p.line(p.out, at, "", "[checkpoint] %s, %s changed", shortCommit(ck.Commit), pluralFiles(ck.ChangedFiles))
 	}
+}
+
+// printUserMessage renders a message a user sent to an interactive session.
+// Each line of the text gets its own prefix, so a multi-line message stays
+// readable between the lines of the agent's work.
+func (p *Printer) printUserMessage(msg *v1.UserMessage, at time.Time) {
+	for line := range strings.SplitSeq(strings.TrimRight(msg.Text, "\n"), "\n") {
+		p.line(p.out, at, "", "[user] %s", line)
+	}
+	for _, a := range msg.Attachments {
+		p.line(p.out, at, "", "[user] attached %s (%d bytes)", a.Name, a.Size)
+	}
+}
+
+// printInputRequested renders the agent's question. The question itself has
+// no time in front of it, like the final answer, so it can be copied as it is.
+// The choices are numbered so a person can answer with the number or the text.
+func (p *Printer) printInputRequested(in *v1.InputRequested, at time.Time) {
+	p.line(p.out, at, "", "[input] the agent asks:")
+	fmt.Fprintln(p.out, in.Question)
+	for i, choice := range in.Choices {
+		fmt.Fprintf(p.out, "  %d. %s\n", i+1, choice)
+	}
+}
+
+// printSessionTurn renders the start or the end of one turn of an interactive
+// session. A turn that failed or was interrupted goes to stderr with the
+// reason.
+func (p *Printer) printSessionTurn(turn *v1.Turn, at time.Time) {
+	label := fmt.Sprintf("[turn %d]", turn.Turn)
+	switch turn.Phase {
+	case v1.TurnPhase_TURN_PHASE_STARTED:
+		p.line(p.out, at, "", "%s started", label)
+	case v1.TurnPhase_TURN_PHASE_ENDED:
+		switch turn.Outcome {
+		case v1.TurnOutcome_TURN_OUTCOME_REPLY:
+			p.line(p.out, at, "", "%s ended, waiting for a message", label)
+		case v1.TurnOutcome_TURN_OUTCOME_INPUT_REQUESTED:
+			p.line(p.out, at, "", "%s ended, waiting for an answer", label)
+		case v1.TurnOutcome_TURN_OUTCOME_INTERRUPTED:
+			p.line(p.errOut, at, "", "%s interrupted%s", label, reason(turn.Error))
+		case v1.TurnOutcome_TURN_OUTCOME_FAILED:
+			p.line(p.errOut, at, "", "%s failed%s", label, reason(turn.Error))
+		default:
+			p.line(p.out, at, "", "%s ended", label)
+		}
+	}
+}
+
+// printLifecycle renders a completed suspend or resume and says how it was
+// done, because a resume from a memory snapshot keeps the agent's processes
+// and a cold one does not.
+func (p *Printer) printLifecycle(lc *v1.SessionLifecycle, at time.Time) {
+	took := roundDuration(time.Duration(lc.DurationMs) * time.Millisecond)
+	var what, how string
+	switch lc.Phase {
+	case v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_SUSPENDED:
+		what = "suspended"
+		how = "checkpoint only"
+		if lc.Method == v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_MEMORY_SNAPSHOT {
+			how = "memory snapshot"
+		}
+	case v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_RESUMED:
+		what = "resumed"
+		how = "cold boot from checkpoint"
+		if lc.Method == v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_MEMORY_SNAPSHOT {
+			how = "memory snapshot"
+		}
+	default:
+		return
+	}
+	text := fmt.Sprintf("[vm] %s (%s) in %s", what, how, took)
+	if lc.Reason != "" {
+		text += ", " + lc.Reason
+	}
+	p.line(p.out, at, "", "%s", text)
+	if lc.Error != "" {
+		p.line(p.errOut, at, "", "[vm] memory snapshot not used: %s", firstLine(lc.Error))
+	}
+}
+
+// reason renders an optional error as a suffix for a status line.
+func reason(err string) string {
+	if err == "" {
+		return ""
+	}
+	return ": " + firstLine(err)
+}
+
+// shortCommit abbreviates a commit SHA the way git does in its own output.
+func shortCommit(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+func pluralFiles(n int32) string {
+	if n == 1 {
+		return "1 file"
+	}
+	return fmt.Sprintf("%d files", n)
 }
 
 // line writes one rendered line: the time, the indent of the agent it belongs
