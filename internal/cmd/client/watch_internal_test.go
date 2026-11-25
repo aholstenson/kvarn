@@ -177,6 +177,7 @@ var _ = Describe("Printer", func() {
 			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_INPUT_REQUESTED, "")
 			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_INTERRUPTED, "orchestrator restarted")
 			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_FAILED, "model error\nbody")
+			turn(v1.TurnPhase_TURN_PHASE_ENDED, v1.TurnOutcome_TURN_OUTCOME_BUDGET_REACHED, "")
 
 			Expect(out.String()).To(Equal(
 				"14:02:03 [turn 3] started\n" +
@@ -184,7 +185,35 @@ var _ = Describe("Printer", func() {
 					"14:02:03 [turn 3] ended, waiting for an answer\n"))
 			Expect(errOut.String()).To(Equal(
 				"14:02:03 [turn 3] interrupted: orchestrator restarted\n" +
-					"14:02:03 [turn 3] failed: model error\n"))
+					"14:02:03 [turn 3] failed: model error\n" +
+					"14:02:03 [turn 3] stopped at its budget\n"))
+		})
+
+		It("prints budget events and says how to go on after a spent budget", func() {
+			budget := func(b *v1.BudgetEvent) {
+				printer.Print(&v1.SessionUpdate{Timestamp: at(0), Event: &v1.SessionUpdate_Budget{Budget: b}})
+			}
+			budget(&v1.BudgetEvent{
+				Kind: v1.BudgetEventKind_BUDGET_EVENT_KIND_TURN_CAP_REACHED,
+				Turn: 3, TurnSpentUsd: 5.25, TurnLimitUsd: 5, SpentUsd: 9, LimitUsd: 20, CeilingUsd: 80,
+			})
+			budget(&v1.BudgetEvent{
+				Kind: v1.BudgetEventKind_BUDGET_EVENT_KIND_REACHED, SpentUsd: 20, LimitUsd: 20, CeilingUsd: 80,
+			})
+			budget(&v1.BudgetEvent{
+				Kind: v1.BudgetEventKind_BUDGET_EVENT_KIND_RAISED, SpentUsd: 20, LimitUsd: 80,
+				PreviousLimitUsd: 20, CeilingUsd: 80,
+			})
+			budget(&v1.BudgetEvent{
+				Kind: v1.BudgetEventKind_BUDGET_EVENT_KIND_REACHED, SpentUsd: 80.5, LimitUsd: 80, CeilingUsd: 80,
+			})
+
+			Expect(out.String()).To(Equal(
+				"14:02:03 [budget] raised from $20.00 to $80.00 (ceiling $80.00), $20.00 spent\n"))
+			Expect(errOut.String()).To(Equal(
+				"14:02:03 [budget] turn 3 reached the turn cap: $5.25 of $5.00; the next message starts a new turn\n" +
+					"14:02:03 [budget] reached: $20.00 of $20.00 spent; raise it with /budget or 'kvarn chat budget', up to $80.00\n" +
+					"14:02:03 [budget] reached: $80.50 of $80.00 spent; it is at its ceiling of $80.00; submit or end the session\n"))
 		})
 
 		It("prints how a suspend and a resume were done", func() {

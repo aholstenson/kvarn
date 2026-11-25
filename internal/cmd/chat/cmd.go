@@ -8,8 +8,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
@@ -30,6 +32,7 @@ type Cmd struct {
 	Resume    ResumeCmd    `cmd:"" help:"Get a suspended interactive session a live VM again."`
 	End       EndCmd       `cmd:"" help:"End an interactive session without delivering anything more."`
 	Diff      DiffCmd      `cmd:"" help:"Print the changes an interactive session has made so far."`
+	Budget    BudgetCmd    `cmd:"" help:"Set the total an interactive session may spend, up to its ceiling."`
 }
 
 // connectFlags are what every subcommand needs to reach the orchestrator.
@@ -215,6 +218,60 @@ func printRequested(out io.Writer, what string, resp stateful, err error) error 
 	}
 	fmt.Fprintf(out, "%s requested (the session was %s).\n", what, resp.GetPreviousState())
 	return nil
+}
+
+// BudgetCmd sets the session total of an interactive session, for a session
+// that has spent its budget.
+type BudgetCmd struct {
+	connectFlags
+	sessionArg
+
+	USD  string `arg:"" name:"usd" help:"The new session total in USD, such as 40 or $40. It must be above what the session has spent and not above its ceiling."`
+	JSON bool   `help:"Emit JSON instead of text." name:"json"`
+}
+
+func (c *BudgetCmd) Run() error {
+	return c.run(context.Background(), os.Stdout)
+}
+
+func (c *BudgetCmd) run(ctx context.Context, out io.Writer) error {
+	usd, err := parseUSD(c.USD)
+	if err != nil {
+		return err
+	}
+	resp, err := raiseBudget(ctx, c.client(), c.SessionID, usd)
+	if err != nil {
+		return err
+	}
+	if c.JSON {
+		return printJSON(out, resp)
+	}
+	fmt.Fprintln(out, budgetSummary(resp))
+	return nil
+}
+
+// parseUSD reads an amount in USD as a person types it: a number, with or
+// without a leading dollar sign.
+func parseUSD(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(s), "$"), 64)
+	if err != nil || !(v > 0) || math.IsInf(v, 1) {
+		return 0, fmt.Errorf("the budget must be a positive amount in USD, such as 40 or $40; got %q", s)
+	}
+	return v, nil
+}
+
+// raiseBudget asks the orchestrator to set the session total.
+func raiseBudget(ctx context.Context, oc kvarnv1connect.OrchestratorServiceClient, id string, usd float64) (*v1.RaiseSessionBudgetResponse, error) {
+	resp, err := oc.RaiseSessionBudget(ctx, &v1.RaiseSessionBudgetRequest{SessionId: id, MaxUsd: usd})
+	if err != nil {
+		return nil, fmt.Errorf("raise budget: %w", err)
+	}
+	return resp, nil
+}
+
+// budgetSummary is the confirmation of a raise.
+func budgetSummary(resp *v1.RaiseSessionBudgetResponse) string {
+	return fmt.Sprintf("Budget set to $%.2f ($%.2f spent, ceiling $%.2f).", resp.MaxUsd, resp.SpentUsd, resp.CeilingUsd)
 }
 
 // DiffCmd prints the session's changes against its starting commit.

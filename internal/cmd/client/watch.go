@@ -165,6 +165,27 @@ func (p *Printer) Print(update *v1.SessionUpdate) {
 	case *v1.SessionUpdate_Checkpoint:
 		ck := e.Checkpoint
 		p.line(p.out, at, "", "[checkpoint] %s, %s changed", shortCommit(ck.Commit), pluralFiles(ck.ChangedFiles))
+	case *v1.SessionUpdate_Budget:
+		p.printBudget(e.Budget, at)
+	}
+}
+
+// printBudget renders a change in the budget of an interactive session. A
+// budget that stops work goes to stderr and says how to continue.
+func (p *Printer) printBudget(b *v1.BudgetEvent, at time.Time) {
+	switch b.Kind {
+	case v1.BudgetEventKind_BUDGET_EVENT_KIND_REACHED:
+		next := fmt.Sprintf("raise it with /budget or 'kvarn chat budget', up to $%.2f", b.CeilingUsd)
+		if b.CeilingUsd <= b.LimitUsd {
+			next = fmt.Sprintf("it is at its ceiling of $%.2f; submit or end the session", b.CeilingUsd)
+		}
+		p.line(p.errOut, at, "", "[budget] reached: $%.2f of $%.2f spent; %s", b.SpentUsd, b.LimitUsd, next)
+	case v1.BudgetEventKind_BUDGET_EVENT_KIND_RAISED:
+		p.line(p.out, at, "", "[budget] raised from $%.2f to $%.2f (ceiling $%.2f), $%.2f spent",
+			b.PreviousLimitUsd, b.LimitUsd, b.CeilingUsd, b.SpentUsd)
+	case v1.BudgetEventKind_BUDGET_EVENT_KIND_TURN_CAP_REACHED:
+		p.line(p.errOut, at, "", "[budget] turn %d reached the turn cap: $%.2f of $%.2f; the next message starts a new turn",
+			b.Turn, b.TurnSpentUsd, b.TurnLimitUsd)
 	}
 }
 
@@ -209,6 +230,8 @@ func (p *Printer) printSessionTurn(turn *v1.Turn, at time.Time) {
 			p.line(p.errOut, at, "", "%s interrupted%s", label, reason(turn.Error))
 		case v1.TurnOutcome_TURN_OUTCOME_FAILED:
 			p.line(p.errOut, at, "", "%s failed%s", label, reason(turn.Error))
+		case v1.TurnOutcome_TURN_OUTCOME_BUDGET_REACHED:
+			p.line(p.errOut, at, "", "%s stopped at its budget%s", label, reason(turn.Error))
 		default:
 			p.line(p.out, at, "", "%s ended", label)
 		}

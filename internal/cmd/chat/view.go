@@ -289,6 +289,7 @@ a question with numbered choices, type the number to answer with that choice.
   /suspend           Save the VM to disk and give back its capacity now.
   /resume            Get a live VM again for a suspended session.
   /diff [MAX-BYTES]  Show the changes against the starting commit.
+  /budget USD        Set the total the session may spend, up to its ceiling.
   /attach [D=]PATH   Send a file with the next message (D: auto, vm, prompt, both).
   /end [REASON]      End the session. Work since the last submit is discarded.
   /quit              Detach. The session stays open (also Ctrl-D).
@@ -336,6 +337,18 @@ func (v *view) command(ctx context.Context, line string) bool {
 			break
 		}
 		printDiff(v.term.out, v.term.errOut, resp, false)
+	case "/budget":
+		usd, err := parseUSD(arg)
+		if err != nil {
+			fmt.Fprintf(v.term.errOut, "Usage: /budget USD (%v)\n", err)
+			break
+		}
+		resp, err := raiseBudget(callCtx, v.oc, id, usd)
+		if err != nil {
+			fmt.Fprintf(v.term.errOut, "Budget not changed: %v\n", err)
+			break
+		}
+		fmt.Fprintln(v.term.out, budgetSummary(resp))
 	case "/attach":
 		v.attach(arg)
 	case "/end":

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -36,6 +37,7 @@ type fakeOrchestrator struct {
 	sendFailures int
 	watchScripts []func(kvarnv1connect.OrchestratorServiceWatchSessionServerStream) error
 	diff         *v1.GetSessionDiffResponse
+	budgets      []float64
 
 	events chan *v1.SessionUpdate
 }
@@ -138,6 +140,24 @@ func (f *fakeOrchestrator) ResumeSession(_ context.Context, _ *v1.ResumeSessionR
 
 func (f *fakeOrchestrator) EndSession(_ context.Context, req *v1.EndSessionRequest) (*v1.EndSessionResponse, error) {
 	return &v1.EndSessionResponse{PreviousState: f.record("end:" + req.Reason)}, nil
+}
+
+// RaiseSessionBudget accepts a total up to a ceiling of 80, as the real
+// orchestrator does for a session that has spent 20.
+func (f *fakeOrchestrator) RaiseSessionBudget(_ context.Context, req *v1.RaiseSessionBudgetRequest) (*v1.RaiseSessionBudgetResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.budgets = append(f.budgets, req.MaxUsd)
+	if req.MaxUsd > 80 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "the budget is above the ceiling")
+	}
+	return &v1.RaiseSessionBudgetResponse{MaxUsd: req.MaxUsd, CeilingUsd: 80, SpentUsd: 20}, nil
+}
+
+func (f *fakeOrchestrator) raised() []float64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.budgets)
 }
 
 func (f *fakeOrchestrator) GetSessionDiff(_ context.Context, req *v1.GetSessionDiffRequest) (*v1.GetSessionDiffResponse, error) {
@@ -345,6 +365,23 @@ var _ = Describe("kvarn chat", func() {
 			Expect(fake.sent()).To(BeEmpty())
 		})
 
+		It("sets the budget with /budget and reports a refusal", func() {
+			s := attach(false)
+			Eventually(s.out).Should(gbytes.Say("Chat with session s1"))
+
+			s.lines <- "/budget $40"
+			Eventually(s.out).Should(gbytes.Say(`Budget set to \$40.00 \(\$20.00 spent, ceiling \$80.00\).`))
+			s.lines <- "/budget 100"
+			Eventually(s.errOut).Should(gbytes.Say("Budget not changed: .*above the ceiling"))
+			s.lines <- "/budget lots"
+			Eventually(s.errOut).Should(gbytes.Say("Usage: /budget USD"))
+			s.lines <- "/quit"
+			Eventually(s.done).Should(Receive(BeNil()))
+
+			Expect(fake.raised()).To(Equal([]float64{40, 100}))
+			Expect(fake.sent()).To(BeEmpty())
+		})
+
 		It("keeps the session when /end is not confirmed", func() {
 			s := attach(false)
 			s.lines <- "/end"
@@ -474,6 +511,22 @@ var _ = Describe("kvarn chat", func() {
 			Expect(fake.sent()[0].Text).To(Equal("from a script\n"))
 			Expect(fake.sent()[0].IdempotencyKey).To(HavePrefix("cli-"))
 			Expect(string(out.Contents())).To(Equal("Message 1 sent.\n"))
+		})
+
+		It("sets the budget with the budget command", func() {
+			out := gbytes.NewBuffer()
+			cmd := &BudgetCmd{connectFlags: connectFlags{Addr: addr}, sessionArg: sessionArg{SessionID: "s1"}, USD: "45.5"}
+			Expect(cmd.run(ctx, out)).To(Succeed())
+			Expect(fake.raised()).To(Equal([]float64{45.5}))
+			Expect(string(out.Contents())).To(Equal("Budget set to $45.50 ($20.00 spent, ceiling $80.00).\n"))
+
+			cmd.USD = "-3"
+			Expect(cmd.run(ctx, out)).To(MatchError(ContainSubstring("positive amount")))
+			Expect(fake.raised()).To(HaveLen(1), "a bad amount is refused before the call")
+
+			cmd.USD = "200"
+			err := cmd.run(ctx, out)
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
 		})
 
 		It("uses the idempotency key it is given", func() {
