@@ -68,7 +68,7 @@ const spendModel = "anthropic/claude-sonnet-4-6"
 // spendRecorder records token use the way a provider call does.
 type spendRecorder struct{ counters map[string]int }
 
-func (s *spendRecorder) Counter(string) llms.Counter     { return noopLLMCounter{} }
+func (s *spendRecorder) Counter(string) llms.Counter { return noopLLMCounter{} }
 func (s *spendRecorder) GetCounters() map[string]int { return s.counters }
 
 type noopLLMCounter struct{}

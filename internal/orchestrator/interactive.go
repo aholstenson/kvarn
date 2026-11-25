@@ -61,6 +61,11 @@ func endCause(reason string) error {
 const (
 	submittingRef = "refs/kvarn/submitting"
 	submittedRef  = "refs/kvarn/submitted"
+	// abandonedRefPrefix names, in the host clone, each branch a submit
+	// pushed without a pull request because a later step failed for good.
+	// The next submit opens its pull request from another branch, because
+	// its commit does not build on the one already on the forge.
+	abandonedRefPrefix = "refs/kvarn/abandoned/"
 )
 
 // interactiveRun is one live interactive session on this orchestrator: the

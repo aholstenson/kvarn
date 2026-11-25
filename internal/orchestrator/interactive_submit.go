@@ -249,9 +249,13 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 		worklog:     worklog,
 		reviser:     reviser,
 		valResult:   outcome.result,
-		cost:        r.tracker.Snapshot(),
-		behavior:    r.prBehavior,
-		log:         log,
+		branchTaken: func(branch string) bool {
+			_, err := gitscm.ResolveRef(r.termCtx, r.clonePath, abandonedRefPrefix+branch)
+			return err == nil
+		},
+		cost:     r.tracker.Snapshot(),
+		behavior: r.prBehavior,
+		log:      log,
 	})
 	if err != nil {
 		return err
@@ -360,6 +364,9 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 		msg = "Delivery cancelled"
 	default:
 		msg = "Delivery failed: " + describeDeliveryError(deliverErr)
+		if plan.Push != nil && plan.Progress.Pushed {
+			msg += recoverPushedDelivery(ctx, plan)
+		}
 	}
 	var delivered *deliveredWork
 	if res == attemptDelivered {
@@ -370,6 +377,35 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 		}
 	}
 	s.noteInteractive(plan.SessionID, msg, delivered)
+}
+
+// recoverPushedDelivery makes the next submit of a session work after a
+// delivery that failed for good once its commit was on the forge. Without
+// this the next submit would build on the commit before, which the forge
+// refuses as a push that is not a fast-forward, or as a pull request that
+// moved. It returns what the user is told, to follow the error.
+//
+// A commit that reached a pull request is where the next submit continues
+// from, as after a delivery that landed. A branch pushed without a pull
+// request is left alone, and the next submit opens its pull request from a
+// new branch.
+func recoverPushedDelivery(ctx context.Context, plan *deliveryPlan) string {
+	if plan.ClonePath == "" || !dirExists(plan.ClonePath) {
+		return ""
+	}
+	log := slog.With("session_id", plan.SessionID, "branch", plan.Push.Branch)
+	if plan.Push.PRRef != "" || plan.Progress.PRRef != "" {
+		if err := gitscm.SetRef(ctx, plan.ClonePath, submittedRef, plan.Push.Commit); err != nil {
+			log.Warn("could not record the pushed commit", "error", err)
+			return ""
+		}
+		return "; the commit is on the pull request, and the next submit continues from it"
+	}
+	if err := gitscm.SetRef(ctx, plan.ClonePath, abandonedRefPrefix+plan.Push.Branch, plan.Push.Commit); err != nil {
+		log.Warn("could not record the pushed branch", "error", err)
+		return ""
+	}
+	return fmt.Sprintf("; branch %s was pushed without a pull request, and the next submit opens one from a new branch", plan.Push.Branch)
 }
 
 // dirExists reports whether path is a directory.

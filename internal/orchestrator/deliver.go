@@ -48,7 +48,11 @@ type deliveryRequest struct {
 	// metadata is the submission's annotations, available here so an operator's
 	// comment header can name them.
 	metadata map[string]string
-	worklog  []worklogEntry
+	// branchTaken, when set, reports a branch name a new pull request must
+	// not use, because an earlier delivery left a commit there that this one
+	// does not build on. Nil means every name is free.
+	branchTaken func(branch string) bool
+	worklog     []worklogEntry
 	// checkpoints is how many commits the run already recorded in the clone — a
 	// merge, today. A run that made one has something to push even when its
 	// trailing diff is empty.
@@ -231,6 +235,12 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 			suffix = suffix[:8]
 		}
 		prBranch = fmt.Sprintf("%s/%s-%s", behavior.BranchPrefix, slug, suffix)
+	}
+	if req.branchTaken != nil {
+		base := prBranch
+		for n := 2; req.branchTaken(prBranch); n++ {
+			prBranch = fmt.Sprintf("%s-%d", base, n)
+		}
 	}
 	commitMsg := title
 	if body != "" {

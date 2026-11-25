@@ -265,6 +265,8 @@ type suspendEnv struct {
 	pricing *llms.PricingManager
 	// serviceAgent, when set, is the agent a process runs instead of agent.
 	serviceAgent agent.Agent
+	// retryWindow is how long a delivery retries; zero is the default.
+	retryWindow time.Duration
 
 	mu         sync.Mutex
 	sandboxes  []*snapSandbox
@@ -377,14 +379,15 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		ForgeConfigStore: &memForgeConfigStore{configs: map[string]*forgeconfig.ForgeConfig{
 			"test-forge": {Name: "test-forge", Type: "mock", BranchPrefix: "kvarn", Credential: "test-cred"},
 		}},
-		ForgeTypes:        map[string]forge.Forge{"mock": e.forgeInst},
-		SessionMgr:        e.sessionMgr,
-		Agent:             e.serviceAgentOrDefault(),
-		SandboxFactory:    factory,
-		SandboxReattacher: reattach,
-		Scheduler:         sched,
-		Interactive:       policy,
-		PricingManager:    e.pricing,
+		ForgeTypes:          map[string]forge.Forge{"mock": e.forgeInst},
+		SessionMgr:          e.sessionMgr,
+		Agent:               e.serviceAgentOrDefault(),
+		SandboxFactory:      factory,
+		SandboxReattacher:   reattach,
+		Scheduler:           sched,
+		Interactive:         policy,
+		PricingManager:      e.pricing,
+		DeliveryRetryWindow: e.retryWindow,
 	})
 	DeferCleanup(stop, svc)
 	return svc

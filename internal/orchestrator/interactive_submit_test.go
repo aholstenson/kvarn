@@ -268,3 +268,73 @@ var _ = Describe("Closing a chat while it is dispatched", func() {
 		Expect(filepath.Join(h.env.jobsDir, "interactive", id)).NotTo(BeAnExistingFile())
 	})
 })
+
+var _ = Describe("A chat delivery that fails after its push", func() {
+	var h *chatHarness
+
+	BeforeEach(func() {
+		h = newChatHarness()
+	})
+
+	branches := func() []string {
+		out := gitIn(h.env.bareDir, "for-each-ref", "--format=%(refname:short)", "refs/heads/kvarn")
+		if out == "" {
+			return nil
+		}
+		return strings.Split(out, "\n")
+	}
+
+	It("opens the pull request from a new branch on the next submit", func() {
+		h.env.forgeInst.prErr = &forge.APIError{Op: "create PR", StatusCode: 422, Body: "head branch is protected"}
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+
+		h.submit(svc, id)
+		Eventually(h.message(id), "20s").Should(ContainSubstring("opens one from a new branch"))
+		h.settlesAs(id, session.StateAwaitingInput)
+		Expect(branches()).To(HaveLen(1))
+		first := branches()[0]
+
+		h.env.forgeInst.mu.Lock()
+		h.env.forgeInst.prErr = nil
+		h.env.forgeInst.mu.Unlock()
+		Eventually(func() error {
+			_, err := svc.SubmitSession(h.ctx, &v1.SubmitSessionRequest{SessionId: id})
+			return err
+		}, "10s", "50ms").Should(Succeed())
+		Eventually(func() string { return h.session(id).PullRequestURL }, "20s").ShouldNot(BeEmpty())
+		Expect(branches()).To(ConsistOf(first, first+"-2"))
+		h.env.forgeInst.mu.Lock()
+		defer h.env.forgeInst.mu.Unlock()
+		Expect(h.env.forgeInst.lastPROpts.HeadBranch).To(Equal(first + "-2"))
+	})
+
+	It("continues from the commit on the pull request on the next submit", func() {
+		DeferCleanup(orchestrator.SetDeliveryBackoffForTest(2 * time.Second))
+		h.env.retryWindow = time.Second
+		h.env.forgeInst.commentErrs = []error{&forge.APIError{Op: "post comment", StatusCode: 502, Body: "bad gateway"}}
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+
+		h.submit(svc, id)
+		Eventually(h.message(id), "20s").Should(ContainSubstring("the next submit continues from it"))
+		h.settlesAs(id, session.StateAwaitingInput)
+		branch := branches()[0]
+		head := gitIn(h.env.bareDir, "rev-parse", "refs/heads/"+branch)
+		h.env.forgeInst.mu.Lock()
+		h.env.forgeInst.pullRequests["1"] = &forge.PullRequestDetails{
+			Ref: "1", State: "open", HeadBranch: branch, HeadSHA: head, BaseBranch: "main",
+			URL: "https://github.com/test/repo/pull/1",
+		}
+		h.env.forgeInst.mu.Unlock()
+
+		h.turn(svc, id, "add a farewell")
+		Eventually(func() error {
+			_, err := svc.SubmitSession(h.ctx, &v1.SubmitSessionRequest{SessionId: id})
+			return err
+		}, "10s", "50ms").Should(Succeed())
+		Eventually(h.message(id), "20s").Should(HavePrefix("Submitted"))
+		Expect(gitIn(h.env.bareDir, "rev-parse", "refs/heads/"+branch+"^")).To(Equal(head))
+		Expect(h.prCalls()).To(Equal(1))
+	})
+})
