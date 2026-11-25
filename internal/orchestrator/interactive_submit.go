@@ -115,6 +115,21 @@ func (r *interactiveRun) submit() {
 		return
 	}
 
+	// The submit delivers a checkpoint commit, so the workspace that passed
+	// validation becomes one now: a turn whose own checkpoint failed would
+	// otherwise be left out, and so would files the validation steps wrote.
+	r.mu.Lock()
+	previous := r.checkpoint
+	r.mu.Unlock()
+	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+	if err != nil {
+		note("Submit failed: the newest work could not be stored: " + err.Error())
+		return
+	}
+	if sha != previous {
+		r.emitCheckpoint(r.currentTurnNumber(), sha)
+	}
+
 	var result *agent.Result
 	if r.tracker.OverBudget() {
 		result = &agent.Result{Title: defaultSubmitTitle, Description: defaultSubmitDescription + "\n\n" + budgetSummaryNote}

@@ -233,7 +233,8 @@ func (r *interactiveRun) suspend(reason string) {
 
 	// The newest turn is already stored, unless a write failed. Storing it
 	// again costs one extraction and keeps the stored pair current.
-	checkpoint, consistent := r.persist(r.termCtx, "kvarn: checkpoint before suspend")
+	checkpoint, err := r.persist(r.termCtx, "kvarn: checkpoint before suspend")
+	consistent := err == nil
 	if !consistent {
 		r.mu.Lock()
 		checkpoint = r.checkpoint

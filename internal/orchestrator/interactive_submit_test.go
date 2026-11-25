@@ -1,0 +1,179 @@
+package orchestrator_test
+
+import (
+	"context"
+	"strings"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/orchestrator"
+	"github.com/aholstenson/kvarn/internal/session"
+)
+
+// chatHarness drives interactive sessions on a suspendEnv.
+type chatHarness struct {
+	ctx context.Context
+	env *suspendEnv
+}
+
+func newChatHarness() *chatHarness {
+	return &chatHarness{ctx: context.Background(), env: newSuspendEnv()}
+}
+
+func (h *chatHarness) session(id string) *session.Session {
+	GinkgoHelper()
+	sess, err := h.env.sessionMgr.Get(h.ctx, id)
+	Expect(err).NotTo(HaveOccurred())
+	return sess
+}
+
+func (h *chatHarness) state(id string) func() session.State {
+	return func() session.State {
+		sess, err := h.env.sessionMgr.Get(h.ctx, id)
+		if err != nil {
+			return ""
+		}
+		return sess.State
+	}
+}
+
+func (h *chatHarness) message(id string) func() string {
+	return func() string {
+		sess, err := h.env.sessionMgr.Get(h.ctx, id)
+		if err != nil {
+			return ""
+		}
+		return sess.Message
+	}
+}
+
+func (h *chatHarness) settlesAs(id string, state session.State) {
+	GinkgoHelper()
+	Eventually(h.state(id), "20s", "20ms").Should(Equal(state))
+}
+
+func (h *chatHarness) events(id string) []session.Event {
+	GinkgoHelper()
+	list, err := h.env.sessionMgr.ListEvents(h.ctx, id, 0, 10000)
+	Expect(err).NotTo(HaveOccurred())
+	out := make([]session.Event, len(list))
+	for i, we := range list {
+		out[i] = we.Event
+	}
+	return out
+}
+
+func (h *chatHarness) turns(id string, phase session.TurnPhase) []session.TurnEvent {
+	var out []session.TurnEvent
+	for _, e := range h.events(id) {
+		if t, ok := e.(session.TurnEvent); ok && t.Phase == phase {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (h *chatHarness) turnsEnded(id string) func() int {
+	return func() int { return len(h.turns(id, session.TurnEnded)) }
+}
+
+func (h *chatHarness) start(svc *orchestrator.Service) string {
+	GinkgoHelper()
+	resp, err := svc.StartJob(h.ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "add a greeting", Interactive: true})
+	Expect(err).NotTo(HaveOccurred())
+	return resp.SessionId
+}
+
+func (h *chatHarness) startIdle(svc *orchestrator.Service) string {
+	GinkgoHelper()
+	id := h.start(svc)
+	h.settlesAs(id, session.StateAwaitingInput)
+	return id
+}
+
+func (h *chatHarness) send(svc *orchestrator.Service, id, text string) *v1.SendMessageResponse {
+	GinkgoHelper()
+	resp, err := svc.SendMessage(h.ctx, &v1.SendMessageRequest{SessionId: id, Text: text})
+	Expect(err).NotTo(HaveOccurred())
+	return resp
+}
+
+// turn sends a message and waits until its turn has ended and the session
+// waits again.
+func (h *chatHarness) turn(svc *orchestrator.Service, id, text string) {
+	GinkgoHelper()
+	before := h.turnsEnded(id)()
+	h.send(svc, id, text)
+	Eventually(h.turnsEnded(id), "20s").Should(BeNumerically(">", before))
+	h.settlesAs(id, session.StateAwaitingInput)
+}
+
+func (h *chatHarness) submit(svc *orchestrator.Service, id string) {
+	GinkgoHelper()
+	_, err := svc.SubmitSession(h.ctx, &v1.SubmitSessionRequest{SessionId: id})
+	Expect(err).NotTo(HaveOccurred())
+}
+
+// pushedFiles lists the files of the newest commit on the forge's kvarn
+// branch.
+func (h *chatHarness) pushedFiles() []string {
+	GinkgoHelper()
+	branches := gitIn(h.env.bareDir, "for-each-ref", "--format=%(refname:short)", "refs/heads/kvarn")
+	Expect(branches).NotTo(BeEmpty())
+	branch := strings.Split(branches, "\n")[0]
+	return strings.Split(gitIn(h.env.bareDir, "ls-tree", "--name-only", "refs/heads/"+branch), "\n")
+}
+
+func (h *chatHarness) prCalls() int {
+	h.env.forgeInst.mu.Lock()
+	defer h.env.forgeInst.mu.Unlock()
+	return h.env.forgeInst.prCalls
+}
+
+var _ = Describe("Submitting a chat", func() {
+	var h *chatHarness
+
+	BeforeEach(func() {
+		h = newChatHarness()
+	})
+
+	It("fails a submit whose newest work cannot be stored", func() {
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+		h.env.allSandboxes()[0].failExtract.Store(true)
+		h.turn(svc, id, "add a farewell")
+
+		h.submit(svc, id)
+		Eventually(h.message(id), "20s").Should(ContainSubstring("the newest work could not be stored"))
+		h.settlesAs(id, session.StateAwaitingInput)
+		Expect(h.prCalls()).To(BeZero())
+	})
+
+	It("delivers a turn whose own checkpoint failed", func() {
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+		sb := h.env.allSandboxes()[0]
+		sb.failExtract.Store(true)
+		h.turn(svc, id, "add a farewell")
+		sb.failExtract.Store(false)
+
+		h.submit(svc, id)
+		Eventually(h.message(id), "20s").Should(ContainSubstring("Submitted"))
+		Expect(h.pushedFiles()).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
+	It("delivers the files the validation steps wrote", func() {
+		h.env.commitFile("kvarn.yml", "version: 1\nvalidation:\n  required:\n    - name: Generate\n      run: echo generated > generated.txt\n")
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+
+		h.submit(svc, id)
+		Eventually(h.message(id), "20s").Should(ContainSubstring("Submitted"))
+		Expect(h.pushedFiles()).To(ContainElements("turn1.txt", "generated.txt"))
+		info, err := h.env.sessionMgr.GetSuspendInfo(h.ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gitIn(info.ClonePath, "ls-tree", "--name-only", info.CheckpointCommit)).To(ContainSubstring("generated.txt"))
+	})
+})

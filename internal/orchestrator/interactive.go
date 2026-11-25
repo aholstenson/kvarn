@@ -508,6 +508,13 @@ func (r *interactiveRun) costTracker() *cost.Tracker {
 	return r.tracker
 }
 
+// currentTurnNumber returns the number of the newest turn.
+func (r *interactiveRun) currentTurnNumber() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.turn
+}
+
 // currentTurn returns the turn in progress, or 0 between turns.
 func (r *interactiveRun) currentTurn() int {
 	r.mu.Lock()
@@ -911,10 +918,16 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 // failure here is logged and the session goes on; the previous checkpoint
 // and the conversation that matches it are still stored.
 func (r *interactiveRun) afterTurn(turn int) {
-	sha, ok := r.persist(r.termCtx, fmt.Sprintf("kvarn: checkpoint after turn %d", turn))
-	if !ok {
+	sha, err := r.persist(r.termCtx, fmt.Sprintf("kvarn: checkpoint after turn %d", turn))
+	if err != nil {
 		return
 	}
+	r.emitCheckpoint(turn, sha)
+}
+
+// emitCheckpoint reports a checkpoint commit and how many files it changes
+// from the base commit.
+func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 	changed := 0
 	if _, paths, err := gitscm.DiffCommits(r.termCtx, r.clonePath, r.baseCommit, sha); err == nil {
 		changed = len(paths)
@@ -931,26 +944,26 @@ func (r *interactiveRun) afterTurn(turn int) {
 // that differs from what it remembers, even when this process stops between
 // the two writes. When the checkpoint fails, the conversation is not stored
 // either: the stored pair stays the previous one. It returns the checkpoint
-// commit and whether both writes landed.
-func (r *interactiveRun) persist(ctx context.Context, message string) (string, bool) {
+// commit, or why one of the two writes did not land.
+func (r *interactiveRun) persist(ctx context.Context, message string) (string, error) {
 	s, log := r.s, r.log
 	r.mu.Lock()
 	cp, conv := r.checkpointer, r.conv
 	r.mu.Unlock()
 	if cp == nil || conv == nil {
-		return "", false
+		return "", errors.New("the session has no VM")
 	}
-	fail := func() (string, bool) {
+	fail := func(err error) (string, error) {
 		r.mu.Lock()
 		r.durableStale = true
 		r.mu.Unlock()
-		return "", false
+		return "", err
 	}
 
 	sha, _, err := cp.checkpointTurn(ctx, message)
 	if err != nil {
 		log.Error("failed to checkpoint the session's work", "error", err)
-		return fail()
+		return fail(err)
 	}
 	state, err := conv.ExportState()
 	if err == nil {
@@ -961,7 +974,7 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, b
 	}
 	if err != nil {
 		log.Error("failed to store the conversation", "error", err)
-		return fail()
+		return fail(fmt.Errorf("store the conversation: %w", err))
 	}
 
 	r.mu.Lock()
@@ -973,7 +986,7 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, b
 	if err := r.saveSuspendInfo(); err != nil {
 		log.Warn("failed to record the checkpoint", "error", err)
 	}
-	return sha, true
+	return sha, nil
 }
 
 // saveSuspendInfo records where the session's work is on the host, keeping a
@@ -1133,7 +1146,7 @@ func (r *interactiveRun) teardown() {
 		// middle of a turn. The work so far becomes the checkpoint a later
 		// resume boots from.
 		ctx, cancel := context.WithTimeout(r.termCtx, finalCheckpointTimeout)
-		if _, ok := r.persist(ctx, "kvarn: checkpoint at shutdown"); ok {
+		if _, err := r.persist(ctx, "kvarn: checkpoint at shutdown"); err == nil {
 			r.log.Info("stored a final checkpoint before the VM stops")
 		}
 		cancel()
