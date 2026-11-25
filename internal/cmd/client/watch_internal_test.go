@@ -240,6 +240,34 @@ var _ = Describe("Printer", func() {
 			Expect(errOut.String()).To(Equal("14:03:03 [vm] memory snapshot not used: snapshot missing\n"))
 		})
 
+		It("prints how long a boot took and its longer phases", func() {
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(0),
+				Event: &v1.SessionUpdate_BootTiming{BootTiming: &v1.BootTiming{
+					Kind:    v1.BootKind_BOOT_KIND_START,
+					TotalMs: 41300,
+					Phases: []*v1.BootPhase{
+						{Name: "clone", DurationMs: 1800},
+						{Name: "guest_config", DurationMs: 30},
+						{Name: "vm_create", DurationMs: 9100},
+						{Name: "dependencies", DurationMs: 25200},
+					},
+				}},
+			})
+			printer.Print(&v1.SessionUpdate{
+				Timestamp: at(time.Minute),
+				Event: &v1.SessionUpdate_BootTiming{BootTiming: &v1.BootTiming{
+					Kind:    v1.BootKind_BOOT_KIND_SNAPSHOT_RESUME,
+					TotalMs: 2400,
+					Phases:  []*v1.BootPhase{{Name: "snapshot_restore", DurationMs: 1900}},
+				}},
+			})
+
+			Expect(out.String()).To(Equal(
+				"14:02:03 [boot] booted in 41s (clone 1.8s, vm_create 9.1s, dependencies 25s)\n" +
+					"14:03:03 [boot] resumed from snapshot in 2.4s (snapshot_restore 1.9s)\n"))
+		})
+
 		It("prints a checkpoint with a short commit", func() {
 			printer.Print(&v1.SessionUpdate{
 				Timestamp: at(0),

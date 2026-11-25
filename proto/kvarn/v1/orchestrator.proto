@@ -412,6 +412,7 @@ message SessionUpdate {
     SessionLifecycle lifecycle = 28;
     Checkpoint checkpoint = 29;
     BudgetEvent budget = 30;
+    BootTiming boot_timing = 31;
   }
 }
 
@@ -520,6 +521,40 @@ message SessionLifecycle {
   // Why the memory snapshot was not used when the method is CHECKPOINT
   // because the snapshot failed or was missing. Empty otherwise.
   string error = 5;
+}
+
+enum BootKind {
+  BOOT_KIND_UNSPECIFIED = 0;
+  // The first boot of a run.
+  BOOT_KIND_START = 1;
+  // An interactive session resumed from a memory snapshot.
+  BOOT_KIND_SNAPSHOT_RESUME = 2;
+  // An interactive session resumed on a new VM that booted from the
+  // checkpoint commit.
+  BOOT_KIND_COLD_RESUME = 3;
+}
+
+// BootPhase is the time one phase of a boot took.
+message BootPhase {
+  // The phase, such as "clone", "admission", "vm_create", "runner_connect",
+  // "dependencies" or "setup". The names are the values of the "phase" label
+  // of the kvarn.sandbox.boot_phase_seconds metric.
+  string name = 1;
+  int64 duration_ms = 2;
+}
+
+// BootTiming reports how long a sandbox took to become ready for the agent,
+// phase by phase. It comes once for each boot that succeeded: when a run
+// starts, and when an interactive session resumes.
+message BootTiming {
+  BootKind kind = 1;
+  // From when the job entered the backlog, or the resume started, until the
+  // sandbox was ready. It is more than the sum of the phases, because the
+  // short steps between the phases are not phases of their own.
+  int64 total_ms = 2;
+  // The phases in the order they started. A phase the boot did not go
+  // through is not listed.
+  repeated BootPhase phases = 3;
 }
 
 // Checkpoint records the commit a finished turn left on the orchestrator host.

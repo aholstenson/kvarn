@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/gen/kvarn/v1/kvarnv1connect"
+	"github.com/aholstenson/kvarn/internal/boottime"
 )
 
 // WatchSession streams a session's events to stdout/stderr until it reaches a
@@ -167,7 +168,26 @@ func (p *Printer) Print(update *v1.SessionUpdate) {
 		p.line(p.out, at, "", "[checkpoint] %s, %s changed", shortCommit(ck.Commit), pluralFiles(ck.ChangedFiles))
 	case *v1.SessionUpdate_Budget:
 		p.printBudget(e.Budget, at)
+	case *v1.SessionUpdate_BootTiming:
+		p.line(p.out, at, "", "[boot] %s", bootTimingSummary(e.BootTiming))
 	}
+}
+
+// bootTimingSummary is the one line that says how long a boot took and
+// which phases took the time.
+func bootTimingSummary(bt *v1.BootTiming) string {
+	kind := boottime.KindStart
+	switch bt.Kind {
+	case v1.BootKind_BOOT_KIND_SNAPSHOT_RESUME:
+		kind = boottime.KindSnapshotResume
+	case v1.BootKind_BOOT_KIND_COLD_RESUME:
+		kind = boottime.KindColdResume
+	}
+	phases := make([]boottime.Phase, 0, len(bt.Phases))
+	for _, ph := range bt.Phases {
+		phases = append(phases, boottime.Phase{Name: ph.Name, Duration: time.Duration(ph.DurationMs) * time.Millisecond})
+	}
+	return boottime.Summary(kind, time.Duration(bt.TotalMs)*time.Millisecond, phases)
 }
 
 // printBudget renders a change in the budget of an interactive session. A

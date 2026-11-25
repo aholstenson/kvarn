@@ -60,6 +60,10 @@ const (
 	SnapshotRestore = "snapshot_restore"
 )
 
+// TotalPhase is the phase label the whole boot is reported under, next to
+// the phases themselves.
+const TotalPhase = "total"
+
 // Kind is what kind of boot a Timeline measures. It is a metric label value.
 type Kind string
 

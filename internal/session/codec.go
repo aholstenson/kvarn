@@ -35,6 +35,7 @@ const (
 	kindLifecycle       = "lifecycle"
 	kindCheckpoint      = "checkpoint"
 	kindBudget          = "budget"
+	// kindBootTiming is declared in boottiming.go with its event.
 )
 
 // TurnEventKind is the durable kind of a TurnEvent. Exported for stores that
@@ -679,6 +680,9 @@ func encodeEvent(e Event) (kind string, payload []byte, durable bool, err error)
 			KeyID:            ev.KeyID,
 		})
 		return kindBudget, b, true, err
+	case BootTimingEvent:
+		b, err := encodeBootTiming(ev)
+		return kindBootTiming, b, true, err
 	default:
 		return "", nil, false, nil
 	}
@@ -881,6 +885,8 @@ func decodeEvent(kind string, payload []byte) (Event, error) {
 			Turn:             p.Turn,
 			KeyID:            p.KeyID,
 		}, nil
+	case kindBootTiming:
+		return decodeBootTiming(payload)
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", kind)
 	}
