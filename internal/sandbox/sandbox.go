@@ -241,6 +241,14 @@ type Session struct {
 	// Needed for operations like git diff that must run on the host VM.
 	bareProxy *BridgeProxy
 
+	// The bridge to the VM's runner. A suspend and resume keeps all of them
+	// except the VM and its listener, which link replaces.
+	token    string
+	registry *dispatch.Registry
+	handler  *dispatch.Handler
+	runner   *dispatch.PendingRunner
+	link     *vmLink
+
 	cacheProvider cache.Provider
 	projectID     string
 	cacheLayers   []cache.Layer
@@ -424,6 +432,13 @@ func (s *Session) SaveCache(ctx context.Context) error {
 // Close tears down all resources in reverse order. Idempotent.
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
+		// A session closed while its VM is suspended has no runner to clean
+		// up with. Its own cleanup commands would otherwise wait at the
+		// suspend gate for their whole timeout.
+		if s.bareProxy != nil {
+			s.bareProxy.failIfHeld(fmt.Errorf("%w: session closed while suspended", ErrRunnerDisconnected))
+		}
+
 		s.closersMu.Lock()
 		closers := s.closers
 		s.closers = nil
@@ -570,7 +585,11 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 		sess.addCloser(closer)
 	}
 	instance, pr := booted.instance, booted.runner
-	sess.dialGuest = instance.DialGuest
+	if instance.DialGuest != nil {
+		sess.dialGuest = booted.link.dialGuest
+	}
+	sess.token, sess.registry, sess.handler = booted.token, registry, handler
+	sess.runner, sess.link = pr, booted.link
 
 	sess.VmInfo = pr.VmInfo
 	emit(opts, ProvisionedEvent{VmInfo: pr.VmInfo})

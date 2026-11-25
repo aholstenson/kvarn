@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aholstenson/kvarn/internal/dispatch"
@@ -27,6 +29,8 @@ var runnerRegisterTimeout = 30 * time.Second
 type bootedVM struct {
 	instance *vm.VM
 	runner   *dispatch.PendingRunner
+	token    string
+	link     *vmLink
 
 	// console holds the tail of this VM's serial console. It belongs to the
 	// VM that booted, so a later report of a lost bridge never shows the
@@ -122,6 +126,7 @@ func bootVMOnce(
 	if err != nil {
 		return nil, fmt.Errorf("register token: %w", err)
 	}
+	b.token = token
 	b.closers = append(b.closers, func() { registry.Remove(token) })
 
 	createOpts.Token = token
@@ -141,14 +146,8 @@ func bootVMOnce(
 		return nil, fmt.Errorf("create VM: %w", err)
 	}
 	b.instance = instance
-	b.closers = append(b.closers, func() {
-		slog.Info("destroying VM", "vm_id", instance.ID)
-		destroyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if destroyErr := opts.Provider.Destroy(destroyCtx, instance.ID); destroyErr != nil {
-			slog.Error("failed to destroy VM", "vm_id", instance.ID, "error", destroyErr)
-		}
-	})
+	b.link = &vmLink{provider: opts.Provider, instance: instance}
+	b.closers = append(b.closers, b.link.destroy)
 
 	// Bridge is reachable only over the provider-supplied transport so that
 	// nothing outside the guest can talk to it. Each provider must hand us a
@@ -159,7 +158,8 @@ func bootVMOnce(
 	}
 	bridgeListener := dispatch.WrapListener(runnerConn.Listener, runnerConn.ExpectedPeerCID)
 	go dispatch.Serve(bridgeListener, handler)
-	b.closers = append(b.closers, func() { bridgeListener.Close() })
+	b.link.replace(instance, bridgeListener)
+	b.closers = append(b.closers, b.link.closeListener)
 
 	timer := time.NewTimer(runnerRegisterTimeout)
 	defer timer.Stop()
@@ -173,4 +173,63 @@ func bootVMOnce(
 
 	b.runner = pr
 	return b, nil
+}
+
+// vmLink is a session's hold on its VM and on the listener its bridge is
+// served on. A VM restored from a memory snapshot is a new *vm.VM with a new
+// listener, so whatever releases or reaches the VM reads the current one from
+// here rather than keeping the one it booted with.
+type vmLink struct {
+	provider vm.Provider
+
+	mu       sync.Mutex
+	instance *vm.VM
+	listener net.Listener
+}
+
+// current returns the VM and the bridge listener in use now.
+func (l *vmLink) current() (*vm.VM, net.Listener) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.instance, l.listener
+}
+
+// replace installs a new VM and listener and returns the listener it
+// replaced, or nil.
+func (l *vmLink) replace(instance *vm.VM, listener net.Listener) net.Listener {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	old := l.listener
+	l.instance, l.listener = instance, listener
+	return old
+}
+
+// destroy destroys the current VM.
+func (l *vmLink) destroy() {
+	instance, _ := l.current()
+	if instance == nil {
+		return
+	}
+	slog.Info("destroying VM", "vm_id", instance.ID)
+	destroyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := l.provider.Destroy(destroyCtx, instance.ID); err != nil {
+		slog.Error("failed to destroy VM", "vm_id", instance.ID, "error", err)
+	}
+}
+
+// closeListener stops serving the bridge on the current listener.
+func (l *vmLink) closeListener() {
+	if _, listener := l.current(); listener != nil {
+		listener.Close()
+	}
+}
+
+// dialGuest dials a port in the current VM through the provider's ingress.
+func (l *vmLink) dialGuest(ctx context.Context, port uint16) (net.Conn, error) {
+	instance, _ := l.current()
+	if instance == nil || instance.DialGuest == nil {
+		return nil, fmt.Errorf("dial guest port %d: %w", port, errors.ErrUnsupported)
+	}
+	return instance.DialGuest(ctx, port)
 }

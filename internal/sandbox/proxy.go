@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/dispatch"
@@ -83,6 +84,21 @@ type BridgeProxy struct {
 	// Output for one arrives on the same channel as command output but is not
 	// tied to any in-flight command, so it is routed from here instead.
 	procs map[string]*processSub
+
+	// The suspend gate. While the VM is suspended the runner is away on
+	// purpose and comes back on resume, so a command issued then waits for it
+	// instead of failing as disconnected. The gate also counts the commands
+	// in flight, because a VM may only be suspended with none.
+	gateMu sync.Mutex
+	// inflight is the number of commands between enter and leave.
+	inflight int
+	// drained is closed when inflight drops to zero while a suspend waits.
+	drained chan struct{}
+	// held is non-nil while the gate is closed, and is closed when it opens.
+	held chan struct{}
+	// gateErr, once set, fails every command. It records a resume that did
+	// not bring the runner back, after which no command can be answered.
+	gateErr error
 }
 
 // processSub is the caller's interest in one long-lived process.
@@ -333,7 +349,130 @@ func (p *BridgeProxy) nextCommandID() string {
 	return fmt.Sprintf("cmd-%d", p.nextID.Add(1))
 }
 
+// enter admits one command through the suspend gate. It waits while the gate
+// is closed, and returns the function the caller runs when the command is
+// done.
+func (p *BridgeProxy) enter(ctx context.Context) (func(), error) {
+	for {
+		p.gateMu.Lock()
+		if p.gateErr != nil {
+			err := p.gateErr
+			p.gateMu.Unlock()
+			return nil, err
+		}
+		held := p.held
+		if held == nil {
+			p.inflight++
+			p.gateMu.Unlock()
+			return p.leave, nil
+		}
+		p.gateMu.Unlock()
+
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// leave marks one command done.
+func (p *BridgeProxy) leave() {
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	p.inflight--
+	if p.inflight == 0 && p.drained != nil {
+		close(p.drained)
+		p.drained = nil
+	}
+}
+
+// hold closes the gate and waits until no command is in flight. When ctx
+// ends first, it opens the gate again and returns the error.
+func (p *BridgeProxy) hold(ctx context.Context) error {
+	p.gateMu.Lock()
+	if p.gateErr != nil {
+		err := p.gateErr
+		p.gateMu.Unlock()
+		return err
+	}
+	if p.held != nil {
+		p.gateMu.Unlock()
+		return errors.New("a suspend is already in progress")
+	}
+	p.held = make(chan struct{})
+	var drained chan struct{}
+	if p.inflight > 0 {
+		drained = make(chan struct{})
+		p.drained = drained
+	}
+	p.gateMu.Unlock()
+
+	if drained == nil {
+		return nil
+	}
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		p.release()
+		return fmt.Errorf("wait for commands in flight: %w", ctx.Err())
+	}
+}
+
+// release opens the gate and lets the commands that waited go on.
+func (p *BridgeProxy) release() {
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	if p.held != nil {
+		close(p.held)
+		p.held = nil
+	}
+	p.drained = nil
+}
+
+// fail opens the gate with an error that every command, waiting or later,
+// fails with.
+func (p *BridgeProxy) fail(err error) {
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	if p.gateErr == nil {
+		p.gateErr = err
+	}
+	if p.held != nil {
+		close(p.held)
+		p.held = nil
+	}
+	p.drained = nil
+}
+
+// failIfHeld is fail, but only while the gate is closed. A session closed
+// while its VM is suspended uses it so that its own cleanup commands give up
+// at once instead of waiting for a runner that is not coming back.
+func (p *BridgeProxy) failIfHeld(err error) {
+	p.gateMu.Lock()
+	held := p.held != nil
+	p.gateMu.Unlock()
+	if held {
+		p.fail(err)
+	}
+}
+
+// sendAndWait sends one command through the suspend gate and waits for its
+// result.
 func (p *BridgeProxy) sendAndWait(ctx context.Context, cmd *v1.RunnerCommand) (*v1.CommandResult, error) {
+	leave, err := p.enter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	return p.send(ctx, cmd)
+}
+
+// send delivers one command and waits for its result, without the suspend
+// gate. Only the resume itself uses it directly, to talk to the runner before
+// the gate opens.
+func (p *BridgeProxy) send(ctx context.Context, cmd *v1.RunnerCommand) (*v1.CommandResult, error) {
 	// Captured before the send, so the signal waited on belongs to the stream
 	// this command goes out on. A runner that drops and is replaced leaves this
 	// command unanswerable even though the token has a live runner again.
@@ -341,6 +480,14 @@ func (p *BridgeProxy) sendAndWait(ctx context.Context, cmd *v1.RunnerCommand) (*
 
 	w := p.registerWaiter(cmd.CommandId, false)
 	defer p.removeWaiter(cmd.CommandId)
+
+	// A select with both cases ready picks one at random, so a runner that is
+	// already gone is checked for first. Otherwise the command could land in
+	// the channel's buffer and run on a stream that attaches later, after its
+	// caller was told it failed.
+	if isClosed(gone) {
+		return nil, p.disconnectError()
+	}
 
 	select {
 	case p.commandCh <- cmd:
@@ -373,6 +520,19 @@ func (p *BridgeProxy) sendAndWait(ctx context.Context, cmd *v1.RunnerCommand) (*
 	}
 }
 
+// isClosed reports whether ch is closed. A nil channel is never closed.
+func isClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 // commandResult unwraps the runner's own error out of a delivered result.
 func commandResult(result *v1.CommandResult) (*v1.CommandResult, error) {
 	if result.Error != "" {
@@ -402,10 +562,20 @@ func (p *BridgeProxy) SessionExec(ctx context.Context, req *v1.SessionExecReques
 		Command:   &v1.RunnerCommand_SessionExec{SessionExec: req},
 	}
 
+	leave, err := p.enter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+
 	gone := p.disconnected()
 
 	w := p.registerWaiter(cmd.CommandId, true)
 	defer p.removeWaiter(cmd.CommandId)
+
+	if isClosed(gone) {
+		return nil, p.disconnectError()
+	}
 
 	select {
 	case p.commandCh <- cmd:
@@ -559,6 +729,22 @@ func (p *BridgeProxy) WriteFile(ctx context.Context, req *v1.WriteFileRequest) (
 		return nil, errors.New("unexpected result type")
 	}
 	return resp, nil
+}
+
+// setClock sets the guest's wall clock to t. It bypasses the suspend gate,
+// because a resume sets the clock before it lets other commands through.
+func (p *BridgeProxy) setClock(ctx context.Context, t time.Time) error {
+	result, err := p.send(ctx, &v1.RunnerCommand{
+		CommandId: p.nextCommandID(),
+		Command:   &v1.RunnerCommand_SetClock{SetClock: &v1.SetClockRequest{UnixNano: t.UnixNano()}},
+	})
+	if err != nil {
+		return err
+	}
+	if result.GetSetClock() == nil {
+		return errors.New("unexpected result type")
+	}
+	return nil
 }
 
 func (p *BridgeProxy) generateTransferID() (string, error) {
