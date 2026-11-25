@@ -18,6 +18,10 @@ type Tracker struct {
 	pricing  *llms.PricingManager
 	limit    Limit
 	cancel   context.CancelCauseFunc
+	// prior is the spend recorded before this tracker existed. It is added to
+	// every snapshot, so the budget covers the whole session and not only
+	// the calls of this process.
+	prior Report
 
 	mu             sync.Mutex
 	warnFired      bool
@@ -45,18 +49,45 @@ type TrackerOpts struct {
 	// OnOverBudget fires once, immediately before Cancel is invoked. May be
 	// nil.
 	OnOverBudget func(Report)
+	// Prior is the spend of earlier turns or earlier processes of the same
+	// session. Every snapshot includes it, and the limit applies to the sum.
+	// Its USD figures are kept as recorded, because the tokens were paid at
+	// the prices of that time. A prior spend at or above the warn threshold
+	// counts as a warning that already fired: OnWarning does not fire again,
+	// but the agent still gets the warning note once. A prior spend at or
+	// above MaxUSD cancels at the first CheckBudget.
+	Prior Report
 }
 
 // NewTracker builds a Tracker from the given options.
 func NewTracker(opts TrackerOpts) *Tracker {
-	return &Tracker{
+	t := &Tracker{
 		recorder:     llms.NewMetricsRecorder(),
 		pricing:      opts.Pricing,
 		limit:        opts.Limit,
 		cancel:       opts.Cancel,
 		onWarning:    opts.OnWarning,
 		onOverBudget: opts.OnOverBudget,
+		prior:        cloneReport(opts.Prior),
 	}
+	if l := opts.Limit; l.MaxUSD > 0 && l.WarnFraction > 0 && opts.Prior.TotalUSD >= l.MaxUSD*l.WarnFraction {
+		t.warnFired = true
+		t.lastWarnReport = t.prior
+	}
+	return t
+}
+
+// cloneReport copies r so that a caller that changes its map later cannot
+// change the tracker's prior spend.
+func cloneReport(r Report) Report {
+	out := r
+	if r.PerModel != nil {
+		out.PerModel = make(map[string]ModelCost, len(r.PerModel))
+		for k, v := range r.PerModel {
+			out.PerModel[k] = v
+		}
+	}
+	return out
 }
 
 // Recorder returns the underlying MetricsRecorder. Pass it through
@@ -99,6 +130,24 @@ func (t *Tracker) Snapshot() Report {
 		output += out
 		cached += c
 	}
+
+	// The prior spend is added per model, so a model used both before and
+	// after a restart shows one entry with the sum of both.
+	for service, prev := range t.prior.PerModel {
+		cur := perModel[service]
+		cur.ModelID = service
+		cur.InputTokens += prev.InputTokens
+		cur.OutputTokens += prev.OutputTokens
+		cur.CachedTokens += prev.CachedTokens
+		cur.TotalUSD += prev.TotalUSD
+		perModel[service] = cur
+	}
+	// The totals come from the prior report and not from its PerModel sum,
+	// because a report can carry totals without a per-model breakdown.
+	input += t.prior.InputTokens
+	output += t.prior.OutputTokens
+	cached += t.prior.CachedTokens
+	totalUSD += t.prior.TotalUSD
 
 	return Report{
 		InputTokens:  input,

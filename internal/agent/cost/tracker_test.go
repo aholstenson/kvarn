@@ -181,4 +181,78 @@ var _ = Describe("Tracker", func() {
 		Expect(r.OutputTokens).To(Equal(int64(500)))
 		Expect(r.TotalUSD).To(BeZero())
 	})
+
+	Describe("with prior spend", func() {
+		prior := cost.Report{
+			InputTokens:  1_000,
+			OutputTokens: 200,
+			TotalUSD:     6,
+			PerModel: map[string]cost.ModelCost{
+				"anthropic/claude-sonnet-4-6": {ModelID: "anthropic/claude-sonnet-4-6", InputTokens: 1_000, OutputTokens: 200, TotalUSD: 6},
+			},
+		}
+
+		It("adds the prior spend to every snapshot, merged per model", func() {
+			t := cost.NewTracker(cost.TrackerOpts{Pricing: pricing, Prior: prior})
+			r := t.Snapshot()
+			Expect(r.TotalUSD).To(Equal(6.0))
+			Expect(r.InputTokens).To(Equal(int64(1_000)))
+
+			recordUsage(t, "anthropic/claude-sonnet-4-6", 1_000_000, 0, 0)
+			r = t.Snapshot()
+			Expect(r.PerModel).To(HaveLen(1))
+			m := r.PerModel["anthropic/claude-sonnet-4-6"]
+			Expect(m.InputTokens).To(Equal(int64(1_001_000)))
+			Expect(m.TotalUSD).To(BeNumerically(">", 6))
+			Expect(r.TotalUSD).To(BeNumerically("~", m.TotalUSD, 1e-9))
+		})
+
+		It("does not let the caller change the prior spend after the tracker is made", func() {
+			p := prior
+			p.PerModel = map[string]cost.ModelCost{"x": {ModelID: "x", TotalUSD: 1}}
+			t := cost.NewTracker(cost.TrackerOpts{Prior: p})
+			p.PerModel["x"] = cost.ModelCost{ModelID: "x", TotalUSD: 100}
+			Expect(t.Snapshot().PerModel["x"].TotalUSD).To(Equal(1.0))
+		})
+
+		It("applies the limit to the cumulative spend", func() {
+			var cause error
+			t := cost.NewTracker(cost.TrackerOpts{
+				Pricing: pricing,
+				Prior:   prior,
+				Limit:   cost.Limit{MaxUSD: 5},
+				Cancel:  func(err error) { cause = err },
+			})
+			Expect(t.OverBudget()).To(BeTrue())
+			t.CheckBudget()
+			Expect(cause).To(MatchError(cost.ErrBudgetExceeded))
+		})
+
+		It("does not fire the warning callback again, but still gives the agent its note", func() {
+			fired := 0
+			t := cost.NewTracker(cost.TrackerOpts{
+				Prior:     prior,
+				Limit:     cost.Limit{MaxUSD: 10, WarnFraction: 0.5},
+				OnWarning: func(cost.Report) { fired++ },
+			})
+			t.CheckBudget()
+			Expect(fired).To(BeZero())
+			note, ok := t.ConsumeWarning()
+			Expect(ok).To(BeTrue())
+			Expect(note).To(ContainSubstring("$6.00 of $10.00"))
+		})
+
+		It("waits for new spend when the prior spend is below the warn threshold", func() {
+			fired := 0
+			t := cost.NewTracker(cost.TrackerOpts{
+				Prior:     prior,
+				Limit:     cost.Limit{MaxUSD: 100, WarnFraction: 0.5},
+				OnWarning: func(cost.Report) { fired++ },
+			})
+			t.CheckBudget()
+			Expect(fired).To(BeZero())
+			_, ok := t.ConsumeWarning()
+			Expect(ok).To(BeFalse())
+		})
+	})
 })
