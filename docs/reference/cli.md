@@ -4,7 +4,7 @@ Every command is a subcommand of the single `kvarn` binary. They fall into four
 groups:
 
 - **Server** — `orchestrator`, run on the host with virtualization.
-- **Client** — `jobs`, `queue`, `preview`, which talk to a running orchestrator
+- **Client** — `jobs`, `chat`, `queue`, `preview`, which talk to a running orchestrator
   over HTTP and can run from anywhere that can reach it.
 - **Local** — `local`, which boots a VM on this machine against the working
   directory. Same VM, same `kvarn.yml`, no orchestrator and no forge.
@@ -209,6 +209,98 @@ research answer, or anything with `deliver: none`. For a mode that produced
 changes it is the summary that became the commit message. The bare form writes
 the text alone to stdout so it pipes; a job that has produced nothing says so on
 stderr and exits zero.
+
+## `kvarn chat`
+
+Chats with the agent of an interactive session. `start` and `attach` open a
+line-based chat; the other subcommands do one step of the chat each, for a
+script. Every subcommand takes `--addr` and `--api-key`.
+
+| Subcommand | Purpose |
+| --- | --- |
+| `start <project> [<prompt>]` | Start an interactive session and open its chat. `--file` reads the first message from a file, `--attach` sends files with it, `--detach` prints the session ID and returns. Without a prompt the command asks for one. Also `--branch`, `--pr-ref`, `--mode`, `--idempotency-key`, `--meta`. |
+| `attach <session-id>` | Open the chat of a session that exists. `--from` shows only the events after a sequence. A suspended session is resumed when the chat opens; `--no-resume` prevents that. |
+| `send <session-id> [<text>]` | Send one message. `--file` reads it from a file, `--attach` sends files with it, `--json` prints the response. |
+| `interrupt`, `submit`, `suspend`, `resume`, `end <session-id>` | Act on the session. `end` takes `--reason`. |
+| `diff <session-id>` | Print the changes against the starting commit. `--name-only`, `--max-bytes`, `--json`. |
+| `budget <session-id> <usd>` | Set the total the session may spend. See [Control job costs](../how-to/control-job-costs.md#budget-an-interactive-session). |
+
+### Messages in the chat
+
+Type a line and press Enter to send it. A line that starts with `/` is a
+command; `/help` lists them. Start a line with `//` to send a message that
+starts with `/`. When the agent asks a question with numbered choices, type the
+number to answer with that choice.
+
+A message can have more than one line. There are two forms:
+
+- **Continuation** — end a line with `\` and the message continues on the next
+  line. The `\` is removed. Use it for a few typed lines.
+- **Block** — type `"""` on a line of its own, then the text, then `"""` on a
+  line of its own again. The lines between are sent as they are, also a line
+  that ends in `\`. Use it to paste text, and to send a message whose last
+  character is `\`.
+
+Inside a message, a line that starts with `/` is text, not a command. At a
+terminal the prompt changes to `...>` or `""">` while a message is open.
+Ctrl-C discards an open message and does not interrupt the turn. If the input
+ends while a message is open, the chat sends nothing and says so. The same
+forms work when `start` asks for the first message.
+
+A script can pipe the same input into `kvarn chat attach`:
+
+```sh
+kvarn chat attach <session-id> <<'EOF'
+"""
+Here is the failing test output:
+/home/kvarn/src/app_test.go:42: want 3, got 4
+"""
+/quit
+EOF
+```
+
+### Files in the chat
+
+| Command | Purpose |
+| --- | --- |
+| `/attach [DELIVERY=]PATH...` | Stage files for the next message. Put a path with spaces in quotes, or write a `\` before each space. |
+| `/attachments` | List the staged files with their sizes and types. |
+| `/detach` | Remove all staged files. |
+| `/send` | Send the staged files without text. |
+
+The next message sends the staged files with it. If the send fails, the files
+stay staged. `/attach` reads and checks the files at once, with the rules of
+`kvarn jobs start --attach`, and counts the files staged before: a missing
+file, a name given twice, a file over a limit or a file that cannot go into the
+prompt is refused, and that `/attach` stages nothing. The prompt shows the
+number of staged files. To leave the chat, use `/quit` or Ctrl-D.
+
+A message's files follow the rules and limits of
+[`kvarn jobs start --attach`](#kvarn-jobs-start-project-prompt). The delivery
+`prompt` or `both` puts a file into that message to the agent, not into the
+first message of the session.
+
+### One-shot messages
+
+`kvarn chat send` takes the message in one of three ways: as the argument, from
+a file with `--file PATH`, or from stdin with `-` (as the argument or as
+`--file -`). The text from a file or stdin is sent as it is, so it can have any
+number of lines. Give text or `--file`, not both. `--attach [DELIVERY=]PATH` is
+repeatable, and a message can be only files:
+
+```sh
+kvarn chat send <session-id> --file notes.md --attach prompt=screenshot.png
+git diff | kvarn chat send <session-id> -
+kvarn chat send <session-id> --attach vm=dump.sql
+```
+
+The command checks the files before it sends. It sends the message with one
+idempotency key and tries again with the same key when the orchestrator cannot
+be reached, so a retry never records the message twice. `--idempotency-key`
+sets the key, which makes a repeat of the whole command safe as well.
+
+`kvarn chat start` takes `--file` too. The chat reads its lines from stdin, so
+a first message from stdin (`-` or `--file -`) needs `--detach`.
 
 ## `kvarn modes`
 
