@@ -150,8 +150,9 @@ func (s *Session) reconnect(ctx context.Context, instance *vm.VM, conn *vm.Runne
 
 // waitForRunner waits for a resumed runner to register again and then sets
 // the guest's clock. The clock comes first, before any other command: it
-// stood still while the VM was suspended, and a guest clock that is behind
-// rejects the TLS certificates the egress proxy issues at the host's time.
+// stood still while the VM was suspended, and a guest clock that is more than
+// an hour behind rejects the TLS certificates the egress proxy issues, which
+// are valid from one hour before the host's time.
 func waitForRunner(ctx context.Context, pr *dispatch.PendingRunner, proxy *BridgeProxy) error {
 	waitCtx, cancel := context.WithTimeout(ctx, runnerReconnectTimeout)
 	defer cancel()
