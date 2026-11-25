@@ -10,6 +10,7 @@ import (
 
 	llms "github.com/aholstenson/llms-go"
 
+	modelcfg "github.com/aholstenson/kvarn/internal/config/model"
 	"github.com/aholstenson/kvarn/internal/config/model/tomlstore"
 )
 
@@ -163,5 +164,49 @@ max_attempts = 20
 		agents, err := store.Agents(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(agents).To(BeEmpty())
+	})
+	Describe("[defaults.interactive]", func() {
+		It("reads the interactive budget apart from the job caps", func() {
+			Expect(os.WriteFile(path, []byte(`
+[defaults]
+max_cost_usd = 5.0
+
+[defaults.interactive]
+max_cost_usd           = 20.0
+max_turn_cost_usd      = 5.0
+max_cost_ceiling_usd   = 80.0
+max_validation_retries = 2
+`), 0o644)).To(Succeed())
+
+			d, err := store.Defaults(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(d.MaxCostUSD).To(HaveValue(Equal(5.0)))
+			Expect(d.Interactive.MaxCostUSD).To(HaveValue(Equal(20.0)))
+			Expect(d.Interactive.MaxTurnCostUSD).To(HaveValue(Equal(5.0)))
+			Expect(d.Interactive.MaxCostCeilingUSD).To(HaveValue(Equal(80.0)))
+			Expect(d.Interactive.MaxValidationRetries).To(HaveValue(Equal(2)))
+		})
+
+		It("leaves every key nil when the block is absent", func() {
+			Expect(os.WriteFile(path, []byte("[defaults]\nmax_cost_usd = 5.0\n"), 0o644)).To(Succeed())
+			d, err := store.Defaults(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(d.Interactive).To(Equal(modelcfg.InteractiveDefaults{}))
+		})
+
+		DescribeTable("refuses values that cannot work",
+			func(block, want string) {
+				Expect(os.WriteFile(path, []byte("[defaults.interactive]\n"+block), 0o644)).To(Succeed())
+				_, err := store.Defaults(ctx)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("[defaults.interactive]"))
+				Expect(err.Error()).To(ContainSubstring(want))
+			},
+			Entry("a zero session total", "max_cost_usd = 0.0\n", "max_cost_usd must be a positive number"),
+			Entry("a negative turn cap", "max_turn_cost_usd = -1.0\n", "max_turn_cost_usd must be a positive number"),
+			Entry("a negative retry count", "max_validation_retries = -1\n", "max_validation_retries must not be negative"),
+			Entry("a turn cap above the session total", "max_cost_usd = 5.0\nmax_turn_cost_usd = 6.0\n", "must not be greater than max_cost_usd"),
+			Entry("a ceiling below the session total", "max_cost_usd = 5.0\nmax_cost_ceiling_usd = 4.0\n", "must not be less than max_cost_usd"),
+		)
 	})
 })

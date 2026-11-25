@@ -4,6 +4,7 @@ import (
 	"context"
 
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
+	modelcfg "github.com/aholstenson/kvarn/internal/config/model"
 )
 
 // JobLimits is the per-job-mode override block for a project. Today it only
@@ -15,6 +16,22 @@ type JobLimits struct {
 	// Priority overrides the project's scheduling priority for this job mode.
 	// Nil inherits the project's own value.
 	Priority *int
+}
+
+// InteractiveLimits is the budget of an interactive session in one project.
+// The fields mean the same as in modelcfg.InteractiveDefaults; nil inherits
+// that layer.
+type InteractiveLimits struct {
+	MaxCostUSD           *float64
+	MaxTurnCostUSD       *float64
+	MaxCostCeilingUSD    *float64
+	MaxValidationRetries *int
+}
+
+// Validate checks the values the block sets. See
+// modelcfg.InteractiveDefaults.Validate.
+func (l InteractiveLimits) Validate() error {
+	return modelcfg.ValidateInteractive(l.MaxCostUSD, l.MaxTurnCostUSD, l.MaxCostCeilingUSD, l.MaxValidationRetries)
 }
 
 // Project represents a configured project with its repository details.
@@ -40,6 +57,10 @@ type Project struct {
 	// Jobs holds per-job-mode overrides keyed by mode name (auto, implement,
 	// fix, review, research). nil/empty means no per-mode overrides.
 	Jobs map[string]JobLimits
+	// Interactive is the `[projects.<name>.interactive]` block: the budget of
+	// a chat session in this project. It overrides [defaults.interactive] key
+	// by key and never falls back to the job caps above.
+	Interactive InteractiveLimits
 	// The following override the selected forge's PR behavior for this project.
 	// Empty/zero means "inherit from the forge, then the global [defaults], then
 	// the compiled-in constants"; see forge.ForgeConfig.ResolveBehavior. They

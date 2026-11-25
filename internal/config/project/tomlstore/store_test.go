@@ -257,6 +257,62 @@ update_on_follow_up = false
 			Expect(string(raw)).NotTo(ContainSubstring("pull_request"))
 		})
 	})
+	Describe("interactive block", func() {
+		It("reads the interactive budget apart from the job caps", func() {
+			path := filepath.Join(tmpDir, "projects.toml")
+			Expect(os.WriteFile(path, []byte(`[projects.app]
+repo = "org/app"
+max_cost_usd = 5.0
+
+[projects.app.interactive]
+max_cost_usd = 50.0
+max_turn_cost_usd = 10.0
+max_cost_ceiling_usd = 100.0
+`), 0644)).To(Succeed())
+
+			proj, err := store.Get(ctx, "app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(proj.MaxCostUSD).To(HaveValue(Equal(5.0)))
+			Expect(proj.Interactive.MaxCostUSD).To(HaveValue(Equal(50.0)))
+			Expect(proj.Interactive.MaxTurnCostUSD).To(HaveValue(Equal(10.0)))
+			Expect(proj.Interactive.MaxCostCeilingUSD).To(HaveValue(Equal(100.0)))
+			Expect(proj.Interactive.MaxValidationRetries).To(BeNil())
+		})
+
+		It("round-trips through Put and adds no table when unset", func() {
+			path := filepath.Join(tmpDir, "projects.toml")
+			Expect(store.Put(ctx, &project.Project{Name: "plain", RepoURL: "org/plain"})).To(Succeed())
+			raw, err := os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(raw)).NotTo(ContainSubstring("interactive"))
+
+			cost := 30.0
+			Expect(store.Put(ctx, &project.Project{
+				Name: "app", RepoURL: "org/app",
+				Interactive: project.InteractiveLimits{MaxCostUSD: &cost, MaxValidationRetries: intPtr(0)},
+			})).To(Succeed())
+			proj, err := store.Get(ctx, "app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(proj.Interactive.MaxCostUSD).To(HaveValue(Equal(30.0)))
+			Expect(proj.Interactive.MaxValidationRetries).To(HaveValue(Equal(0)))
+		})
+
+		It("refuses a turn cap above the session total and names the project", func() {
+			path := filepath.Join(tmpDir, "projects.toml")
+			Expect(os.WriteFile(path, []byte(`[projects.app]
+repo = "org/app"
+
+[projects.app.interactive]
+max_cost_usd = 5.0
+max_turn_cost_usd = 6.0
+`), 0644)).To(Succeed())
+
+			_, err := store.Get(ctx, "app")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("[projects.app.interactive]"))
+			Expect(err.Error()).To(ContainSubstring("max_turn_cost_usd"))
+		})
+	})
 })
 
 func intPtr(v int) *int { return &v }

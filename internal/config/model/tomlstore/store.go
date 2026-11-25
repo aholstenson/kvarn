@@ -2,6 +2,7 @@ package tomlstore
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -49,6 +50,14 @@ type jobDefaults struct {
 	MaxValidationRetries *int     `toml:"max_validation_retries,omitempty"`
 }
 
+// interactiveData mirrors the [defaults.interactive] block.
+type interactiveData struct {
+	MaxCostUSD           *float64 `toml:"max_cost_usd,omitempty"`
+	MaxTurnCostUSD       *float64 `toml:"max_turn_cost_usd,omitempty"`
+	MaxCostCeilingUSD    *float64 `toml:"max_cost_ceiling_usd,omitempty"`
+	MaxValidationRetries *int     `toml:"max_validation_retries,omitempty"`
+}
+
 // defaultsData mirrors the [defaults] block. The Jobs map carries per-mode
 // overrides keyed by mode name (auto, implement, fix, review, research).
 type defaultsData struct {
@@ -58,6 +67,7 @@ type defaultsData struct {
 	ReportWorklogOnPR    *bool                  `toml:"report_worklog_on_pr,omitempty"`
 	MaxValidationRetries *int                   `toml:"max_validation_retries,omitempty"`
 	Jobs                 map[string]jobDefaults `toml:"jobs,omitempty"`
+	Interactive          interactiveData        `toml:"interactive,omitempty"`
 }
 
 // fileData mirrors the on-disk layout:
@@ -69,6 +79,10 @@ type defaultsData struct {
 //
 //	[defaults.jobs.implement]
 //	max_cost_usd = 25.00
+//
+//	[defaults.interactive]
+//	max_cost_usd      = 20.00
+//	max_turn_cost_usd = 5.00
 //
 //	[models.coding-agent]
 //	model            = "anthropic/claude-sonnet-4-6"
@@ -202,7 +216,9 @@ func (s *Store) Agents(ctx context.Context) (map[string]modelcfg.RawAgent, error
 }
 
 // Defaults returns the parsed [defaults] block from agents.toml. A missing
-// file yields a zero-value Defaults; a malformed file surfaces as an error.
+// file yields a zero-value Defaults; a malformed file, or a
+// [defaults.interactive] block with values that cannot work together,
+// surfaces as an error.
 func (s *Store) Defaults(ctx context.Context) (modelcfg.Defaults, error) {
 	fd, err := s.inner.Load(ctx)
 	if err != nil {
@@ -223,6 +239,15 @@ func (s *Store) Defaults(ctx context.Context) (modelcfg.Defaults, error) {
 				MaxValidationRetries: j.MaxValidationRetries,
 			}
 		}
+	}
+	out.Interactive = modelcfg.InteractiveDefaults{
+		MaxCostUSD:           fd.Defaults.Interactive.MaxCostUSD,
+		MaxTurnCostUSD:       fd.Defaults.Interactive.MaxTurnCostUSD,
+		MaxCostCeilingUSD:    fd.Defaults.Interactive.MaxCostCeilingUSD,
+		MaxValidationRetries: fd.Defaults.Interactive.MaxValidationRetries,
+	}
+	if err := out.Interactive.Validate(); err != nil {
+		return modelcfg.Defaults{}, fmt.Errorf("agents.toml [defaults.interactive]: %w", err)
 	}
 	return out, nil
 }

@@ -2,6 +2,7 @@ package tomlstore
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -29,6 +30,7 @@ type projectEntry struct {
 	ReportWorklogOnPR    *bool               `toml:"report_worklog_on_pr,omitempty"`
 	MaxValidationRetries *int                `toml:"max_validation_retries,omitempty"`
 	Jobs                 map[string]jobEntry `toml:"jobs,omitempty"`
+	Interactive          *interactiveEntry   `toml:"interactive,omitempty"`
 	BranchPrefix         string              `toml:"branch_prefix,omitempty"`
 	Labels               []string            `toml:"labels,omitempty"`
 	CommitAuthorName     string              `toml:"commit_author_name,omitempty"`
@@ -42,6 +44,44 @@ type projectEntry struct {
 	Priority             *int                `toml:"priority,omitempty"`
 	PullRequest          *prEntry            `toml:"pull_request,omitempty"`
 	Preview              *previewEntry       `toml:"preview,omitempty"`
+}
+
+// interactiveEntry mirrors the `[projects.<name>.interactive]` block. It is a
+// pointer so a config without the block round-trips through Put without
+// gaining an empty table.
+type interactiveEntry struct {
+	MaxCostUSD           *float64 `toml:"max_cost_usd,omitempty"`
+	MaxTurnCostUSD       *float64 `toml:"max_turn_cost_usd,omitempty"`
+	MaxCostCeilingUSD    *float64 `toml:"max_cost_ceiling_usd,omitempty"`
+	MaxValidationRetries *int     `toml:"max_validation_retries,omitempty"`
+}
+
+// toLimits converts a parsed block to the domain type. A nil receiver is the
+// absent block and yields zero limits, which inherit everything.
+func (e *interactiveEntry) toLimits() project.InteractiveLimits {
+	if e == nil {
+		return project.InteractiveLimits{}
+	}
+	return project.InteractiveLimits{
+		MaxCostUSD:           e.MaxCostUSD,
+		MaxTurnCostUSD:       e.MaxTurnCostUSD,
+		MaxCostCeilingUSD:    e.MaxCostCeilingUSD,
+		MaxValidationRetries: e.MaxValidationRetries,
+	}
+}
+
+// interactiveEntryFrom converts the domain type back to a parsed block,
+// returning nil when nothing is set.
+func interactiveEntryFrom(l project.InteractiveLimits) *interactiveEntry {
+	if l == (project.InteractiveLimits{}) {
+		return nil
+	}
+	return &interactiveEntry{
+		MaxCostUSD:           l.MaxCostUSD,
+		MaxTurnCostUSD:       l.MaxTurnCostUSD,
+		MaxCostCeilingUSD:    l.MaxCostCeilingUSD,
+		MaxValidationRetries: l.MaxValidationRetries,
+	}
 }
 
 // previewEntry mirrors the `[projects.<name>.preview]` block. Like prEntry it
@@ -262,6 +302,10 @@ func entryToProject(name string, entry *projectEntry) (*project.Project, error) 
 			}
 		}
 	}
+	interactive := entry.Interactive.toLimits()
+	if err := interactive.Validate(); err != nil {
+		return nil, fmt.Errorf("projects.toml [projects.%s.interactive]: %w", name, err)
+	}
 	labels := make([]string, len(entry.Labels))
 	copy(labels, entry.Labels)
 	return &project.Project{
@@ -274,6 +318,7 @@ func entryToProject(name string, entry *projectEntry) (*project.Project, error) 
 		ReportWorklogOnPR:    entry.ReportWorklogOnPR,
 		MaxValidationRetries: entry.MaxValidationRetries,
 		Jobs:                 jobs,
+		Interactive:          interactive,
 		BranchPrefix:         entry.BranchPrefix,
 		Labels:               labels,
 		CommitAuthorName:     entry.CommitAuthorName,
@@ -311,6 +356,7 @@ func projectToEntry(p *project.Project) (string, *projectEntry) {
 		ReportWorklogOnPR:    p.ReportWorklogOnPR,
 		MaxValidationRetries: p.MaxValidationRetries,
 		Jobs:                 jobs,
+		Interactive:          interactiveEntryFrom(p.Interactive),
 		BranchPrefix:         p.BranchPrefix,
 		Labels:               p.Labels,
 		CommitAuthorName:     p.CommitAuthorName,

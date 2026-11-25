@@ -2,10 +2,10 @@ package model
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
-
-	"fmt"
 
 	llms "github.com/aholstenson/llms-go"
 )
@@ -94,6 +94,62 @@ type Defaults struct {
 	ReportWorklogOnPR    *bool
 	MaxValidationRetries *int
 	Jobs                 map[string]JobDefaults
+	// Interactive is the [defaults.interactive] block: the budget of a chat
+	// session. It is separate from the per-mode job caps, because a session
+	// of many turns spends on a different scale than one job run.
+	Interactive InteractiveDefaults
+}
+
+// InteractiveDefaults is the budget of an interactive session. All fields are
+// optional; nil means "use the next layer". internal/config/limits documents
+// the resolution order.
+type InteractiveDefaults struct {
+	// MaxCostUSD is the session total: the spend of all turns, across
+	// suspends and orchestrator restarts.
+	MaxCostUSD *float64
+	// MaxTurnCostUSD is the most one turn may spend.
+	MaxTurnCostUSD *float64
+	// MaxCostCeilingUSD is the highest value a client may raise the session
+	// total to.
+	MaxCostCeilingUSD *float64
+	// MaxValidationRetries is how many more agent passes a submit may run
+	// after a required validation step fails.
+	MaxValidationRetries *int
+}
+
+// Validate checks the values one block sets. The relations between the caps
+// are checked only when the block sets both values, because the other value
+// can come from another layer; limits.ResolveInteractive settles a conflict
+// between layers.
+func (d InteractiveDefaults) Validate() error {
+	return ValidateInteractive(d.MaxCostUSD, d.MaxTurnCostUSD, d.MaxCostCeilingUSD, d.MaxValidationRetries)
+}
+
+// ValidateInteractive checks the keys of an interactive budget block. It is
+// shared by agents.toml and projects.toml, which have the same block.
+func ValidateInteractive(maxCost, maxTurn, ceiling *float64, retries *int) error {
+	for _, v := range []struct {
+		key string
+		val *float64
+	}{
+		{"max_cost_usd", maxCost},
+		{"max_turn_cost_usd", maxTurn},
+		{"max_cost_ceiling_usd", ceiling},
+	} {
+		if v.val != nil && !(*v.val > 0 && !math.IsInf(*v.val, 1)) {
+			return fmt.Errorf("%s must be a positive number, got %v", v.key, *v.val)
+		}
+	}
+	if retries != nil && *retries < 0 {
+		return fmt.Errorf("max_validation_retries must not be negative, got %d", *retries)
+	}
+	if maxCost != nil && maxTurn != nil && *maxTurn > *maxCost {
+		return fmt.Errorf("max_turn_cost_usd (%v) must not be greater than max_cost_usd (%v)", *maxTurn, *maxCost)
+	}
+	if maxCost != nil && ceiling != nil && *ceiling < *maxCost {
+		return fmt.Errorf("max_cost_ceiling_usd (%v) must not be less than max_cost_usd (%v)", *ceiling, *maxCost)
+	}
+	return nil
 }
 
 // DefaultsStore reads user-level defaults (the [defaults] block in
