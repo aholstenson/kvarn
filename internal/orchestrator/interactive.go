@@ -156,6 +156,10 @@ type interactiveRun struct {
 	// runToken tells the runs of one session apart, so a delivery knows
 	// whether the work log it quoted is this run's.
 	runToken string
+	// consumed is how far the agent got through the user's messages. It is
+	// stored with the conversation, so a restored session runs the messages
+	// the agent never had.
+	consumed consumedMessages
 	// sawFinal records that the agent reported its reply itself during the
 	// current turn.
 	sawFinal atomic.Bool
@@ -231,6 +235,12 @@ type runCommand struct {
 	kind commandKind
 	// first marks the job prompt, which is built from the prepared run.
 	first bool
+	// prompt marks the job prompt sent again by a restored session that
+	// never ran it. It is prepared like any other message.
+	prompt bool
+	// seq is the event sequence of the user message, or 0 for a command that
+	// is not one.
+	seq   int64
 	text  string
 	files []attachment.File
 	// prepared is the message already planned and shipped into the guest, for
@@ -661,6 +671,9 @@ func (r *interactiveRun) loop() {
 		case commandMessage:
 			// A message to a suspended session resumes it first.
 			if err := r.ensureLive(resumeReasonMessage); err != nil {
+				if r.ctx.Err() == nil {
+					r.consume(cmd)
+				}
 				r.failTurn("the session could not resume: " + err.Error())
 			} else {
 				r.runTurn(cmd)
@@ -708,6 +721,23 @@ func (r *interactiveRun) forgetDelivered(d *deliveredWork) {
 	if d.runToken == r.runToken {
 		r.worklog.dropFirst(d.worklogEntries)
 	}
+}
+
+// consume records that the agent has had the message of cmd, or that the
+// session answered it without a turn. Either way a restored session does not
+// run it again.
+func (r *interactiveRun) consume(cmd runCommand) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.consumeLocked(cmd.first || cmd.prompt, cmd.seq)
+}
+
+// consumeLocked is consume for a caller that holds r.mu.
+func (r *interactiveRun) consumeLocked(prompt bool, seq int64) {
+	if prompt {
+		r.consumed.Prompt = true
+	}
+	r.consumed.MessagesThrough = max(r.consumed.MessagesThrough, seq)
 }
 
 // setNote sets the message the session shows when it next waits.
@@ -805,6 +835,7 @@ func (r *interactiveRun) beginStep() (context.Context, func()) {
 func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	s, log := r.s, r.log
 	if r.tracker.OverBudget() {
+		r.consume(cmd)
 		r.refuseOverBudget()
 		return ""
 	}
@@ -828,6 +859,7 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	}
 
 	if conv == nil || sb == nil {
+		r.consume(cmd)
 		end(session.TurnOutcomeFailed, "the session has no VM", "Turn failed: the session has no VM")
 		return ""
 	}
@@ -839,6 +871,11 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 		} else {
 			prepared, err := r.prepareMessage(r.ctx, conv, sb, cmd.text, cmd.files)
 			if err != nil {
+				// A message the closing of the session cut short is left
+				// for the session to run once it is restored.
+				if r.ctx.Err() == nil {
+					r.consume(cmd)
+				}
 				log.Error("could not prepare the message", "error", err)
 				end(session.TurnOutcomeFailed, err.Error(), "Turn failed: "+err.Error())
 				return ""
@@ -851,6 +888,7 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	r.sawFinal.Store(false)
 	r.mu.Lock()
 	r.turnActive = true
+	r.consumeLocked(cmd.first || cmd.prompt, cmd.seq)
 	r.mu.Unlock()
 	r.tracker.BeginTurn()
 	res, err := conv.RunTurn(ctx, *msg)
@@ -970,9 +1008,14 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 		log.Error("failed to checkpoint the session's work", "error", err)
 		return fail(err)
 	}
+	// The marker is read before the state, so a message that reaches the
+	// agent in between is run again after a restore rather than lost.
+	r.mu.Lock()
+	consumed := r.consumed
+	r.mu.Unlock()
 	state, err := conv.ExportState()
 	if err == nil {
-		state, err = encodeConversation(sha, state)
+		state, err = encodeConversation(sha, state, consumed)
 	}
 	if err == nil {
 		err = s.sessionMgr.PutTranscript(ctx, r.id, state)
@@ -1062,11 +1105,14 @@ func (r *interactiveRun) sendMessage(ctx context.Context, seq int64, text string
 	conv, sb, active, suspended := r.conv, r.sandbox, r.turnActive, r.suspended
 	r.mu.Unlock()
 
-	cmd := runCommand{kind: commandMessage, text: text, files: files}
+	cmd := runCommand{kind: commandMessage, seq: seq, text: text, files: files}
 	if active && conv != nil && sb != nil {
 		msg, err := r.prepareMessage(ctx, conv, sb, text, files)
 		if err == nil {
 			if conv.Enqueue(*msg) {
+				// A message the turn took is part of the conversation once
+				// the turn ends, even when the turn ends early.
+				r.consume(cmd)
 				return true, nil
 			}
 			cmd.prepared = msg

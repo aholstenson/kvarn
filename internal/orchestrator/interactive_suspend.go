@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -143,41 +145,79 @@ func readSnapshotRecord(dir string) (*snapshotRecord, error) {
 }
 
 // storedConversation is the form a session's conversation is stored in: the
-// agent's state and the checkpoint commit the state belongs to.
+// agent's state, the checkpoint commit the state belongs to, and which of the
+// user's messages the state holds.
 type storedConversation struct {
 	Format     int    `json:"format"`
 	Checkpoint string `json:"checkpoint"`
 	State      []byte `json:"state"`
+	// Consumed says which messages the agent has had: the job prompt, and
+	// every user message through an event sequence. Format 2 adds it.
+	Consumed *consumedMessages `json:"consumed,omitempty"`
 }
 
-const storedConversationFormat = 1
+// consumedMessages is how far the agent got through the user's messages. A
+// message recorded after MessagesThrough never reached the agent, so a
+// restored session runs it. That covers a message that waited in the mailbox
+// of a process that stopped.
+type consumedMessages struct {
+	// Prompt is set once the job prompt has started a turn.
+	Prompt bool `json:"prompt"`
+	// MessagesThrough is the event sequence of the newest user message the
+	// agent has had, as the start of a turn or injected into one.
+	MessagesThrough int64 `json:"messages_through"`
+}
+
+// allConsumed is what a conversation stored without the marker counts as: it
+// replays nothing, as before the marker existed.
+var allConsumed = consumedMessages{Prompt: true, MessagesThrough: math.MaxInt64}
+
+const (
+	storedConversationFormat       = 2
+	storedConversationFormatLegacy = 1
+)
 
 // encodeConversation packs the agent's state with its checkpoint commit and
-// compresses it. The state is mostly JSON text.
-func encodeConversation(checkpoint string, state []byte) ([]byte, error) {
-	data, err := json.Marshal(storedConversation{Format: storedConversationFormat, Checkpoint: checkpoint, State: state})
+// the messages it holds, and compresses it. The state is mostly JSON text.
+func encodeConversation(checkpoint string, state []byte, consumed consumedMessages) ([]byte, error) {
+	data, err := json.Marshal(storedConversation{
+		Format: storedConversationFormat, Checkpoint: checkpoint, State: state, Consumed: &consumed,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return gzipBytes(data)
 }
 
-// decodeConversation returns the agent's state and the checkpoint commit it
-// belongs to. A blob that is only the state gives an empty checkpoint.
-func decodeConversation(blob []byte) (checkpoint string, state []byte, err error) {
+// decodedConversation is a stored conversation, read back.
+type decodedConversation struct {
+	checkpoint string
+	state      []byte
+	consumed   consumedMessages
+}
+
+// decodeConversation reads a stored conversation. A blob that is only the
+// state gives an empty checkpoint; a blob without the marker of consumed
+// messages counts as having consumed all of them.
+func decodeConversation(blob []byte) (decodedConversation, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(blob))
 	if err != nil {
-		return "", nil, fmt.Errorf("read the stored conversation: %w", err)
+		return decodedConversation{}, fmt.Errorf("read the stored conversation: %w", err)
 	}
 	data, err := io.ReadAll(zr)
 	if err != nil {
-		return "", nil, fmt.Errorf("read the stored conversation: %w", err)
+		return decodedConversation{}, fmt.Errorf("read the stored conversation: %w", err)
 	}
 	var stored storedConversation
-	if json.Unmarshal(data, &stored) == nil && stored.Format == storedConversationFormat {
-		return stored.Checkpoint, stored.State, nil
+	if json.Unmarshal(data, &stored) == nil &&
+		(stored.Format == storedConversationFormat || stored.Format == storedConversationFormatLegacy) {
+		out := decodedConversation{checkpoint: stored.Checkpoint, state: stored.State, consumed: allConsumed}
+		if stored.Consumed != nil {
+			out.consumed = *stored.Consumed
+		}
+		return out, nil
 	}
-	return "", data, nil
+	return decodedConversation{state: data, consumed: allConsumed}, nil
 }
 
 // proxyCAOf returns the egress proxy CA the sandbox's VM trusts, or nil when
@@ -547,12 +587,12 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease) error
 		if err != nil {
 			return fmt.Errorf("take over the resumed VM: %w", err)
 		}
-		cp, state, err := r.loadConversation()
-		if err == nil && cp != rec.Checkpoint {
+		stored, err := r.loadConversation()
+		if err == nil && stored.checkpoint != rec.Checkpoint {
 			err = errors.New("the stored conversation does not match the snapshot")
 		}
 		if err == nil {
-			conv, err = r.restoreConversation(reattached, state)
+			conv, err = r.restoreConversation(reattached, stored.state)
 		}
 		if err != nil {
 			reattached.Close()
@@ -606,7 +646,8 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease) error {
 	r.mu.Lock()
 	checkpoint := r.checkpoint
 	r.mu.Unlock()
-	cp, state, err := r.loadConversation()
+	stored, err := r.loadConversation()
+	state := stored.state
 	switch {
 	case errors.Is(err, session.ErrTranscriptNotFound):
 		// No turn has been stored yet, so the agent starts afresh from the
@@ -615,8 +656,8 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease) error {
 	case err != nil:
 		lease.Release()
 		return err
-	case cp != "":
-		checkpoint = cp
+	case stored.checkpoint != "":
+		checkpoint = stored.checkpoint
 	}
 
 	// The guest starts from the checkpoint, so the clone's HEAD and worktree
@@ -675,12 +716,12 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease) error {
 	return nil
 }
 
-// loadConversation reads the stored conversation and the checkpoint commit
-// it belongs to.
-func (r *interactiveRun) loadConversation() (string, []byte, error) {
+// loadConversation reads the stored conversation, the checkpoint commit it
+// belongs to and the messages it holds.
+func (r *interactiveRun) loadConversation() (decodedConversation, error) {
 	blob, err := r.s.sessionMgr.GetTranscript(r.termCtx, r.id)
 	if err != nil {
-		return "", nil, err
+		return decodedConversation{}, err
 	}
 	return decodeConversation(blob)
 }
@@ -848,12 +889,25 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 	}
 	r.setTracker(r.newTracker(sess.Cost))
 
+	// The conversation says which messages the agent has had. Without one,
+	// the process stopped before it stored the first turn, and the agent has
+	// had nothing.
+	switch stored, err := r.loadConversation(); {
+	case errors.Is(err, session.ErrTranscriptNotFound):
+	case err != nil:
+		return err
+	default:
+		r.consumed = stored.consumed
+	}
+
 	// The turn count goes on from the last turn recorded. The requests the
 	// next submit quotes are every message, unless the session has a pull
 	// request already: which of them it carries is not known here.
 	if sess.PRRef == "" {
 		r.requests = []chatRequest{{seq: 0, text: r.spec.userPrompt}}
 	}
+	var unanswered []session.UserMessageEvent
+	var unansweredSeqs []int64
 	err = s.eachEvent(ctx, r.id, func(seq int64, e session.Event) {
 		switch e := e.(type) {
 		case session.TurnEvent:
@@ -862,14 +916,97 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 			if sess.PRRef == "" {
 				r.requests = append(r.requests, chatRequest{seq: seq, text: e.Text})
 			}
+			if seq > r.consumed.MessagesThrough {
+				unanswered = append(unanswered, e)
+				unansweredSeqs = append(unansweredSeqs, seq)
+			}
 		}
 	})
 	if err != nil {
 		return err
 	}
+
+	// A message that waited in the mailbox of a process that stopped never
+	// reached the agent. It runs now, in the order it was sent, after the
+	// job prompt when that never ran either.
+	if !r.consumed.Prompt {
+		files, err := loadAttachments(ctx, s.sessionMgr, r.spec.attachments, nil)
+		if err != nil {
+			return err
+		}
+		r.queue = append(r.queue, runCommand{kind: commandMessage, prompt: true, text: r.spec.userPrompt, files: files})
+	}
+	for i, m := range unanswered {
+		files, err := loadAttachments(ctx, s.sessionMgr, m.Attachments, nil)
+		if err != nil {
+			return err
+		}
+		r.queue = append(r.queue, runCommand{kind: commandMessage, seq: unansweredSeqs[i], text: m.Text, files: files})
+	}
+	if len(r.queue) > 0 {
+		log.Info("running the messages the session had not answered", "count", len(r.queue))
+	}
 	r.started = true
 	r.suspended = true
 	return nil
+}
+
+// hasUnanswered reports whether a session has a message its agent never had:
+// the job prompt, or a user message recorded after the newest one the stored
+// conversation holds.
+func (s *Service) hasUnanswered(ctx context.Context, sessionID string) (bool, error) {
+	consumed := consumedMessages{}
+	blob, err := s.sessionMgr.GetTranscript(ctx, sessionID)
+	switch {
+	case errors.Is(err, session.ErrTranscriptNotFound):
+	case err != nil:
+		return false, err
+	default:
+		stored, err := decodeConversation(blob)
+		if err != nil {
+			return false, err
+		}
+		consumed = stored.consumed
+	}
+	if !consumed.Prompt {
+		return true, nil
+	}
+	found := false
+	err = s.eachEvent(ctx, sessionID, func(seq int64, e session.Event) {
+		if _, ok := e.(session.UserMessageEvent); ok && seq > consumed.MessagesThrough {
+			found = true
+		}
+	})
+	return found, err
+}
+
+// answerPendingChats restores, after a restart, every interactive session
+// that has a message its agent never had, so that message runs without
+// waiting for the user to touch the session again. The user sent it and
+// waits for the answer.
+func (s *Service) answerPendingChats(ctx context.Context) {
+	if s.sessionMgr == nil {
+		return
+	}
+	sessions, err := s.sessionMgr.List(ctx, session.SessionFilter{ActiveOnly: true})
+	if err != nil {
+		slog.Warn("could not list the sessions to answer after a restart", "error", err)
+		return
+	}
+	for _, sess := range sessions {
+		if !sess.Interactive || sess.State == session.StatePending || s.interactiveRunFor(sess.ID) != nil {
+			continue
+		}
+		pending, err := s.hasUnanswered(ctx, sess.ID)
+		if err != nil || !pending {
+			continue
+		}
+		if _, err := s.restoreRun(ctx, sess.ID); err != nil {
+			slog.Warn("could not restore a session to answer its messages", "session_id", sess.ID, "error", err)
+			continue
+		}
+		slog.Info("restored a session to answer the messages it had not answered", "session_id", sess.ID)
+	}
 }
 
 // loadBaseConfig reads kvarn.yml and the repository context at the session's

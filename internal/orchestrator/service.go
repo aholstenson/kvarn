@@ -654,6 +654,7 @@ func NewServiceWithOpts(opts ServiceOpts) *Service {
 	s.reattach = opts.SandboxReattacher
 	s.startDispatcher(opts.Dispatch)
 	s.startInteractivePolicy()
+	go s.answerPendingChats(s.shutdownCtx)
 	return s
 }
 

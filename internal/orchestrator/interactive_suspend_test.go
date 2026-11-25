@@ -206,6 +206,9 @@ func (s *snapSandbox) isClosed() bool {
 type restoringAgent struct {
 	*chatAgent
 	ignoreInterrupt atomic.Bool
+	// refuseEnqueue makes a running turn refuse a message, which then waits
+	// in the run's mailbox.
+	refuseEnqueue atomic.Bool
 
 	mu       sync.Mutex
 	restored []string
@@ -238,6 +241,13 @@ func (a *restoringAgent) restores() []string {
 type stubbornConversation struct {
 	*chatConversation
 	a *restoringAgent
+}
+
+func (c *stubbornConversation) Enqueue(msg agent.UserMessage) bool {
+	if c.a.refuseEnqueue.Load() {
+		return false
+	}
+	return c.chatConversation.Enqueue(msg)
 }
 
 func (c *stubbornConversation) Interrupt() bool {
