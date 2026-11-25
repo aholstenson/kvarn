@@ -240,6 +240,10 @@ const (
 	// CheckpointMerge records a merge: a commit with the run's head and the
 	// merged commit as its two parents.
 	CheckpointMerge CheckpointKind = iota + 1
+	// CheckpointTurn records the end of a turn of an interactive
+	// conversation: a single-parent commit of the workspace as it stands. The
+	// host records it on its own, so it has no MergeParent and no GuestCommit.
+	CheckpointTurn
 )
 
 // CheckpointRequest describes one commit boundary.

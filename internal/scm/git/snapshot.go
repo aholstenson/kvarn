@@ -159,30 +159,25 @@ func FetchRef(ctx context.Context, repoDir, src, ref, dest string) error {
 	return nil
 }
 
+// ChangedPaths returns the paths that differ between two commits.
+func ChangedPaths(ctx context.Context, repoDir, from, to string) ([]string, error) {
+	fromOID, toOID, err := resolvePair(ctx, repoDir, from, to)
+	if err != nil {
+		return nil, err
+	}
+	return changedPaths(ctx, repoDir, fromOID, toOID)
+}
+
 // DiffCommits returns the unified diff from one commit to another, and the
 // paths that differ between them.
 func DiffCommits(ctx context.Context, repoDir, from, to string) (string, []string, error) {
-	fromOID, err := resolveCommit(ctx, repoDir, from)
+	fromOID, toOID, err := resolvePair(ctx, repoDir, from, to)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve %q: %w", from, err)
+		return "", nil, err
 	}
-	toOID, err := resolveCommit(ctx, repoDir, to)
+	paths, err := changedPaths(ctx, repoDir, fromOID, toOID)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve %q: %w", to, err)
-	}
-	names, err := Run(ctx, Cmd{
-		Dir:   repoDir,
-		Sub:   "diff",
-		Flags: []string{"--name-only", "-z", "--no-renames", fromOID, toOID},
-	})
-	if err != nil {
-		return "", nil, fmt.Errorf("list changed paths: %w", err)
-	}
-	var paths []string
-	for _, p := range strings.Split(names, "\x00") {
-		if p != "" {
-			paths = append(paths, p)
-		}
+		return "", nil, err
 	}
 	diff, err := Run(ctx, Cmd{
 		Dir:   repoDir,
@@ -193,4 +188,52 @@ func DiffCommits(ctx context.Context, repoDir, from, to string) (string, []strin
 		return "", nil, fmt.Errorf("diff: %w", err)
 	}
 	return diff, paths, nil
+}
+
+// SetRef points ref at the commit rev names.
+func SetRef(ctx context.Context, repoDir, ref, rev string) error {
+	oid, err := resolveCommit(ctx, repoDir, rev)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", rev, err)
+	}
+	if _, err := Run(ctx, Cmd{
+		Dir:      repoDir,
+		Sub:      "update-ref",
+		Operands: []string{ref, oid},
+	}); err != nil {
+		return fmt.Errorf("set %s: %w", ref, err)
+	}
+	return nil
+}
+
+func resolvePair(ctx context.Context, repoDir, from, to string) (string, string, error) {
+	fromOID, err := resolveCommit(ctx, repoDir, from)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve %q: %w", from, err)
+	}
+	toOID, err := resolveCommit(ctx, repoDir, to)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve %q: %w", to, err)
+	}
+	return fromOID, toOID, nil
+}
+
+// changedPaths lists the paths that differ between two object ids that
+// resolveCommit has checked.
+func changedPaths(ctx context.Context, repoDir, fromOID, toOID string) ([]string, error) {
+	names, err := Run(ctx, Cmd{
+		Dir:   repoDir,
+		Sub:   "diff",
+		Flags: []string{"--name-only", "-z", "--no-renames", fromOID, toOID},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list changed paths: %w", err)
+	}
+	var paths []string
+	for _, p := range strings.Split(names, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
 }

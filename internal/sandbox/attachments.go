@@ -62,6 +62,13 @@ func prepareRunDirs(ctx context.Context, runner RunnerProxy, files []attachment.
 		return fmt.Errorf("create run directories (exit %d): %s", resp.ExitCode, resp.Stderr)
 	}
 
+	return WriteAttachments(ctx, runner, files)
+}
+
+// WriteAttachments writes files into AttachmentsDir, which must exist. It is
+// how files sent after the VM booted, with a later message of an interactive
+// session, reach the same place as the files sent with the job.
+func WriteAttachments(ctx context.Context, runner RunnerProxy, files []attachment.File) error {
 	for _, f := range files {
 		if _, err := runner.UploadFiles(ctx, &v1.UploadFilesRequest{
 			WorkingDir: AttachmentsDir,
