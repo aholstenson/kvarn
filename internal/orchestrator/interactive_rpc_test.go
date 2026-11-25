@@ -1,0 +1,188 @@
+package orchestrator_test
+
+import (
+	"context"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/gen/kvarn/v1/kvarnv1connect"
+	"github.com/aholstenson/kvarn/internal/attachment"
+	"github.com/aholstenson/kvarn/internal/cmd/client"
+	"github.com/aholstenson/kvarn/internal/config/apikey"
+	"github.com/aholstenson/kvarn/internal/orchestrator"
+	"github.com/aholstenson/kvarn/internal/orchestrator/auth"
+	"github.com/aholstenson/kvarn/internal/session"
+)
+
+var _ = Describe("Interactive session RPCs", func() {
+	var (
+		ctx            context.Context
+		addr           string
+		allowedSession string
+		otherSession   string
+		scopedToken    string
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		apiKeyStore := &memAPIKeyStore{keys: map[string]*apikey.APIKey{}}
+		scopedToken = addKey(apiKeyStore, "scoped", "allowed-project")
+
+		mgr := session.NewManager(session.NewMemStore())
+		s1, err := mgr.Create(ctx, session.CreateParams{
+			ProjectName: "allowed-project", Prompt: "p", Mode: "auto", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		allowedSession = s1.ID
+		s2, err := mgr.Create(ctx, session.CreateParams{
+			ProjectName: "other-project", Prompt: "p", Mode: "auto", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		otherSession = s2.ID
+
+		svc := orchestrator.NewServiceWithOpts(orchestrator.ServiceOpts{
+			SessionMgr:  mgr,
+			APIKeyStore: apiKeyStore,
+			AuthEnabled: true,
+		})
+		addr = serveOrchestrator(svc, auth.NewInterceptor(apiKeyStore))
+	})
+
+	// calls runs every interactive RPC against one session id.
+	calls := func(oc kvarnv1connect.OrchestratorServiceClient, id string) map[string]error {
+		out := map[string]error{}
+		_, out["SendMessage"] = oc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: id, Text: "hi", IdempotencyKey: "k"})
+		_, out["InterruptSession"] = oc.InterruptSession(ctx, &v1.InterruptSessionRequest{SessionId: id})
+		_, out["SubmitSession"] = oc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+		_, out["SuspendSession"] = oc.SuspendSession(ctx, &v1.SuspendSessionRequest{SessionId: id})
+		_, out["ResumeSession"] = oc.ResumeSession(ctx, &v1.ResumeSessionRequest{SessionId: id})
+		_, out["EndSession"] = oc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
+		_, out["GetSessionDiff"] = oc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id})
+		return out
+	}
+
+	It("rejects requests without a token", func() {
+		for name, err := range calls(client.NewOrchestrator(addr, ""), allowedSession) {
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnauthenticated), name)
+		}
+	})
+
+	It("denies a session in a project outside the key's scope", func() {
+		for name, err := range calls(client.NewOrchestrator(addr, scopedToken), otherSession) {
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodePermissionDenied), name)
+		}
+	})
+
+	It("reports an unknown session as not found", func() {
+		for name, err := range calls(client.NewOrchestrator(addr, scopedToken), "missing") {
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeNotFound), name)
+		}
+	})
+
+	It("reports an authorized call as unimplemented", func() {
+		for name, err := range calls(client.NewOrchestrator(addr, scopedToken), allowedSession) {
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnimplemented), name)
+		}
+	})
+
+	It("refuses to start an interactive job instead of running it as a one-shot job", func() {
+		_, err := client.NewOrchestrator(addr, scopedToken).StartJob(ctx, &v1.StartJobRequest{
+			Project: "allowed-project", Prompt: "do", Interactive: true,
+		})
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnimplemented))
+	})
+
+	It("reports the interactive marker on GetSession", func() {
+		resp, err := client.NewOrchestrator(addr, scopedToken).GetSession(ctx,
+			&v1.GetSessionRequest{SessionId: allowedSession})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.Interactive).To(BeTrue())
+	})
+})
+
+var _ = Describe("Interactive session events on the wire", func() {
+	It("carries every interactive event kind with its fields", func() {
+		ctx := context.Background()
+		mgr := session.NewManager(session.NewMemStore())
+		sess, err := mgr.Create(ctx, session.CreateParams{
+			ProjectName: "proj", Prompt: "p", Mode: "auto", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		id := sess.ID
+
+		_, _, err = mgr.AddUserMessage(ctx, id, session.UserMessage{
+			Text:           "use sqlite",
+			Attachments:    []attachment.File{{Name: "a.txt", MediaType: "text/plain", Data: []byte("abc")}},
+			KeyID:          "key-1",
+			IdempotencyKey: "m1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		for _, ev := range []session.Event{
+			session.TurnEvent{SessionID: id, Phase: session.TurnStarted, Turn: 2},
+			session.InputRequestedEvent{SessionID: id, Turn: 2, Question: "Which?", Choices: []string{"a", "b"}},
+			session.TurnEvent{SessionID: id, Phase: session.TurnEnded, Turn: 2, Outcome: session.TurnOutcomeInputRequested},
+			session.CheckpointEvent{SessionID: id, Turn: 2, Commit: "abc123", ChangedFiles: 3},
+			session.LifecycleEvent{
+				SessionID: id, Phase: session.LifecycleSuspended, Method: session.LifecycleMemorySnapshot,
+				Duration: 1200 * time.Millisecond, Reason: "idle",
+			},
+			session.LifecycleEvent{
+				SessionID: id, Phase: session.LifecycleResumed, Method: session.LifecycleCheckpoint,
+				Duration: 9 * time.Second, Reason: "message", Error: "snapshot missing",
+			},
+		} {
+			Expect(mgr.EmitEvent(ctx, id, ev)).To(Succeed())
+		}
+
+		addr := serveOrchestrator(orchestrator.NewServiceWithOpts(orchestrator.ServiceOpts{
+			SessionMgr: mgr,
+		}))
+		resp, err := client.NewOrchestrator(addr, "").ListSessionEvents(ctx,
+			&v1.ListSessionEventsRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.Events).To(HaveLen(7))
+
+		msg := resp.Events[0].GetUserMessage()
+		Expect(msg).NotTo(BeNil())
+		Expect(msg.Text).To(Equal("use sqlite"))
+		Expect(msg.SenderKeyId).To(Equal("key-1"))
+		Expect(msg.IdempotencyKey).To(Equal("m1"))
+		Expect(msg.Attachments).To(HaveLen(1))
+		Expect(msg.Attachments[0].Name).To(Equal("a.txt"))
+		Expect(msg.Attachments[0].Size).To(Equal(int64(3)))
+		Expect(resp.Events[0].Sequence).To(Equal(int64(1)))
+
+		started := resp.Events[1].GetTurn()
+		Expect(started.Phase).To(Equal(v1.TurnPhase_TURN_PHASE_STARTED))
+		Expect(started.Turn).To(Equal(int32(2)))
+
+		asked := resp.Events[2].GetInputRequested()
+		Expect(asked.Question).To(Equal("Which?"))
+		Expect(asked.Choices).To(Equal([]string{"a", "b"}))
+		Expect(asked.Turn).To(Equal(int32(2)))
+
+		ended := resp.Events[3].GetTurn()
+		Expect(ended.Phase).To(Equal(v1.TurnPhase_TURN_PHASE_ENDED))
+		Expect(ended.Outcome).To(Equal(v1.TurnOutcome_TURN_OUTCOME_INPUT_REQUESTED))
+
+		ckpt := resp.Events[4].GetCheckpoint()
+		Expect(ckpt.Commit).To(Equal("abc123"))
+		Expect(ckpt.ChangedFiles).To(Equal(int32(3)))
+		Expect(ckpt.Turn).To(Equal(int32(2)))
+
+		suspended := resp.Events[5].GetLifecycle()
+		Expect(suspended.Phase).To(Equal(v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_SUSPENDED))
+		Expect(suspended.Method).To(Equal(v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_MEMORY_SNAPSHOT))
+		Expect(suspended.DurationMs).To(Equal(int64(1200)))
+		Expect(suspended.Reason).To(Equal("idle"))
+
+		resumed := resp.Events[6].GetLifecycle()
+		Expect(resumed.Phase).To(Equal(v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_RESUMED))
+		Expect(resumed.Method).To(Equal(v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_CHECKPOINT))
+		Expect(resumed.Error).To(Equal("snapshot missing"))
+	})
+})

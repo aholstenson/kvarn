@@ -76,6 +76,17 @@ message StartJobRequest {
   // secrets: anyone who can read the session can see the names, and the agent
   // reads the contents.
   repeated Attachment attachments = 10;
+
+  // Start an interactive session instead of a one-shot run. The prompt is the
+  // first user message, and the agent may ask questions instead of guessing.
+  // When the agent stops, the session waits in "awaiting_input" for the next
+  // SendMessage rather than finishing. An idle session is suspended to give
+  // back its capacity and resumed when it is needed again.
+  //
+  // An interactive session never delivers on its own: no branch is pushed and
+  // no pull request is opened until SubmitSession asks for it. It finishes
+  // only through EndSession or CancelJob.
+  bool interactive = 11;
 }
 
 // AttachmentDelivery says where an attachment goes in a run. A file in the
@@ -247,6 +258,8 @@ message GetSessionResponse {
   // The files the submission carried, without their content; see
   // StartJobRequest.attachments.
   repeated AttachmentInfo attachments = 21;
+  // True for an interactive session; see StartJobRequest.interactive.
+  bool interactive = 22;
 }
 
 // GetSessionResultRequest asks for what a run produced in writing.
@@ -393,7 +406,126 @@ message SessionUpdate {
     AgentTurn agent_turn = 22;
     AgentRetry agent_retry = 23;
     SubAgent sub_agent = 24;
+    UserMessage user_message = 25;
+    InputRequested input_requested = 26;
+    Turn turn = 27;
+    SessionLifecycle lifecycle = 28;
+    Checkpoint checkpoint = 29;
   }
+}
+
+// UserMessage is a message a user sent to an interactive session, recorded in
+// the order the session received it. A message sent while a turn runs is given
+// to the agent between two of its model calls; a message sent while the
+// session waits starts the next turn. The job prompt is not repeated here: it
+// is the session's prompt.
+message UserMessage {
+  // The text as sent. A text larger than about 250 KiB is cut short in the
+  // recorded history; the agent still receives all of it.
+  string text = 1;
+  // The files sent with the message, without their content.
+  repeated AttachmentInfo attachments = 2;
+  // The API key that sent the message. Empty when auth is disabled.
+  string sender_key_id = 3;
+  // The idempotency key the sender chose, or empty. A client can use it to
+  // match the recorded message to the one it sent.
+  string idempotency_key = 4;
+}
+
+// InputRequested is the agent asking the user a question. The turn ends right
+// after it with the outcome INPUT_REQUESTED, and the session waits in
+// "awaiting_input" for the answer, which arrives as the next SendMessage.
+message InputRequested {
+  // The turn that asked.
+  int32 turn = 1;
+  string question = 2;
+  // Suggested answers. Empty means a free-text answer. The user can always
+  // answer with other text.
+  repeated string choices = 3;
+}
+
+enum TurnPhase {
+  TURN_PHASE_UNSPECIFIED = 0;
+  // A user message, or the job prompt for the first turn, reached the agent.
+  TURN_PHASE_STARTED = 1;
+  // The agent stopped. The event carries the outcome.
+  TURN_PHASE_ENDED = 2;
+}
+
+enum TurnOutcome {
+  TURN_OUTCOME_UNSPECIFIED = 0;
+  // The agent reported what it did and waits for the user.
+  TURN_OUTCOME_REPLY = 1;
+  // The agent asked a question; an InputRequested event came just before.
+  TURN_OUTCOME_INPUT_REQUESTED = 2;
+  // The turn was stopped before the agent finished: by InterruptSession, or
+  // by an orchestrator restart. The session survives, and the conversation
+  // stays valid for the next message.
+  TURN_OUTCOME_INTERRUPTED = 3;
+  // The agent could not finish the turn because of an error. The session
+  // survives, and the next message starts a new turn.
+  TURN_OUTCOME_FAILED = 4;
+}
+
+// Turn brackets one turn of an interactive session: the agent's work from one
+// user message until it stops. A turn holds many model calls, each bracketed
+// by AgentTurn. Every turn that started ends, if necessary with the outcome
+// INTERRUPTED after an orchestrator restart.
+message Turn {
+  TurnPhase phase = 1;
+  // 1-based. The turn of the job prompt is 1.
+  int32 turn = 2;
+  // Set on ENDED.
+  TurnOutcome outcome = 3;
+  // Why the turn failed or was interrupted. Empty otherwise.
+  string error = 4;
+}
+
+enum SessionLifecyclePhase {
+  SESSION_LIFECYCLE_PHASE_UNSPECIFIED = 0;
+  // The VM is saved and its capacity is released. The session is now
+  // "suspended".
+  SESSION_LIFECYCLE_PHASE_SUSPENDED = 1;
+  // The session has a live VM again.
+  SESSION_LIFECYCLE_PHASE_RESUMED = 2;
+}
+
+enum SessionLifecycleMethod {
+  SESSION_LIFECYCLE_METHOD_UNSPECIFIED = 0;
+  // The VM's memory and disk were saved on suspend, or restored on resume.
+  // The agent's shells and the processes it started survive.
+  SESSION_LIFECYCLE_METHOD_MEMORY_SNAPSHOT = 1;
+  // Only the checkpoint commit was kept on suspend, or a fresh VM was booted
+  // from it on resume (a cold rehydrate). The files survive; processes in the
+  // VM do not.
+  SESSION_LIFECYCLE_METHOD_CHECKPOINT = 2;
+}
+
+// SessionLifecycle reports one completed suspend or resume of an interactive
+// session. The state changes to "suspending" and "resuming" say that the work
+// started; this event says how it was done and how long it took.
+message SessionLifecycle {
+  SessionLifecyclePhase phase = 1;
+  SessionLifecycleMethod method = 2;
+  int64 duration_ms = 3;
+  // Why the session was suspended or resumed, such as "idle" or "requested".
+  string reason = 4;
+  // Why the memory snapshot was not used when the method is CHECKPOINT
+  // because the snapshot failed or was missing. Empty otherwise.
+  string error = 5;
+}
+
+// Checkpoint records the commit a finished turn left on the orchestrator host.
+// Nothing reaches the forge before SubmitSession, so this commit is the
+// durable copy of the work so far, and the point a resume without a memory
+// snapshot starts from.
+message Checkpoint {
+  // The turn the checkpoint closes.
+  int32 turn = 1;
+  // SHA of the checkpoint commit.
+  string commit = 2;
+  // How many files differ from the session's base commit.
+  int32 changed_files = 3;
 }
 
 message StateChange {
@@ -728,6 +860,148 @@ message ListQueueResponse {
   int32 backlog = 2;
 }
 
+// SendMessageRequest sends a message to an interactive session. What it does
+// depends on the state the session is in:
+//
+//   - "awaiting_input": the message starts the next turn.
+//   - a turn is running: the message is queued and given to the agent between
+//     two of its model calls, so the agent can change course without waiting
+//     for the turn to end.
+//   - "suspended", "suspending" or "resuming": the session is resumed first,
+//     and the message starts a turn when it is live again.
+//
+// A session that has finished, or one that is not interactive, refuses the
+// message with FAILED_PRECONDITION.
+message SendMessageRequest {
+  string session_id = 1;
+  string text = 2;
+  // Optional files for the agent, with the rules and limits of
+  // StartJobRequest.attachments. They are stored with the session, so a
+  // message that waits for a resume does not lose them.
+  repeated Attachment attachments = 3;
+  // Optional caller-chosen key that makes the send safe to retry: the session
+  // records a message with a given key once, and a second request with the
+  // same key returns the first one's sequence with duplicate set. Keys are
+  // scoped to the session.
+  string idempotency_key = 4;
+}
+
+message SendMessageResponse {
+  // Sequence of the UserMessage event that records the message, so a client
+  // can watch from just before it.
+  int64 sequence = 1;
+  // True when the idempotency key matched a message the session already
+  // holds and nothing new was recorded.
+  bool duplicate = 2;
+  // True when the message went into a turn that was already running, rather
+  // than starting a turn of its own.
+  bool queued = 3;
+}
+
+// InterruptSessionRequest stops the turn an interactive session is running.
+// The agent stops at the next point where its conversation is whole — no tool
+// call is left without its result — the turn ends with the outcome
+// INTERRUPTED, and the session waits in "awaiting_input". Unlike CancelJob the
+// session survives: the work done so far stays, and the next message starts a
+// new turn. A session with no turn running refuses with FAILED_PRECONDITION.
+message InterruptSessionRequest {
+  string session_id = 1;
+}
+
+message InterruptSessionResponse {
+  // State the session was in when the interrupt was requested.
+  string previous_state = 1;
+}
+
+// SubmitSessionRequest delivers the work of an interactive session to the
+// forge. It runs the project's validation, writes a summary, and then does
+// what a one-shot run does at its end: push a branch and open a pull request
+// the first time, push a follow-up commit to that pull request after.
+//
+// The session stays open. Later turns change the workspace again, and a later
+// submit adds their work to the same pull request. A suspended session is
+// resumed first. A session with a turn running refuses with
+// FAILED_PRECONDITION; interrupt it or wait for the turn to end.
+//
+// The call returns once the submission is accepted. Its progress and the pull
+// request it opens arrive on WatchSession.
+message SubmitSessionRequest {
+  string session_id = 1;
+}
+
+message SubmitSessionResponse {
+  // State the session was in when the submission was accepted.
+  string previous_state = 1;
+}
+
+// SuspendSessionRequest suspends an interactive session now instead of when
+// its idle timer runs out. The VM is saved to disk and its capacity is given
+// back. A session with a turn running refuses with FAILED_PRECONDITION, and
+// one that is already suspended or suspending succeeds without doing anything.
+message SuspendSessionRequest {
+  string session_id = 1;
+}
+
+message SuspendSessionResponse {
+  // State the session was in when the suspend was requested.
+  string previous_state = 1;
+}
+
+// ResumeSessionRequest gets a suspended interactive session a live VM again,
+// so a client can resume it when its user opens the chat, before the first
+// message. The memory snapshot is used when there is one; otherwise a fresh
+// VM boots from the last checkpoint commit. A session that is already live or
+// resuming succeeds without doing anything.
+message ResumeSessionRequest {
+  string session_id = 1;
+}
+
+message ResumeSessionResponse {
+  // State the session was in when the resume was requested.
+  string previous_state = 1;
+}
+
+// EndSessionRequest ends an interactive session without delivering
+// anything more. A running turn is stopped, the VM and any snapshot are
+// removed, and the session is "completed". Work already submitted stays on the
+// forge; work done since the last submit is discarded.
+message EndSessionRequest {
+  string session_id = 1;
+  // Optional; recorded on the session as its final message.
+  string reason = 2;
+}
+
+message EndSessionResponse {
+  // State the session was in when the close was requested.
+  string previous_state = 1;
+}
+
+// GetSessionDiffRequest asks for the changes an interactive session has made
+// so far, against the commit it started from. A live session answers from its
+// VM's workspace, so a running turn's latest edits are included; a suspended
+// one answers from its last checkpoint commit without being resumed.
+message GetSessionDiffRequest {
+  string session_id = 1;
+  // Upper bound on the size of the returned diff in bytes; 0 lets the server
+  // pick a default.
+  int64 max_bytes = 2;
+}
+
+message GetSessionDiffResponse {
+  // The commit the session started from, which the diff is measured against.
+  string base_commit = 1;
+  // The checkpoint commit the diff was taken from, or empty when it was taken
+  // from the live workspace.
+  string checkpoint_commit = 2;
+  // A unified diff in git's format.
+  string diff = 3;
+  // True when the diff was larger than max_bytes and was cut short.
+  bool truncated = 4;
+  // The paths that differ from base_commit, complete even when the diff is
+  // cut short.
+  repeated string changed_paths = 5;
+}
+
 // A preview environment is a long-lived VM pinned to a git ref, reachable over
 // HTTP at a stable hostname, booted on demand and stopped when it goes idle.
 // Unlike a job it has no end state: stopping one leaves the record and its
@@ -888,6 +1162,13 @@ service OrchestratorService {
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc WatchSession(WatchSessionRequest) returns (stream SessionUpdate);
   rpc ListSessionEvents(ListSessionEventsRequest) returns (ListSessionEventsResponse);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc InterruptSession(InterruptSessionRequest) returns (InterruptSessionResponse);
+  rpc SubmitSession(SubmitSessionRequest) returns (SubmitSessionResponse);
+  rpc SuspendSession(SuspendSessionRequest) returns (SuspendSessionResponse);
+  rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
+  rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
+  rpc GetSessionDiff(GetSessionDiffRequest) returns (GetSessionDiffResponse);
   rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
   rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);
   rpc SetDrain(SetDrainRequest) returns (SetDrainResponse);

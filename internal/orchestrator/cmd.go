@@ -416,11 +416,14 @@ func (c *Cmd) Run() error {
 	// spent budget or pushed a branch is failed. This happens before the
 	// listener opens, so the dispatcher never races a session it is about to
 	// requeue. See session.RestartableStates for where the line falls and why.
+	// An interactive session is suspended instead: its transcript and its
+	// checkpoint commits survive the VM, so a resume continues from them.
 	maxAttempts := resolveCount(c.SchedMaxAttempts, orchFile.Scheduler.MaxAttempts, defaultMaxAttempts)
 	reconciled, err := sessionStore.ReconcileStartup(ctx, session.ReconcileOpts{
 		MaxAttempts:    maxAttempts,
 		RequeueMessage: "Requeued after the orchestrator restarted",
 		FailError:      "orchestrator restarted",
+		SuspendMessage: "Suspended after the orchestrator restarted",
 	})
 	if err != nil {
 		return fmt.Errorf("reconcile sessions: %w", err)
@@ -430,6 +433,9 @@ func (c *Cmd) Run() error {
 	}
 	if n := len(reconciled.Failed); n > 0 {
 		slog.Warn("failed interrupted jobs that could not be safely restarted", "count", n)
+	}
+	if n := len(reconciled.Suspended); n > 0 {
+		slog.Info("suspended interrupted interactive sessions", "count", n)
 	}
 
 	retention, err := resolveSessionRetention(orchFile.Sessions)

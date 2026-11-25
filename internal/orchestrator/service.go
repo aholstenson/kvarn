@@ -1087,6 +1087,12 @@ func sameSubmission(claimed *session.Session, p startJobParams, mode, modeSpecJS
 }
 
 func (s *Service) StartJob(ctx context.Context, msg *v1.StartJobRequest) (*v1.StartJobResponse, error) {
+	// Refused rather than ignored: run as a one-shot job, an interactive
+	// request would deliver on its own, which is what the caller asked not to
+	// happen.
+	if msg.Interactive {
+		return nil, errInteractiveUnimplemented(kvarnv1connect.OrchestratorServiceStartJobProcedure)
+	}
 	validation, err := validationFromProto(msg.GetValidation())
 	if err != nil {
 		return nil, invalidArgument(err)
@@ -2281,6 +2287,7 @@ func sessionToProto(sess *session.Session) *v1.GetSessionResponse {
 		Attempts:        int32(sess.Attempts),
 		Metadata:        sess.Metadata,
 		Attachments:     attachmentInfosToProto(sess.Attachments),
+		Interactive:     sess.Interactive,
 	}
 }
 
@@ -2721,6 +2728,8 @@ func sessionEventToUpdate(we session.WatchEvent) *v1.SessionUpdate {
 				},
 			},
 		}
+	default:
+		update = interactiveEventToUpdate(we.Event)
 	}
 	if update != nil {
 		update.Sequence = we.Seq
