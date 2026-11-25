@@ -221,6 +221,15 @@ func (w *deliveryWorker) start(plan *deliveryPlan, cloneDir string, extras *deli
 // resume takes over the deliveries a previous process left behind. It
 // registers every one of them before it returns, so a cancel that arrives
 // right after startup finds the delivery it is meant for.
+//
+// A delivery of a finished session is dropped, with one exception: an
+// interactive session the user ended. Ending a session leaves its delivery to
+// finish, because the delivery carries work the user submitted, and a restart
+// must not change that.
+//
+// A plan that cannot be read fails a job, whose delivery is its last step.
+// An interactive session lives on after a submit, so for one the plan is
+// dropped and the session is told to submit again.
 func (w *deliveryWorker) resume() {
 	mgr := w.s.sessionMgr
 	if mgr == nil {
@@ -237,14 +246,26 @@ func (w *deliveryWorker) resume() {
 	for _, d := range rows {
 		log := slog.With("session_id", d.SessionID)
 		sess, err := mgr.Get(ctx, d.SessionID)
-		if err != nil || sess.State.IsTerminal() {
+		if err != nil {
 			w.drop(d.SessionID)
 			continue
 		}
 		var plan deliveryPlan
 		if err := json.Unmarshal(d.Plan, &plan); err != nil {
-			log.Error("stored delivery cannot be read; failing the run", "error", err)
-			_ = mgr.Fail(ctx, d.SessionID, fmt.Errorf("deliver: stored delivery cannot be read: %w", err))
+			w.drop(d.SessionID)
+			switch {
+			case sess.State.IsTerminal():
+			case sess.Interactive:
+				log.Error("stored delivery of an interactive session cannot be read; dropping it", "error", err)
+				_ = mgr.UpdateState(ctx, d.SessionID, sess.State,
+					"Delivery dropped: the stored delivery could not be read after a restart; submit again")
+			default:
+				log.Error("stored delivery cannot be read; failing the run", "error", err)
+				_ = mgr.Fail(ctx, d.SessionID, fmt.Errorf("deliver: stored delivery cannot be read: %w", err))
+			}
+			continue
+		}
+		if sess.State.IsTerminal() && !(plan.Interactive && sess.State == session.StateCompleted) {
 			w.drop(d.SessionID)
 			continue
 		}

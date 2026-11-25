@@ -341,7 +341,9 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 	var msg string
 	switch res {
 	case attemptDelivered:
-		if plan.Push != nil && plan.ClonePath != "" {
+		// The clone is gone when the session ended while its delivery was
+		// under way; nothing builds on it then.
+		if plan.Push != nil && plan.ClonePath != "" && dirExists(plan.ClonePath) {
 			if err := gitscm.SetRef(ctx, plan.ClonePath, submittedRef, plan.Push.Commit); err != nil {
 				slog.Warn("could not record the submitted commit", "session_id", plan.SessionID, "error", err)
 			}
@@ -368,6 +370,12 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 		}
 	}
 	s.noteInteractive(plan.SessionID, msg, delivered)
+}
+
+// dirExists reports whether path is a directory.
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
 }
 
 // noteInteractive changes the message an interactive session shows, without

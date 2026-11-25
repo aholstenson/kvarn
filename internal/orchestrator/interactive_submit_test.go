@@ -3,11 +3,13 @@ package orchestrator_test
 import (
 	"context"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/forge"
 	"github.com/aholstenson/kvarn/internal/orchestrator"
 	"github.com/aholstenson/kvarn/internal/session"
 )
@@ -175,5 +177,64 @@ var _ = Describe("Submitting a chat", func() {
 		info, err := h.env.sessionMgr.GetSuspendInfo(h.ctx, id)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(gitIn(info.ClonePath, "ls-tree", "--name-only", info.CheckpointCommit)).To(ContainSubstring("generated.txt"))
+	})
+})
+
+var _ = Describe("Chat deliveries across a restart", func() {
+	var h *chatHarness
+
+	BeforeEach(func() {
+		h = newChatHarness()
+	})
+
+	comments := func() []string {
+		h.env.forgeInst.mu.Lock()
+		defer h.env.forgeInst.mu.Unlock()
+		return append([]string(nil), h.env.forgeInst.comments...)
+	}
+	deliveries := func() int {
+		rows, err := h.env.sessionMgr.ListDeliveries(h.ctx)
+		Expect(err).NotTo(HaveOccurred())
+		return len(rows)
+	}
+
+	It("finishes the delivery of a session the user ended", func() {
+		DeferCleanup(orchestrator.SetDeliveryBackoffForTest(2 * time.Second))
+		h.env.forgeInst.commentErrs = []error{&forge.APIError{Op: "post comment", StatusCode: 502, Body: "bad gateway"}}
+		first := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(first)
+		h.submit(first, id)
+		Eventually(h.message(id), "20s").Should(ContainSubstring("retrying"))
+
+		_, err := first.EndSession(h.ctx, &v1.EndSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		h.settlesAs(id, session.StateCompleted)
+		stop(first)
+		Expect(deliveries()).To(Equal(1), "the delivery outlives the process")
+		Expect(comments()).To(BeEmpty())
+
+		h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		Eventually(comments, "20s").Should(HaveLen(1))
+		Eventually(deliveries, "10s").Should(BeZero())
+		Expect(h.session(id).State).To(Equal(session.StateCompleted))
+	})
+
+	It("drops an unreadable delivery of a chat and keeps the chat", func() {
+		first := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(first)
+		stop(first)
+		h.settlesAs(id, session.StateSuspended)
+		Expect(h.env.sessionMgr.SaveDelivery(h.ctx, &session.Delivery{
+			SessionID: id, Plan: []byte("{not json"), NextAttemptAt: time.Now(), Deadline: time.Now().Add(time.Hour),
+		})).To(Succeed())
+
+		second := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		Expect(deliveries()).To(BeZero())
+		Expect(h.session(id).State).To(Equal(session.StateSuspended))
+		Expect(h.session(id).Message).To(ContainSubstring("submit again"))
+
+		h.send(second, id, "keep going")
+		Eventually(h.turnsEnded(id), "20s").Should(Equal(2))
+		h.settlesAs(id, session.StateAwaitingInput)
 	})
 })
