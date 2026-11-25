@@ -273,6 +273,7 @@ func NewMode(spec Spec, base *Mode) (*Mode, error) {
 		role:        base.role,
 		body:        base.body,
 		taskHeading: base.taskHeading,
+		interactive: base.interactive,
 	}
 	if spec.Workspace != "" {
 		m.Workspace = spec.Workspace

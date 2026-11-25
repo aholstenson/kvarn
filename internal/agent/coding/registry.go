@@ -17,7 +17,7 @@ type Registry map[string]*Mode
 // builtinModes lists the modes kvarn ships with, in the order `kvarn modes
 // list` shows them.
 func builtinModes() []*Mode {
-	return []*Mode{ModeAuto, ModeImplement, ModeFix, ModeFeedback, ModeResolveConflicts, ModeReview, ModeResearch}
+	return []*Mode{ModeAuto, ModeImplement, ModeFix, ModeFeedback, ModeResolveConflicts, ModeReview, ModeResearch, ModeInteractive}
 }
 
 // Builtins returns a registry holding only the built-in modes.

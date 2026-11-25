@@ -144,7 +144,7 @@ var _ = Describe("Registry", func() {
 			reg, err := coding.Merge(nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(reg.Names()).To(ConsistOf(
-				"auto", "implement", "fix", "feedback", "resolve-conflicts", "review", "research"))
+				"auto", "implement", "fix", "feedback", "resolve-conflicts", "review", "research", "interactive"))
 		})
 
 		It("inherits every unset axis from the mode it extends", func() {

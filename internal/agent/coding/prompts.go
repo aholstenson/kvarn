@@ -44,6 +44,11 @@ type Mode struct {
 	// than an axis: a mode that revises a pull request calls it feedback, and
 	// everything else calls it a task.
 	taskHeading string
+	// interactive marks a mode whose runs are conversations with a user. It
+	// is not an axis a definition can set: a mode becomes interactive by
+	// extending the interactive built-in, or through AsInteractive when a
+	// session is started as interactive.
+	interactive bool
 }
 
 // ModeName satisfies the agent.Mode interface.
@@ -59,6 +64,27 @@ func (m *Mode) WritesChanges() bool {
 		}
 	}
 	return false
+}
+
+// Interactive reports whether the mode's runs are conversations with a user,
+// and so satisfies agent.InteractiveMode. Such a run writes changes but never
+// delivers them on its own: the sinks in Deliver are used only when the user
+// submits the work.
+func (m *Mode) Interactive() bool { return m.interactive }
+
+// AsInteractive returns the form of m that runs as a conversation with a
+// user. The axes stay the same, so a submit delivers where the mode delivers.
+// The prompt changes: the agent may ask questions and works in turns. It
+// returns m itself when m is already interactive.
+func (m *Mode) AsInteractive() *Mode {
+	if m.interactive {
+		return m
+	}
+	c := *m
+	c.Deliver = slices.Clone(m.Deliver)
+	c.Context = slices.Clone(m.Context)
+	c.interactive = true
+	return &c
 }
 
 // ReadOnly reports whether the agent runs without file-editing tools.
@@ -93,7 +119,11 @@ func (m *Mode) TaskHeading() string {
 // instructions the agent was given.
 func (m *Mode) SystemPrompt(projectName, repoURL, branch string, rc *repocontext.RepoContext, subAgents SubAgents, content forgeconfig.Content) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, `You are Kvarn, %s running in a sandboxed VM. There is no interactive user. You receive a single task message (separate from this system prompt).
+	opening := "There is no interactive user. You receive a single task message (separate from this system prompt)."
+	if m.interactive {
+		opening = "You work in a conversation with a user. The conversation is made of turns: each turn starts with a message from the user and ends when you stop."
+	}
+	fmt.Fprintf(&sb, `You are Kvarn, %s running in a sandboxed VM. %s
 
 ## Environment
 
@@ -103,11 +133,37 @@ func (m *Mode) SystemPrompt(projectName, repoURL, branch string, rc *repocontext
 - Working directory: /home/kvarn/workspace (the repository is cloned here)
 - Scratch directory: %s (for throwaway files such as converted inputs, rendered images or logs; nothing in it becomes part of your changes; read_file reads text there and view_file shows images and PDFs)
 
-`, m.role, projectName, repoURL, branch, sandbox.ScratchDir)
-	sb.WriteString(m.body)
+`, m.role, opening, projectName, repoURL, branch, sandbox.ScratchDir)
+	if m.interactive {
+		sb.WriteString(interactiveBody(m.body))
+		sb.WriteString("\n\n")
+		sb.WriteString(m.conversationRules())
+	} else {
+		sb.WriteString(m.body)
+	}
 	m.appendCommentConventions(&sb, content)
 	appendContextBlocks(&sb, rc, subAgents)
 	return sb.String()
+}
+
+// interactiveBody adapts a mode body written for an autonomous run to a
+// conversation. The blocks that tell the agent never to ask and that its last
+// reply becomes a commit message are swapped for their conversation forms;
+// everything else applies as written.
+func interactiveBody(body string) string {
+	body = strings.ReplaceAll(body, taskAsSourceOfTruth, conversationAsSourceOfTruth)
+	return strings.ReplaceAll(body, outputRules, conversationReplies)
+}
+
+// conversationRules is the block every interactive mode ends its body with:
+// how turns work, when to ask, and that nothing is delivered until the user
+// submits.
+func (m *Mode) conversationRules() string {
+	rules := conversationRulesCommon
+	if !m.ReadOnly() {
+		rules += "\n" + conversationRulesWrite
+	}
+	return rules
 }
 
 // appendCommentConventions appends how the run's written result should read,
@@ -272,6 +328,23 @@ var ModeResearch = builtin(&Mode{
 	body:        researchBody,
 })
 
+// ModeInteractive is a conversation with a user about changes to the
+// repository. The agent works in turns, asks when a decision belongs to the
+// user, and keeps its changes in the workspace until the user submits them;
+// the submit opens a pull request, or commits onto the one the session works
+// on.
+var ModeInteractive = builtin(&Mode{
+	Name:        "interactive",
+	Description: "Work on the repository in a conversation with a user; deliver only when the user submits.",
+	Workspace:   WorkspaceReadWrite,
+	Validation:  ValidationRun,
+	Deliver:     []Sink{SinkNewPullRequest},
+	Start:       StartAny,
+	role:        "a coding agent",
+	body:        interactiveModeBody,
+	interactive: true,
+})
+
 // appendContextBlocks appends the shared "Project Instructions", "Available
 // Skills", and "Available Sub-Agents" sections to sb, when populated. Every
 // mode prompt shares this trailer.
@@ -332,6 +405,35 @@ const taskAsSourceOfTruth = `## Task message as source of truth
 
 - Treat the task message as authoritative. If it conflicts with assumptions, follow the task message and align the codebase to it.
 - If something essential is missing, infer from the repository (existing patterns, tests, config) and prefer the smallest reasonable interpretation. Do not ask questions.`
+
+// conversationAsSourceOfTruth replaces taskAsSourceOfTruth in an interactive
+// mode. An autonomous run must not ask, because nobody answers; in a
+// conversation, a question is often cheaper than a wrong guess.
+const conversationAsSourceOfTruth = `## User messages as source of truth
+
+- Treat the user's messages as authoritative. When a later message conflicts with an earlier one, follow the later one.
+- When something is missing, look in the repository first (existing patterns, tests, config). Ask the user only when the answer is not there and a wrong guess would cost real work.`
+
+// conversationReplies replaces outputRules in an interactive mode: a reply is
+// read by the user, and the commit message is written at submit from the
+// whole conversation.
+const conversationReplies = `## Replies
+
+- End each turn with a short reply: what you changed and why, what you checked and how, and what is still open. The user reads every reply, so be concrete and leave out what they already know.
+- Do not end a turn with a question in plain text. When you need an answer, use ask_user.`
+
+// conversationRulesCommon is how turns work, for every interactive mode.
+const conversationRulesCommon = `## Conversation
+
+- Ask with the ask_user tool when the request is unclear in a way the repository cannot answer, or when a decision belongs to the user: a trade-off, the scope of the change, a name or behavior other people will see, or a change that is hard to undo. Give one clear question, and give choices when there is a small set of good answers.
+- ask_user ends your turn after the step it is in. Call it alone, as the last thing you do. The answer arrives as the next user message.
+- Do not ask for permission to do what the user already asked for, and do not ask what you can find out by reading code or running commands. When the request is clear, do the work and report.
+- The user can send messages while you work. They arrive as user messages between your steps. Read them at once, because they can change what the user wants.
+- The user can interrupt a turn. A tool call that was stopped reports that it was interrupted, and the next message says so. A command you started may not have finished: check the state of the workspace before you continue.`
+
+// conversationRulesWrite is what an interactive mode that writes changes adds:
+// the changes wait in the workspace for the user's submit.
+const conversationRulesWrite = `- Your changes stay in the workspace from turn to turn. Nothing is delivered until the user submits the work: kvarn then runs the project's validation, commits the changes and opens or updates a pull request. Do not try to commit, push or open a pull request yourself.`
 
 const editingRules = `## Editing rules
 
@@ -465,6 +567,17 @@ Do not take on work the merge did not force. If the merged result reveals a pre-
 ## Output
 
 Say what conflicted, how you resolved each one, and what the build and tests did afterwards. If you had to guess at an intention, say which one and why.`
+
+const interactiveIntro = `The user asks for changes to this repository, or asks about it, one message at a time. Each message can be a new request, an answer to your question, or a correction of what you did before.
+
+## How you work in a turn
+
+1. Read the user's message and decide what it asks for. Small and clear requests you do at once. For a larger change, look at the code first, and plan with add_task or the plan sub-agent as you would in an autonomous run.
+2. When the request leaves a decision open that belongs to the user, ask before you build the wrong thing. When you can find the answer in the repository, find it instead of asking.
+3. Make the change, then verify it: run the build and the tests that cover it.
+4. End the turn with a reply.`
+
+const interactiveModeBody = interactiveIntro + "\n\n" + operatingPrinciples + "\n\n" + conversationAsSourceOfTruth + "\n\n" + editingRules + "\n\n" + qualityRules + "\n\n" + versionControl + "\n\n" + conversationReplies
 
 const resolveConflictsBody = resolveConflictsIntro + "\n\n" + operatingPrinciples + "\n\n" + editingRules + "\n\n" + qualityRules + "\n\n" + versionControl
 
