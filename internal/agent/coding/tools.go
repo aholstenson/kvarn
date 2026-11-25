@@ -46,6 +46,12 @@ type CodingToolkit struct {
 	checkpointer agent.Checkpointer
 	merge        *mergeState
 
+	// ask is where ask_user records its question. Only the parent loop of an
+	// interactive conversation sets it, so only that loop gets the tool: a
+	// sub-agent cannot end the parent's turn, and an autonomous run has
+	// nobody to ask.
+	ask *askState
+
 	// viewModel is the model of the agent these tools serve. view_file checks
 	// a file against it before it adds the file to the conversation. Nil
 	// skips the check.
@@ -227,6 +233,9 @@ func (t *CodingToolkit) Tools() []llms.ToolDef {
 			llms.NewToolDef(&finishMergeTool{toolkit: t}),
 		)
 	}
+	if t.ask != nil {
+		tools = append(tools, llms.NewToolDef(&askUserTool{state: t.ask}))
+	}
 	return t.guard(tools)
 }
 
@@ -249,6 +258,9 @@ func (t *CodingToolkit) ReadOnlyTools() []llms.ToolDef {
 	}
 	if len(t.agentModels) > 0 && len(t.subAgents) > 0 {
 		tools = append(tools, llms.NewToolDef(&spawnAgentTool{toolkit: t, readOnly: true}))
+	}
+	if t.ask != nil {
+		tools = append(tools, llms.NewToolDef(&askUserTool{state: t.ask}))
 	}
 	return t.guard(tools)
 }

@@ -81,6 +81,34 @@ func NewCodingAgent(resolver *Resolver) *CodingAgent {
 // calls and results) across turns, which is what makes validation-failure
 // retries productive — the agent sees what it tried last time.
 func (a *CodingAgent) Start(ctx context.Context, agentCtx *agent.Context) (agent.Conversation, error) {
+	if agent.IsInteractive(agentCtx.Mode) {
+		// The mode's prompt tells the agent to ask the user and promises a
+		// later submit, and neither exists in an autonomous run.
+		return nil, fmt.Errorf("mode %q is interactive; start it as an interactive session", agentCtx.Mode.ModeName())
+	}
+	c, err := a.open(ctx, agentCtx, false)
+	if err != nil {
+		return nil, err
+	}
+
+	sessCtx := ctx
+	if agentCtx.Cost != nil {
+		sessCtx = llms.WithMetrics(sessCtx, agentCtx.Cost.Recorder())
+	}
+	sess, err := c.start(sessCtx, firstMessage(agentCtx.Prompt, agentCtx.PromptAttachments))
+	if err != nil {
+		return nil, err
+	}
+	c.sess = sess
+
+	return c, nil
+}
+
+// open builds a conversation without a session: the models, the mode, the
+// tools and the system prompt every session of the conversation runs on. An
+// interactive conversation gets the interactive form of its mode and the
+// ask_user tool.
+func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interactive bool) (*codingConversation, error) {
 	// Resolved once here and then carried by the conversation: every turn of a
 	// job, including the closing summary call, runs on the configuration the
 	// job started with, so an edit landing mid-job cannot change the model or
@@ -100,6 +128,9 @@ func (a *CodingAgent) Start(ctx context.Context, agentCtx *agent.Context) (agent
 		if m, ok := agentCtx.Mode.(*Mode); ok {
 			mode = m
 		}
+	}
+	if interactive {
+		mode = mode.AsInteractive()
 	}
 
 	subAgents := BuiltinSubAgents()
@@ -154,6 +185,14 @@ func (a *CodingAgent) Start(ctx context.Context, agentCtx *agent.Context) (agent
 		Progress:     progress,
 		ViewModel:    models.Classes[ModelMain],
 	})
+	if interactive {
+		// Set on the parent's toolkit only. Sub-agents build toolkits of
+		// their own, so they cannot end the parent's turn.
+		toolkit.ask = &askState{}
+		c.interactive = &interactiveState{}
+	}
+	c.toolkit = toolkit
+
 	systemPrompt := mode.SystemPrompt(agentCtx.ProjectName, agentCtx.RepoURL, agentCtx.Branch, agentCtx.RepoContext, subAgents, agentCtx.PullRequest)
 	if mergeTarget != nil {
 		systemPrompt += MergeInstructions(mergeTarget.Branch)
@@ -193,17 +232,6 @@ func (a *CodingAgent) Start(ctx context.Context, agentCtx *agent.Context) (agent
 		sessOpts := append(slices.Clone(opts), llms.WithMessages(msgs...))
 		return llms.NewSession(ctx, mainModel, sessOpts...)
 	}
-
-	sessCtx := ctx
-	if agentCtx.Cost != nil {
-		sessCtx = llms.WithMetrics(sessCtx, agentCtx.Cost.Recorder())
-	}
-	sess, err := c.start(sessCtx, firstMessage(agentCtx.Prompt, agentCtx.PromptAttachments))
-	if err != nil {
-		return nil, err
-	}
-	c.sess = sess
-
 	return c, nil
 }
 
@@ -225,7 +253,17 @@ type codingConversation struct {
 	agentCtx *agent.Context
 	mode     *Mode
 	mainCfg  modelcfg.Entry
-	sess     agentSession
+	// sess is the live session. In an interactive conversation it is nil
+	// between turns that ended outside the session (an interrupt, a failure,
+	// a restore), and history holds the transcript then.
+	sess    agentSession
+	history []*llms.Message
+	// toolkit is the parent loop's toolkit. Nil in tests that build a
+	// conversation by hand.
+	toolkit *CodingToolkit
+	// interactive holds the turn state of an interactive conversation. Nil
+	// for an autonomous run.
+	interactive *interactiveState
 	// start opens a session seeded with msgs, carrying the same system prompt,
 	// tools and model options every turn of this conversation runs on.
 	start func(ctx context.Context, msgs ...*llms.Message) (agentSession, error)
@@ -430,6 +468,9 @@ func streamAgentID(ctx context.Context) string {
 // already in the message history); on later calls followup becomes the next
 // user message.
 func (c *codingConversation) Run(ctx context.Context, followup string) (string, error) {
+	if c.interactive != nil {
+		return c.runAsTurn(ctx, followup)
+	}
 	if c.agentCtx.Cost != nil {
 		ctx = llms.WithMetrics(ctx, c.agentCtx.Cost.Recorder())
 	}
@@ -522,8 +563,12 @@ func (c *codingConversation) Summarize(ctx context.Context) (*agent.Result, erro
 	// tool list here — a one-shot structured-output call has no need for
 	// tools, and the API requires the transcript to end with a user message.
 	system := summarySystemPrompt(content, repoInstructions)
-	messages := append(c.sess.Messages(),
-		llms.NewMessage(llms.RoleUser, llms.NewTextPart(summaryPrompt(content, recentCommits))))
+	prompt := summaryPrompt(content, recentCommits)
+	if c.interactive != nil {
+		prompt = interactiveSummaryNote + "\n\n" + prompt
+	}
+	messages := append(c.summaryTranscript(),
+		llms.NewMessage(llms.RoleUser, llms.NewTextPart(prompt)))
 
 	fallback := func() *agent.Result {
 		return &agent.Result{
@@ -576,8 +621,12 @@ func (c *codingConversation) RevisePullRequest(ctx context.Context, in agent.Pul
 	}
 
 	system := summarySystemPrompt(content, repoInstructions)
-	messages := append(c.sess.Messages(),
-		llms.NewMessage(llms.RoleUser, llms.NewTextPart(revisionPrompt(content, in))))
+	prompt := revisionPrompt(content, in)
+	if c.interactive != nil {
+		prompt = interactiveSummaryNote + "\n\n" + prompt
+	}
+	messages := append(c.summaryTranscript(),
+		llms.NewMessage(llms.RoleUser, llms.NewTextPart(prompt)))
 
 	summary, err := c.writeSummary(ctx, system, messages, content)
 	if err != nil {

@@ -182,7 +182,7 @@ func (c *codingConversation) ValidatePrompt(ctx context.Context, check agent.Pro
 	opts := []llms.GenerateOption{
 		llms.WithSystemPrompt(validatorSystemPrompt(c.agentCtx.ProjectName, check.BaseCommit)),
 		llms.WithMessages(llms.NewMessage(llms.RoleUser, llms.NewTextPart(
-			validatorTaskPrompt(c.agentCtx.Prompt, check.Step.Name, check.Step.Prompt, previous)))),
+			validatorTaskPrompt(c.checkTask(), check.Step.Name, check.Step.Prompt, previous)))),
 		llms.WithTools(toolkit.ReadOnlyTools()...),
 		llms.WithMaxSteps(maxSteps),
 		llms.WithMaxOutputTokens(maxOut),
