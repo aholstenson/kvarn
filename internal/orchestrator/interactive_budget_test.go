@@ -328,7 +328,9 @@ var _ = Describe("Chat budgets", func() {
 		Expect(resp.SpentUsd).To(BeNumerically("~", 6, 0.01))
 		Expect(sessionOf(id).BudgetMaxUSD).To(Equal(10.0))
 
+		env.chat.mu.Lock()
 		env.chat.spend = nil
+		env.chat.mu.Unlock()
 		send(second, id, "one more thing")
 		Eventually(turnsEnded(id), "20s").Should(Equal(3))
 		settlesAs(id, session.StateAwaitingInput)
