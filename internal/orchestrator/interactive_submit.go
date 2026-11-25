@@ -302,8 +302,9 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 // changing its state.
 func (s *Service) noteInteractive(sessionID, msg string, delivered bool) {
 	if r := s.interactiveRunFor(sessionID); r != nil {
-		r.push(runCommand{kind: commandNote, text: msg, delivered: delivered})
-		return
+		if r.push(runCommand{kind: commandNote, text: msg, delivered: delivered}) == nil {
+			return
+		}
 	}
 	ctx := context.Background()
 	sess, err := s.sessionMgr.Get(ctx, sessionID)

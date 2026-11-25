@@ -127,7 +127,14 @@ type interactiveRun struct {
 	turnCancel context.CancelCauseFunc
 	turn       int
 	checkpoint string
-	queue      []runCommand
+	// extractBase is the commit in the clone whose tree the guest's workspace
+	// started from: the base commit after the first boot, the checkpoint
+	// commit a cold resume booted from after that.
+	extractBase string
+	// durableStale is set when the newest checkpoint or conversation could
+	// not be stored, so the stored pair is older than the live session.
+	durableStale bool
+	queue        []runCommand
 	// note is the message the session shows when it next waits for input.
 	note string
 	// requests are the user's messages since the last submit, quoted in the
@@ -137,6 +144,24 @@ type interactiveRun struct {
 	// sawFinal records that the agent reported its reply itself during the
 	// current turn.
 	sawFinal atomic.Bool
+
+	// suspended is set while the session has no VM: the live half is
+	// detached and the lease is back with the scheduler.
+	suspended bool
+	// parked is a VM this process saved to a memory snapshot, kept with its
+	// sandbox and conversation so that a resume continues them. Nil when no
+	// snapshot of this process exists.
+	parked *parkedVM
+	// idleSince is when the run last settled to wait for input.
+	idleSince time.Time
+	// proxyCA is the egress proxy CA the newest VM trusts, and caNotAfter
+	// when it expires, or zero when it is not known.
+	proxyCA    []byte
+	caNotAfter time.Time
+	// suspendPending is set while a suspend that the idle policy, a shutdown
+	// or capacity pressure asked for waits in the mailbox, so the policy does
+	// not ask twice.
+	suspendPending bool
 
 	wake      chan struct{}
 	startedAt time.Time
@@ -160,6 +185,11 @@ const (
 	// commandNote changes the message shown while the session waits, from
 	// outside the loop: a delivery that ended after its submit returned.
 	commandNote
+	// commandSuspend saves the VM and gives back its capacity. It does
+	// nothing unless the session waits for input with nothing queued.
+	commandSuspend
+	// commandResume gets the session a VM again.
+	commandResume
 )
 
 // runCommand is one entry of the run's mailbox.
@@ -175,6 +205,10 @@ type runCommand struct {
 	// delivered marks a note about a delivery that landed: the work it
 	// carried is on the forge, so the next submit's comment starts afresh.
 	delivered bool
+	// reason is why a suspend or a resume was asked for.
+	reason string
+	// done, when set, is closed after the loop has handled the command.
+	done chan struct{}
 }
 
 // interactiveRunFor returns the live run of a session, or nil.
@@ -200,30 +234,12 @@ func (r *interactiveRun) idle() bool {
 // runInteractive runs an interactive session from its dispatch until it is
 // closed. rootCtx and cancelJob come from beginJob, like runJob's.
 func (s *Service) runInteractive(rootCtx context.Context, cancelJob context.CancelCauseFunc, spec jobSpec) {
-	r := &interactiveRun{
-		s:         s,
-		id:        spec.sessionID,
-		spec:      spec,
-		ctx:       rootCtx,
-		cancel:    cancelJob,
-		termCtx:   context.WithoutCancel(rootCtx),
-		log:       reqid.LoggerFrom(rootCtx).With("session_id", spec.sessionID, "project", spec.proj.Name, "interactive", true),
-		worklog:   &worklogCollector{},
-		wake:      make(chan struct{}, 1),
-		requests:  []string{spec.userPrompt},
-		startedAt: time.Now(),
-	}
-	r.clonePath = s.deliveries.interactiveDir(r.id)
+	r := s.newInteractiveRun(rootCtx, cancelJob, spec)
+	r.requests = []string{spec.userPrompt}
 	// The job prompt is the first turn. It is in the mailbox before the run
 	// is registered, so a message sent while the VM boots comes after it.
 	r.queue = []runCommand{{kind: commandMessage, first: true}}
-
-	s.runningMu.Lock()
-	if job, ok := s.running[r.id]; ok {
-		job.run = r
-		s.running[r.id] = job
-	}
-	s.runningMu.Unlock()
+	s.registerRun(r)
 
 	defer s.jobsWG.Done()
 	defer s.endJob(r.id)
@@ -234,6 +250,34 @@ func (s *Service) runInteractive(rootCtx context.Context, cancelJob context.Canc
 	}
 	r.loop()
 	r.teardown()
+}
+
+// newInteractiveRun builds the run of a session on the root context that
+// beginJob made for it.
+func (s *Service) newInteractiveRun(rootCtx context.Context, cancelJob context.CancelCauseFunc, spec jobSpec) *interactiveRun {
+	return &interactiveRun{
+		s:         s,
+		id:        spec.sessionID,
+		spec:      spec,
+		ctx:       rootCtx,
+		cancel:    cancelJob,
+		termCtx:   context.WithoutCancel(rootCtx),
+		log:       reqid.LoggerFrom(rootCtx).With("session_id", spec.sessionID, "project", spec.proj.Name, "interactive", true),
+		worklog:   &worklogCollector{},
+		wake:      make(chan struct{}, 1),
+		startedAt: time.Now(),
+		clonePath: s.deliveries.interactiveDir(spec.sessionID),
+	}
+}
+
+// registerRun puts the run on the session's entry in the in-flight census.
+func (s *Service) registerRun(r *interactiveRun) {
+	s.runningMu.Lock()
+	defer s.runningMu.Unlock()
+	if job, ok := s.running[r.id]; ok {
+		job.run = r
+		s.running[r.id] = job
+	}
 }
 
 // start prepares the session the way runJob prepares a job, keeping the clone
@@ -270,6 +314,11 @@ func (r *interactiveRun) start() bool {
 	if err := os.MkdirAll(r.clonePath, 0o700); err != nil {
 		return fail(fmt.Errorf("prepare the session directory: %w", err))
 	}
+	// The record names the clone before anything is in it, so a process that
+	// stops during the clone or the boot leaves a directory EndSession finds.
+	if err := r.saveSuspendInfo(); err != nil {
+		log.Warn("failed to record where the session's work is", "error", err)
+	}
 
 	// The merge tools need a checkpointer that records the merge in the
 	// clone mid-turn and a delivery that pushes it as a merge commit. A submit
@@ -299,6 +348,7 @@ func (r *interactiveRun) start() bool {
 	r.branch = prep.branch
 	r.baseCommit = base
 	r.checkpoint = base
+	r.extractBase = base
 	r.tracker = r.newTracker(cost.Report{})
 	if err := r.saveSuspendInfo(); err != nil {
 		log.Warn("failed to record where the session's work is", "error", err)
@@ -322,31 +372,37 @@ func (r *interactiveRun) start() bool {
 
 // attach installs the live half of the run: a sandbox on a VM, the lease that
 // pays for the VM, and a conversation whose runner is that sandbox's.
+//
+// The guest's workspace started from the tree of r.extractBase, which the
+// caller sets before.
 func (r *interactiveRun) attach(sb Sandbox, lease scheduler.Lease, conv agent.InteractiveConversation) {
+	ca := proxyCAOf(sb)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sandbox = sb
 	r.lease = lease
 	r.conv = conv
+	r.proxyCA = ca
+	r.caNotAfter = certNotAfter(ca)
 	r.checkpointer = &runCheckpointer{
 		sess:        sb,
 		cloneDir:    r.clonePath,
 		authorName:  r.prBehavior.CommitAuthorName,
 		authorEmail: r.prBehavior.CommitAuthorEmail,
 		log:         r.log,
-		// The guest started from the clone's starting commit.
-		extractBase: r.baseCommit,
+		extractBase: r.extractBase,
 	}
 }
 
 // detach drops the live half of the run: it closes the conversation and the
-// VM and gives the lease back. The host clone, the tracker and the mailbox
-// stay. The caller stores the conversation state first if the session is to
-// continue.
+// VM and gives the lease back. A VM parked in a memory snapshot is closed
+// too, without being destroyed again. The host clone, the tracker and the
+// mailbox stay. The caller stores the conversation state first if the
+// session is to continue.
 func (r *interactiveRun) detach() {
 	r.mu.Lock()
-	conv, sb, lease := r.conv, r.sandbox, r.lease
-	r.conv, r.sandbox, r.lease, r.checkpointer = nil, nil, nil, nil
+	conv, sb, lease, parked := r.conv, r.sandbox, r.lease, r.parked
+	r.conv, r.sandbox, r.lease, r.checkpointer, r.parked = nil, nil, nil, nil, nil
 	r.mu.Unlock()
 	if conv != nil {
 		_ = conv.Close()
@@ -357,6 +413,7 @@ func (r *interactiveRun) detach() {
 	if lease != nil {
 		lease.Release()
 	}
+	parked.close()
 }
 
 // agentContext describes the run to the agent.
@@ -421,15 +478,30 @@ func (r *interactiveRun) newTracker(prior cost.Report) *cost.Tracker {
 	})
 }
 
-// push adds a command to the mailbox and wakes the loop.
-func (r *interactiveRun) push(cmd runCommand) {
+// errRunClosing is what push returns once the run's context has ended: the
+// loop takes no more commands, so the command would be lost.
+var errRunClosing = errors.New("the session is closing")
+
+// push adds a command to the mailbox and wakes the loop. It fails when the
+// run is closing.
+func (r *interactiveRun) push(cmd runCommand) error {
 	r.mu.Lock()
+	if r.ctx.Err() != nil {
+		r.mu.Unlock()
+		return errRunClosing
+	}
 	r.queue = append(r.queue, cmd)
 	r.mu.Unlock()
 	select {
 	case r.wake <- struct{}{}:
 	default:
 	}
+	return nil
+}
+
+// closing reports whether the run's context has ended.
+func (r *interactiveRun) closing() bool {
+	return r.ctx.Err() != nil
 }
 
 // next takes the next command, waiting for one. It returns false when the
@@ -466,9 +538,22 @@ func (r *interactiveRun) loop() {
 		}
 		switch cmd.kind {
 		case commandMessage:
-			r.runTurn(cmd)
+			// A message to a suspended session resumes it first.
+			if err := r.ensureLive(resumeReasonMessage); err != nil {
+				r.failTurn("the session could not resume: " + err.Error())
+			} else {
+				r.runTurn(cmd)
+			}
 		case commandSubmit:
-			r.submit()
+			if err := r.ensureLive(resumeReasonSubmit); err != nil {
+				r.setNote("Submit failed: the session could not resume: " + err.Error())
+			} else {
+				r.submit()
+			}
+		case commandSuspend:
+			r.suspend(cmd.reason)
+		case commandResume:
+			_ = r.ensureLive(cmd.reason)
 		case commandNote:
 			r.mu.Lock()
 			r.note = cmd.text
@@ -478,6 +563,9 @@ func (r *interactiveRun) loop() {
 			}
 			r.mu.Unlock()
 		}
+		if cmd.done != nil {
+			close(cmd.done)
+		}
 		if r.ctx.Err() != nil {
 			return
 		}
@@ -485,8 +573,32 @@ func (r *interactiveRun) loop() {
 	}
 }
 
+// setNote sets the message the session shows when it next waits.
+func (r *interactiveRun) setNote(note string) {
+	r.mu.Lock()
+	r.note = note
+	r.mu.Unlock()
+}
+
+// failTurn records a turn that could not start at all.
+func (r *interactiveRun) failTurn(errText string) {
+	r.mu.Lock()
+	r.turn++
+	turn := r.turn
+	r.note = "Turn failed: " + errText
+	r.mu.Unlock()
+	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.TurnEvent{SessionID: r.id, Phase: session.TurnStarted, Turn: turn})
+	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.TurnEvent{
+		SessionID: r.id, Phase: session.TurnEnded, Turn: turn, Outcome: session.TurnOutcomeFailed, Error: errText,
+	})
+}
+
 // settle moves the session to awaiting_input once the mailbox is empty. The
 // state is written from the loop only, so it cannot race the next turn.
+//
+// A suspended session stays suspended: it only shows a note when one is set.
+// A state that is already shown is not written again, so a command that
+// changed nothing adds no event.
 func (r *interactiveRun) settle() {
 	r.mu.Lock()
 	if len(r.queue) > 0 {
@@ -496,11 +608,23 @@ func (r *interactiveRun) settle() {
 	wasBusy := r.busy != activityIdle
 	r.busy = activityIdle
 	note := r.note
-	r.mu.Unlock()
-	if note == "" {
-		note = "Waiting for input"
+	state := session.StateAwaitingInput
+	if r.suspended {
+		state = session.StateSuspended
+		r.note = ""
+	} else {
+		r.idleSince = time.Now()
+		if note == "" {
+			note = "Waiting for input"
+		}
 	}
-	r.s.sessionMgr.UpdateState(r.termCtx, r.id, session.StateAwaitingInput, note)
+	r.mu.Unlock()
+	if note != "" {
+		current, err := r.s.sessionMgr.Get(r.termCtx, r.id)
+		if err != nil || current.State != state || current.Message != note {
+			r.s.sessionMgr.UpdateState(r.termCtx, r.id, state, note)
+		}
+	}
 	if wasBusy {
 		// The run no longer counts against the pipeline, so a backlog entry
 		// may fit now.
@@ -626,49 +750,73 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	return res.Outcome
 }
 
-// afterTurn makes the end of a turn durable: the workspace as a checkpoint
-// commit in the host clone, the agent's state in the session store. A failure
-// here is logged and the session goes on; the previous checkpoint is still
-// there.
+// afterTurn makes the end of a turn durable and reports the checkpoint. A
+// failure here is logged and the session goes on; the previous checkpoint
+// and the conversation that matches it are still stored.
 func (r *interactiveRun) afterTurn(turn int) {
+	sha, ok := r.persist(r.termCtx, fmt.Sprintf("kvarn: checkpoint after turn %d", turn))
+	if !ok {
+		return
+	}
+	changed := 0
+	if _, paths, err := gitscm.DiffCommits(r.termCtx, r.clonePath, r.baseCommit, sha); err == nil {
+		changed = len(paths)
+	}
+	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.CheckpointEvent{
+		SessionID: r.id, Turn: turn, Commit: sha, ChangedFiles: changed,
+	})
+}
+
+// persist stores the session's work as a pair that a resume can trust: the
+// workspace as a checkpoint commit in the host clone, then the conversation
+// together with the name of that commit. A resume restores the conversation
+// and boots from the commit it names, so the agent never sees a workspace
+// that differs from what it remembers, even when this process stops between
+// the two writes. When the checkpoint fails, the conversation is not stored
+// either: the stored pair stays the previous one. It returns the checkpoint
+// commit and whether both writes landed.
+func (r *interactiveRun) persist(ctx context.Context, message string) (string, bool) {
 	s, log := r.s, r.log
 	r.mu.Lock()
 	cp, conv := r.checkpointer, r.conv
 	r.mu.Unlock()
-
-	if cp != nil {
-		sha, _, err := cp.checkpointTurn(r.termCtx, fmt.Sprintf("kvarn: checkpoint after turn %d", turn))
-		if err != nil {
-			log.Error("failed to checkpoint the turn", "turn", turn, "error", err)
-		} else {
-			r.mu.Lock()
-			r.checkpoint = sha
-			r.mu.Unlock()
-			changed := 0
-			if _, paths, err := gitscm.DiffCommits(r.termCtx, r.clonePath, r.baseCommit, sha); err == nil {
-				changed = len(paths)
-			}
-			if err := r.saveSuspendInfo(); err != nil {
-				log.Warn("failed to record the checkpoint", "error", err)
-			}
-			s.sessionMgr.EmitEvent(r.termCtx, r.id, session.CheckpointEvent{
-				SessionID: r.id, Turn: turn, Commit: sha, ChangedFiles: changed,
-			})
-		}
+	if cp == nil || conv == nil {
+		return "", false
+	}
+	fail := func() (string, bool) {
+		r.mu.Lock()
+		r.durableStale = true
+		r.mu.Unlock()
+		return "", false
 	}
 
-	if conv != nil {
-		state, err := conv.ExportState()
-		if err == nil {
-			state, err = gzipBytes(state)
-		}
-		if err == nil {
-			err = s.sessionMgr.PutTranscript(r.termCtx, r.id, state)
-		}
-		if err != nil {
-			log.Error("failed to store the conversation", "turn", turn, "error", err)
-		}
+	sha, _, err := cp.checkpointTurn(ctx, message)
+	if err != nil {
+		log.Error("failed to checkpoint the session's work", "error", err)
+		return fail()
 	}
+	state, err := conv.ExportState()
+	if err == nil {
+		state, err = encodeConversation(sha, state)
+	}
+	if err == nil {
+		err = s.sessionMgr.PutTranscript(ctx, r.id, state)
+	}
+	if err != nil {
+		log.Error("failed to store the conversation", "error", err)
+		return fail()
+	}
+
+	r.mu.Lock()
+	r.checkpoint = sha
+	r.durableStale = false
+	r.mu.Unlock()
+	// The stored conversation already names the commit, so a record that
+	// lags behind still resumes consistently.
+	if err := r.saveSuspendInfo(); err != nil {
+		log.Warn("failed to record the checkpoint", "error", err)
+	}
+	return sha, true
 }
 
 // saveSuspendInfo records where the session's work is on the host, keeping a
@@ -729,12 +877,14 @@ func (r *interactiveRun) prepareMessage(ctx context.Context, conv agent.Interact
 }
 
 // sendMessage routes a recorded user message to the run. It reports true when
-// the message went into the running turn. Otherwise the message waits in the
-// mailbox and starts a turn of its own.
-func (r *interactiveRun) sendMessage(ctx context.Context, text string, files []attachment.File) bool {
+// the message did not start a turn at once: it went into the running turn,
+// or it waits for the suspended session to resume. Otherwise the message
+// waits in the mailbox and starts a turn of its own. It fails when the run is
+// closing and the message cannot be handled.
+func (r *interactiveRun) sendMessage(ctx context.Context, text string, files []attachment.File) (bool, error) {
 	r.mu.Lock()
 	r.requests = append(r.requests, text)
-	conv, sb, active := r.conv, r.sandbox, r.turnActive
+	conv, sb, active, suspended := r.conv, r.sandbox, r.turnActive, r.suspended
 	r.mu.Unlock()
 
 	cmd := runCommand{kind: commandMessage, text: text, files: files}
@@ -742,7 +892,7 @@ func (r *interactiveRun) sendMessage(ctx context.Context, text string, files []a
 		msg, err := r.prepareMessage(ctx, conv, sb, text, files)
 		if err == nil {
 			if conv.Enqueue(*msg) {
-				return true
+				return true, nil
 			}
 			cmd.prepared = msg
 		} else {
@@ -750,13 +900,33 @@ func (r *interactiveRun) sendMessage(ctx context.Context, text string, files []a
 		}
 	}
 	r.mu.Lock()
+	reserved := false
 	if r.started && r.busy == activityIdle {
 		// Reserved now, so a submit that arrives before the loop wakes sees a
 		// busy session.
 		r.busy = activityTurn
+		reserved = true
 	}
 	r.mu.Unlock()
-	r.push(cmd)
+	if err := r.push(cmd); err != nil {
+		if reserved {
+			r.mu.Lock()
+			r.busy = activityIdle
+			r.mu.Unlock()
+		}
+		return false, err
+	}
+	return suspended, nil
+}
+
+// hasWork reports whether a message or a submit waits in the mailbox. The
+// caller holds r.mu.
+func (r *interactiveRun) hasWork() bool {
+	for _, cmd := range r.queue {
+		if cmd.kind == commandMessage || cmd.kind == commandSubmit {
+			return true
+		}
+	}
 	return false
 }
 
@@ -778,13 +948,18 @@ func (r *interactiveRun) requestSubmit() error {
 		return errors.New("the previous submit is still being delivered; wait for it to finish")
 	}
 	r.mu.Lock()
-	if !r.started || r.busy != activityIdle || len(r.queue) > 0 {
+	if !r.started || r.busy != activityIdle || r.hasWork() {
 		r.mu.Unlock()
 		return errors.New("a turn is running; interrupt it or wait for it to end")
 	}
 	r.busy = activitySubmit
 	r.mu.Unlock()
-	r.push(runCommand{kind: commandSubmit})
+	if err := r.push(runCommand{kind: commandSubmit}); err != nil {
+		r.mu.Lock()
+		r.busy = activityIdle
+		r.mu.Unlock()
+		return err
+	}
 	return nil
 }
 
@@ -796,9 +971,22 @@ func (r *interactiveRun) requestSubmit() error {
 func (r *interactiveRun) teardown() {
 	s := r.s
 	cause := context.Cause(r.ctx)
+	if !errors.Is(cause, errSessionEnded) && !errors.Is(cause, errJobCancelled) {
+		// The orchestrator is stopping with the session live, perhaps in the
+		// middle of a turn. The work so far becomes the checkpoint a later
+		// resume boots from.
+		ctx, cancel := context.WithTimeout(r.termCtx, finalCheckpointTimeout)
+		if _, ok := r.persist(ctx, "kvarn: checkpoint at shutdown"); ok {
+			r.log.Info("stored a final checkpoint before the VM stops")
+		}
+		cancel()
+	}
 	r.detach()
 
-	modeName := r.mode.Name
+	modeName := ""
+	if r.mode != nil {
+		modeName = r.mode.Name
+	}
 	switch {
 	case errors.Is(cause, errSessionEnded):
 		r.removeWork()
@@ -858,6 +1046,10 @@ func (s *Service) removeInteractiveWork(ctx context.Context, sessionID, clonePat
 	if clonePath != "" {
 		_ = os.RemoveAll(clonePath)
 	}
+	// The clone always lives here, so it goes even when the record that names
+	// it was never written.
+	_ = os.RemoveAll(s.deliveries.interactiveDir(sessionID))
+	_ = os.RemoveAll(s.snapshotDir(sessionID))
 	if err := s.sessionMgr.DeleteSuspendInfo(ctx, sessionID); err != nil {
 		slog.Warn("could not remove the session's suspend record", "session_id", sessionID, "error", err)
 	}

@@ -1,6 +1,9 @@
 package orchestrator
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // SetDeliveryBackoffForTest replaces the wait between delivery attempts so
 // specs can exercise retries without waiting out the real schedule. It
@@ -9,4 +12,31 @@ func SetDeliveryBackoffForTest(wait time.Duration) func() {
 	prev := deliveryBackoff
 	deliveryBackoff = func(int) time.Duration { return wait }
 	return func() { deliveryBackoff = prev }
+}
+
+// SetPressureMinIdleForTest replaces how long a session must wait for input
+// before capacity pressure may suspend it. It returns a function that
+// restores the previous value.
+func SetPressureMinIdleForTest(d time.Duration) func() {
+	prev := pressureMinIdle
+	pressureMinIdle = d
+	return func() { pressureMinIdle = prev }
+}
+
+// SetShutdownTurnGraceForTest replaces how long a shutdown waits for an
+// interrupted turn to end.
+func SetShutdownTurnGraceForTest(d time.Duration) func() {
+	prev := shutdownTurnGrace
+	shutdownTurnGrace = d
+	return func() { shutdownTurnGrace = prev }
+}
+
+// SweepSnapshotsForTest applies the snapshot retention and size cap now.
+func (s *Service) SweepSnapshotsForTest() {
+	s.sweepSnapshots(context.Background())
+}
+
+// SnapshotDirForTest is the directory a session's snapshot goes into.
+func (s *Service) SnapshotDirForTest(sessionID string) string {
+	return s.snapshotDir(sessionID)
 }

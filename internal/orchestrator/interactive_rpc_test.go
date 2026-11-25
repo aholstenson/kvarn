@@ -85,11 +85,8 @@ var _ = Describe("Interactive session RPCs", func() {
 
 	It("answers an authorized call on a session that has not started", func() {
 		out := calls(client.NewOrchestrator(addr, scopedToken), allowedSession)
-		for _, name := range []string{"SendMessage", "InterruptSession", "SubmitSession", "GetSessionDiff"} {
+		for _, name := range []string{"SendMessage", "InterruptSession", "SubmitSession", "SuspendSession", "ResumeSession", "GetSessionDiff"} {
 			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeFailedPrecondition), name)
-		}
-		for _, name := range []string{"SuspendSession", "ResumeSession"} {
-			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeUnimplemented), name)
 		}
 		Expect(out["EndSession"]).NotTo(HaveOccurred(), "a queued session can be ended")
 	})

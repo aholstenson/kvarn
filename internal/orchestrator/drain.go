@@ -111,6 +111,13 @@ func (s *Service) SetDrain(ctx context.Context, req *v1.SetDrainRequest) (*v1.Se
 	var requeued []string
 	if req.Draining {
 		requeued = s.requeueUnstarted(ctx, req.Reason)
+		// A drain comes before a restart or an upgrade, so the interactive
+		// sessions are saved now, while their VMs still run.
+		go func() {
+			suspendCtx, cancel := context.WithTimeout(s.shutdownCtx, time.Minute)
+			defer cancel()
+			s.suspendForShutdown(suspendCtx)
+		}()
 		log.Info("orchestrator draining",
 			"reason", req.Reason, "requeued", len(requeued), "dispatched", s.dispatchedCount())
 	} else {

@@ -1,0 +1,779 @@
+package orchestrator_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/agent"
+	"github.com/aholstenson/kvarn/internal/config/credential"
+	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
+	"github.com/aholstenson/kvarn/internal/config/project"
+	"github.com/aholstenson/kvarn/internal/forge"
+	"github.com/aholstenson/kvarn/internal/orchestrator"
+	"github.com/aholstenson/kvarn/internal/orchestrator/scheduler"
+	projconfig "github.com/aholstenson/kvarn/internal/project"
+	"github.com/aholstenson/kvarn/internal/runner"
+	"github.com/aholstenson/kvarn/internal/sandbox"
+	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
+	"github.com/aholstenson/kvarn/internal/session"
+	"github.com/aholstenson/kvarn/internal/vm"
+)
+
+// snapProvider is a VM provider that can save and resume VMs. A "VM" is the
+// workspace directory of a snapSandbox; a snapshot records which one.
+type snapProvider struct {
+	mu sync.Mutex
+	// unsupported makes Suspend refuse, as a provider without snapshots does.
+	unsupported bool
+	// destroyOnSuspend makes Suspend fail after it has stopped the VM.
+	destroyOnSuspend bool
+	// failResume makes Resume fail.
+	failResume bool
+	// snapshotBytes is the size of the state file a suspend writes.
+	snapshotBytes int
+
+	suspends, resumes int
+	destroyed         []string
+}
+
+type snapManifest struct {
+	ID string `json:"id"`
+}
+
+func (p *snapProvider) Name() string { return "snap" }
+func (p *snapProvider) PrepareImage(context.Context, vm.BaseImage) (*vm.ProviderImage, error) {
+	return &vm.ProviderImage{}, nil
+}
+func (p *snapProvider) Create(context.Context, vm.CreateOpts) (*vm.VM, *vm.RunnerConn, error) {
+	return nil, nil, errors.New("snapProvider boots nothing; the sandbox factory does")
+}
+func (p *snapProvider) Destroy(_ context.Context, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.destroyed = append(p.destroyed, id)
+	return nil
+}
+func (p *snapProvider) List(context.Context) ([]*vm.VM, error) { return nil, nil }
+
+func (p *snapProvider) Suspend(_ context.Context, id, dir string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unsupported {
+		return fmt.Errorf("%w: test provider", vm.ErrSnapshotUnsupported)
+	}
+	if p.destroyOnSuspend {
+		return fmt.Errorf("%w: test provider", vm.ErrDestroyedDuringSuspend)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, _ := json.Marshal(snapManifest{ID: id})
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state"), make([]byte, p.snapshotBytes), 0o600); err != nil {
+		return err
+	}
+	p.suspends++
+	return nil
+}
+
+func (p *snapProvider) Resume(_ context.Context, dir string, _ vm.ResumeOpts) (*vm.VM, *vm.RunnerConn, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failResume {
+		return nil, nil, errors.New("test provider cannot resume")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return nil, nil, err
+	}
+	var m snapManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, nil, err
+	}
+	_ = os.RemoveAll(dir)
+	p.resumes++
+	return &vm.VM{ID: m.ID}, &vm.RunnerConn{}, nil
+}
+
+func (p *snapProvider) counts() (int, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.suspends, p.resumes
+}
+
+// snapSandbox is a sandbox on a local workspace that can be suspended. After
+// VMGone its workspace belongs to the snapshot, so Close keeps it.
+type snapSandbox struct {
+	*testSandbox
+	id string
+
+	mu           sync.Mutex
+	gone         bool
+	closed       bool
+	afterResumes int
+	cancels      int
+	// failExtract makes the extraction of the workspace fail.
+	failExtract atomic.Bool
+}
+
+func (s *snapSandbox) VM() *vm.VM {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return nil
+	}
+	return &vm.VM{ID: s.id}
+}
+
+func (s *snapSandbox) PrepareSuspend(context.Context) (*sandbox.ResumeState, error) {
+	return &sandbox.ResumeState{
+		Token:          s.id,
+		ShellSessionID: s.shellSessionID,
+		WorkingDir:     s.workingDir,
+		BaseCommit:     s.baseCommit,
+	}, nil
+}
+
+func (s *snapSandbox) CancelSuspend() {
+	s.mu.Lock()
+	s.cancels++
+	s.mu.Unlock()
+}
+
+func (s *snapSandbox) VMGone() {
+	s.mu.Lock()
+	s.gone = true
+	s.mu.Unlock()
+}
+
+func (s *snapSandbox) AfterResume(context.Context, *vm.VM, *vm.RunnerConn) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gone = false
+	s.afterResumes++
+	return nil
+}
+
+func (s *snapSandbox) ExtractChanges(ctx context.Context, destDir string) error {
+	if s.failExtract.Load() {
+		return errors.New("extraction fails in this test")
+	}
+	return s.testSandbox.ExtractChanges(ctx, destDir)
+}
+
+func (s *snapSandbox) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if !s.gone {
+		_ = os.RemoveAll(s.workingDir)
+	}
+}
+
+func (s *snapSandbox) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// restoringAgent is a chatAgent whose restore continues the turn count the
+// stored state carries, and records what it restored. ignoreInterrupt makes
+// its turns run until their context ends.
+type restoringAgent struct {
+	*chatAgent
+	ignoreInterrupt atomic.Bool
+
+	mu       sync.Mutex
+	restored []string
+}
+
+func (a *restoringAgent) StartInteractive(ctx context.Context, actx *agent.Context, opts agent.InteractiveOptions) (agent.InteractiveConversation, error) {
+	conv, _ := a.chatAgent.StartInteractive(ctx, actx, opts)
+	return &stubbornConversation{chatConversation: conv.(*chatConversation), a: a}, nil
+}
+
+func (a *restoringAgent) RestoreInteractive(_ context.Context, actx *agent.Context, state []byte, _ agent.InteractiveOptions) (agent.InteractiveConversation, error) {
+	a.mu.Lock()
+	a.restored = append(a.restored, string(state))
+	a.mu.Unlock()
+	var st struct {
+		Turns int `json:"turns"`
+	}
+	if err := json.Unmarshal(state, &st); err != nil {
+		return nil, err
+	}
+	return &stubbornConversation{chatConversation: &chatConversation{a: a.chatAgent, actx: actx, turns: st.Turns}, a: a}, nil
+}
+
+func (a *restoringAgent) restores() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.restored...)
+}
+
+type stubbornConversation struct {
+	*chatConversation
+	a *restoringAgent
+}
+
+func (c *stubbornConversation) Interrupt() bool {
+	if c.a.ignoreInterrupt.Load() {
+		return true
+	}
+	return c.chatConversation.Interrupt()
+}
+
+// suspendEnv is one orchestrator process over a store and directories that a
+// second process can take over.
+type suspendEnv struct {
+	tmpDir, bareDir, jobsDir string
+	sessionMgr               session.Manager
+	provider                 *snapProvider
+	chat                     *chatAgent
+	agent                    *restoringAgent
+	forgeInst                *mockForge
+
+	mu         sync.Mutex
+	sandboxes  []*snapSandbox
+	reattached int
+}
+
+func newSuspendEnv() *suspendEnv {
+	tmpDir, err := os.MkdirTemp("", "suspend-test-*")
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(os.RemoveAll, tmpDir)
+	e := &suspendEnv{
+		tmpDir:     tmpDir,
+		bareDir:    filepath.Join(tmpDir, "repo.git"),
+		jobsDir:    filepath.Join(tmpDir, "jobs"),
+		sessionMgr: session.NewManager(session.NewMemStore()),
+		provider:   &snapProvider{},
+		chat:       &chatAgent{},
+		forgeInst:  &mockForge{scmImpl: &gitscm.Git{}, pullRequests: map[string]*forge.PullRequestDetails{}},
+	}
+	e.agent = &restoringAgent{chatAgent: e.chat}
+	gitIn(tmpDir, "init", "--bare", "-b", "main", e.bareDir)
+	seed := filepath.Join(tmpDir, "seed")
+	gitIn(tmpDir, "clone", e.bareDir, seed)
+	gitIn(seed, "config", "user.email", "test@test.com")
+	gitIn(seed, "config", "user.name", "Test")
+	Expect(os.WriteFile(filepath.Join(seed, "hello.txt"), []byte("hello\n"), 0o644)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(seed, "kvarn.yml"), []byte("version: 1\n"), 0o644)).To(Succeed())
+	gitIn(seed, "add", "-A")
+	gitIn(seed, "commit", "-m", "initial")
+	gitIn(seed, "push", "origin", "main")
+	return e
+}
+
+// newSandbox makes a suspendable sandbox on a workspace.
+func (e *suspendEnv) newSandbox(id, wsDir string) (*snapSandbox, error) {
+	proxy := &localRunnerProxy{handler: runner.NewUnprivilegedHandler()}
+	resp, err := proxy.CreateSession(context.Background(), &v1.CreateSessionRequest{WorkingDir: wsDir})
+	if err != nil {
+		return nil, err
+	}
+	sb := &snapSandbox{testSandbox: newTestSandbox(proxy, resp.SessionId, wsDir), id: id}
+	e.mu.Lock()
+	e.sandboxes = append(e.sandboxes, sb)
+	e.mu.Unlock()
+	return sb, nil
+}
+
+func (e *suspendEnv) allSandboxes() []*snapSandbox {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]*snapSandbox(nil), e.sandboxes...)
+}
+
+func (e *suspendEnv) reattachCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.reattached
+}
+
+// boot starts an orchestrator process.
+func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *scheduler.Scheduler) *orchestrator.Service {
+	var n atomic.Int32
+	factory := func(_ context.Context, opts sandbox.Opts) (orchestrator.Sandbox, error) {
+		wsDir, err := os.MkdirTemp(e.tmpDir, "ws-*")
+		if err != nil {
+			return nil, err
+		}
+		cp := exec.Command("cp", "-a", opts.SourceDir+"/.", wsDir)
+		if out, err := cp.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("copy source: %s: %w", out, err)
+		}
+		return e.newSandbox(fmt.Sprintf("vm-%d-%s", n.Add(1), filepath.Base(wsDir)), wsDir)
+	}
+	reattach := func(_ context.Context, opts sandbox.ReattachOpts) (orchestrator.Sandbox, error) {
+		e.mu.Lock()
+		e.reattached++
+		e.mu.Unlock()
+		return e.newSandbox(opts.Instance.ID, opts.State.WorkingDir)
+	}
+	svc := orchestrator.NewServiceWithOpts(orchestrator.ServiceOpts{
+		JobsDir:  e.jobsDir,
+		Provider: e.provider,
+		ProjectStore: &memProjectStore{projects: map[string]*project.Project{
+			"test-project": {Name: "test-project", RepoURL: e.bareDir, DefaultBranch: "main", Forge: "test-forge"},
+		}},
+		CredentialStore: &memCredentialStore{creds: map[string]*credential.Credential{
+			"test-cred": {Name: "test-cred", Config: map[string]string{"token": "ghp_fake"}},
+		}},
+		ForgeConfigStore: &memForgeConfigStore{configs: map[string]*forgeconfig.ForgeConfig{
+			"test-forge": {Name: "test-forge", Type: "mock", BranchPrefix: "kvarn", Credential: "test-cred"},
+		}},
+		ForgeTypes:        map[string]forge.Forge{"mock": e.forgeInst},
+		SessionMgr:        e.sessionMgr,
+		Agent:             e.agent,
+		SandboxFactory:    factory,
+		SandboxReattacher: reattach,
+		Scheduler:         sched,
+		Interactive:       policy,
+	})
+	DeferCleanup(stop, svc)
+	return svc
+}
+
+func stop(svc *orchestrator.Service) {
+	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc.Shutdown(c)
+}
+
+// oneVMScheduler has room for exactly one VM of the default size.
+func oneVMScheduler() *scheduler.Scheduler {
+	return scheduler.New(scheduler.Options{Total: scheduler.Capacity{
+		CPUMillis: uint64(projconfig.DefaultCPUs) * 1000,
+		MemBytes:  projconfig.DefaultMemory,
+		DiskBytes: uint64(projconfig.DefaultDiskSize),
+	}})
+}
+
+var _ = Describe("Suspending and resuming interactive sessions", func() {
+	var (
+		ctx context.Context
+		env *suspendEnv
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		env = newSuspendEnv()
+	})
+
+	stateOf := func(id string) func() session.State {
+		return func() session.State {
+			sess, err := env.sessionMgr.Get(ctx, id)
+			if err != nil {
+				return ""
+			}
+			return sess.State
+		}
+	}
+	settlesAs := func(id string, state session.State) {
+		GinkgoHelper()
+		Eventually(stateOf(id), "20s", "20ms").Should(Equal(state))
+	}
+	lifecycle := func(id string) []session.LifecycleEvent {
+		list, err := env.sessionMgr.ListEvents(ctx, id, 0, 10000)
+		Expect(err).NotTo(HaveOccurred())
+		var out []session.LifecycleEvent
+		for _, we := range list {
+			if e, ok := we.Event.(session.LifecycleEvent); ok {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	turnsEnded := func(id string) func() int {
+		return func() int {
+			list, err := env.sessionMgr.ListEvents(ctx, id, 0, 10000)
+			Expect(err).NotTo(HaveOccurred())
+			n := 0
+			for _, we := range list {
+				if t, ok := we.Event.(session.TurnEvent); ok && t.Phase == session.TurnEnded {
+					n++
+				}
+			}
+			return n
+		}
+	}
+	startIdle := func(svc *orchestrator.Service) string {
+		GinkgoHelper()
+		resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "add a greeting", Interactive: true})
+		Expect(err).NotTo(HaveOccurred())
+		settlesAs(resp.SessionId, session.StateAwaitingInput)
+		return resp.SessionId
+	}
+	suspendNow := func(svc *orchestrator.Service, id string) {
+		GinkgoHelper()
+		resp, err := svc.SuspendSession(ctx, &v1.SuspendSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.PreviousState).To(Equal(string(session.StateAwaitingInput)))
+		settlesAs(id, session.StateSuspended)
+	}
+	suspendInfo := func(id string) *session.SuspendInfo {
+		GinkgoHelper()
+		info, err := env.sessionMgr.GetSuspendInfo(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		return info
+	}
+	send := func(svc *orchestrator.Service, id, text string) *v1.SendMessageResponse {
+		GinkgoHelper()
+		resp, err := svc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: id, Text: text})
+		Expect(err).NotTo(HaveOccurred())
+		return resp
+	}
+	checkpointFiles := func(id string) []string {
+		GinkgoHelper()
+		info := suspendInfo(id)
+		out := gitIn(info.ClonePath, "ls-tree", "--name-only", info.CheckpointCommit)
+		return strings.Split(strings.TrimSpace(out), "\n")
+	}
+
+	It("suspends an idle session into a memory snapshot and gives its capacity back", func() {
+		sched := oneVMScheduler()
+		svc := env.boot(orchestrator.InteractivePolicy{IdleSuspend: 300 * time.Millisecond}, sched)
+		id := startIdle(svc)
+
+		settlesAs(id, session.StateSuspended)
+		events := lifecycle(id)
+		Expect(events).To(HaveLen(1))
+		Expect(events[0].Phase).To(Equal(session.LifecycleSuspended))
+		Expect(events[0].Method).To(Equal(session.LifecycleMemorySnapshot))
+		Expect(events[0].Reason).To(Equal("idle"))
+
+		used, _, _ := sched.Snapshot()
+		Expect(used).To(Equal(scheduler.Capacity{}), "the lease is released")
+		info := suspendInfo(id)
+		Expect(info.SnapshotDir).To(Equal(svc.SnapshotDirForTest(id)))
+		fi, err := os.Stat(filepath.Join(info.SnapshotDir, "resume.json"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fi.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+		Expect(env.allSandboxes()[0].isClosed()).To(BeFalse(), "the sandbox waits for the resume")
+	})
+
+	It("resumes from the snapshot on a message and runs the turn", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+
+		resp := send(svc, id, "add a farewell")
+		Expect(resp.Queued).To(BeTrue(), "the message waits for the resume")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+
+		events := lifecycle(id)
+		Expect(events).To(HaveLen(2))
+		Expect(events[1].Phase).To(Equal(session.LifecycleResumed))
+		Expect(events[1].Method).To(Equal(session.LifecycleMemorySnapshot))
+		Expect(events[1].Reason).To(Equal("message"))
+		Expect(events[1].Error).To(BeEmpty())
+
+		sbs := env.allSandboxes()
+		Expect(sbs).To(HaveLen(1), "the same VM goes on")
+		Expect(sbs[0].afterResumes).To(Equal(1))
+		Expect(env.agent.restores()).To(BeEmpty(), "the conversation stayed in memory")
+		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+		Expect(suspendInfo(id).SnapshotDir).To(BeEmpty(), "the snapshot is used up")
+	})
+
+	It("boots from the checkpoint when the provider cannot make a snapshot", func() {
+		env.provider.unsupported = true
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+
+		events := lifecycle(id)
+		Expect(events[0].Method).To(Equal(session.LifecycleCheckpoint))
+		Expect(env.allSandboxes()[0].isClosed()).To(BeTrue(), "the VM is destroyed")
+		Expect(suspendInfo(id).SnapshotDir).To(BeEmpty())
+
+		send(svc, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+
+		events = lifecycle(id)
+		Expect(events[1].Method).To(Equal(session.LifecycleCheckpoint))
+		Expect(env.agent.restores()).To(Equal([]string{`{"turns":1}`}))
+		sbs := env.allSandboxes()
+		Expect(sbs).To(HaveLen(2))
+		Expect(filepath.Join(sbs[1].workingDir, "turn1.txt")).To(BeAnExistingFile(), "the new VM starts from the checkpoint")
+		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
+	It("falls back to the checkpoint when the snapshot does not resume", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+		snapDir := suspendInfo(id).SnapshotDir
+		env.provider.mu.Lock()
+		env.provider.failResume = true
+		env.provider.mu.Unlock()
+
+		send(svc, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		events := lifecycle(id)
+		Expect(events[1].Method).To(Equal(session.LifecycleCheckpoint))
+		Expect(events[1].Error).To(ContainSubstring("cannot resume"))
+		Expect(snapDir).NotTo(BeADirectory())
+		Expect(env.allSandboxes()[0].isClosed()).To(BeTrue())
+		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
+	It("uses the cold path when the VM is lost during the suspend", func() {
+		env.provider.destroyOnSuspend = true
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+
+		events := lifecycle(id)
+		Expect(events[0].Method).To(Equal(session.LifecycleCheckpoint))
+		Expect(events[0].Error).To(ContainSubstring("destroyed"))
+		Expect(env.provider.destroyed).To(BeEmpty(), "the VM is not destroyed twice")
+		Expect(suspendInfo(id).SnapshotDir).To(BeEmpty())
+	})
+
+	It("takes over the snapshot in a new process", func() {
+		first := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(first)
+		suspendNow(first, id)
+		stop(first)
+
+		second := env.boot(orchestrator.InteractivePolicy{}, nil)
+		send(second, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+
+		Expect(env.reattachCount()).To(Equal(1))
+		events := lifecycle(id)
+		Expect(events[len(events)-1].Method).To(Equal(session.LifecycleMemorySnapshot))
+		Expect(env.agent.restores()).To(Equal([]string{`{"turns":1}`}))
+		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
+	It("boots from the checkpoint in a new process when no snapshot is left", func() {
+		env.provider.unsupported = true
+		first := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(first)
+		stop(first)
+		settlesAs(id, session.StateSuspended)
+
+		second := env.boot(orchestrator.InteractivePolicy{}, nil)
+		send(second, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(env.reattachCount()).To(BeZero())
+		Expect(env.agent.restores()).To(Equal([]string{`{"turns":1}`}))
+		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
+	It("checks the state on the suspend and resume calls", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		env.chat.hold = make(chan struct{})
+		resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "add a greeting", Interactive: true})
+		Expect(err).NotTo(HaveOccurred())
+		id := resp.SessionId
+		settlesAs(id, session.StateRunning)
+
+		_, err = svc.SuspendSession(ctx, &v1.SuspendSessionRequest{SessionId: id})
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition), "a turn runs")
+		close(env.chat.hold)
+		env.chat.mu.Lock()
+		env.chat.hold = nil
+		env.chat.mu.Unlock()
+		settlesAs(id, session.StateAwaitingInput)
+
+		r, err := svc.ResumeSession(ctx, &v1.ResumeSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred(), "a live session resumes without doing anything")
+		Expect(r.PreviousState).To(Equal(string(session.StateAwaitingInput)))
+		Expect(lifecycle(id)).To(BeEmpty())
+
+		suspendNow(svc, id)
+		_, err = svc.SuspendSession(ctx, &v1.SuspendSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred(), "a suspended session suspends without doing anything")
+		_, err = svc.InterruptSession(ctx, &v1.InterruptSessionRequest{SessionId: id})
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+
+		r, err = svc.ResumeSession(ctx, &v1.ResumeSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.PreviousState).To(Equal(string(session.StateSuspended)))
+		settlesAs(id, session.StateAwaitingInput)
+		events := lifecycle(id)
+		Expect(events).To(HaveLen(2))
+		Expect(events[1].Reason).To(Equal("requested"))
+		Expect(turnsEnded(id)()).To(Equal(1), "a resume runs no turn")
+	})
+
+	It("resumes a suspended session to submit it", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+
+		_, err := svc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() string {
+			sess, _ := env.sessionMgr.Get(ctx, id)
+			return sess.Message
+		}, "20s").Should(ContainSubstring("Submitted"))
+		Expect(lifecycle(id)[1].Reason).To(Equal("submit"))
+	})
+
+	It("suspends idle sessions when the orchestrator shuts down", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		stop(svc)
+
+		Expect(stateOf(id)()).To(Equal(session.StateSuspended))
+		events := lifecycle(id)
+		Expect(events).To(HaveLen(1))
+		Expect(events[0].Reason).To(Equal("shutdown"))
+		Expect(events[0].Method).To(Equal(session.LifecycleMemorySnapshot))
+		Expect(filepath.Join(suspendInfo(id).SnapshotDir, "resume.json")).To(BeAnExistingFile())
+	})
+
+	It("keeps the work of a turn that a shutdown cuts short", func() {
+		DeferCleanup(orchestrator.SetShutdownTurnGraceForTest(100 * time.Millisecond))
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		env.agent.ignoreInterrupt.Store(true)
+		env.chat.mu.Lock()
+		env.chat.hold = make(chan struct{})
+		env.chat.mu.Unlock()
+		send(svc, id, "add a farewell")
+		settlesAs(id, session.StateRunning)
+		Eventually(func() string { return filepath.Join(env.allSandboxes()[0].workingDir, "turn2.txt") }).Should(BeAnExistingFile())
+
+		stop(svc)
+		Expect(checkpointFiles(id)).To(ContainElement("turn2.txt"))
+	})
+
+	It("never stores a conversation newer than its checkpoint", func() {
+		env.provider.unsupported = true
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		first := suspendInfo(id).CheckpointCommit
+
+		env.allSandboxes()[0].failExtract.Store(true)
+		send(svc, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(suspendInfo(id).CheckpointCommit).To(Equal(first))
+
+		// The suspend cannot store the newer turn either, so the resume
+		// starts from the first turn's checkpoint and conversation.
+		suspendNow(svc, id)
+		_, err := svc.ResumeSession(ctx, &v1.ResumeSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(env.agent.restores()).To(Equal([]string{`{"turns":1}`}))
+		Expect(filepath.Join(env.allSandboxes()[1].workingDir, "turn2.txt")).NotTo(BeAnExistingFile())
+	})
+
+	It("drops snapshots past the retention and over the size cap", func() {
+		env.provider.snapshotBytes = 64 << 10
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		older := startIdle(svc)
+		suspendNow(svc, older)
+		time.Sleep(20 * time.Millisecond)
+		newer := startIdle(svc)
+		suspendNow(svc, newer)
+
+		svc.SweepSnapshotsForTest()
+		Expect(suspendInfo(older).SnapshotDir).NotTo(BeEmpty(), "no limit is set")
+
+		capped := env.boot(orchestrator.InteractivePolicy{MaxSnapshotBytes: 100 << 10}, nil)
+		capped.SweepSnapshotsForTest()
+		Expect(suspendInfo(older).SnapshotDir).To(BeEmpty(), "the oldest goes first")
+		Expect(svc.SnapshotDirForTest(older)).NotTo(BeADirectory())
+		Expect(suspendInfo(newer).SnapshotDir).NotTo(BeEmpty())
+
+		expiring := env.boot(orchestrator.InteractivePolicy{SnapshotRetention: time.Millisecond}, nil)
+		expiring.SweepSnapshotsForTest()
+		Expect(suspendInfo(newer).SnapshotDir).To(BeEmpty())
+
+		// A session whose snapshot is gone still resumes, from its checkpoint.
+		_, err := svc.ResumeSession(ctx, &v1.ResumeSessionRequest{SessionId: newer})
+		Expect(err).NotTo(HaveOccurred())
+		settlesAs(newer, session.StateAwaitingInput)
+		events := lifecycle(newer)
+		Expect(events[len(events)-1].Method).To(Equal(session.LifecycleCheckpoint))
+	})
+
+	It("deletes the snapshot of a session that ended", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+		dir := suspendInfo(id).SnapshotDir
+		clone := suspendInfo(id).ClonePath
+
+		_, err := svc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		settlesAs(id, session.StateCompleted)
+		Expect(dir).NotTo(BeADirectory())
+		Expect(clone).NotTo(BeADirectory())
+
+		// A directory left behind, as by a store prune, goes on the next sweep.
+		Expect(os.MkdirAll(svc.SnapshotDirForTest("pruned-session"), 0o700)).To(Succeed())
+		svc.SweepSnapshotsForTest()
+		Expect(svc.SnapshotDirForTest("pruned-session")).NotTo(BeADirectory())
+	})
+
+	It("suspends the session that waited longest when capacity is short", func() {
+		DeferCleanup(orchestrator.SetPressureMinIdleForTest(0))
+		svc := env.boot(orchestrator.InteractivePolicy{}, oneVMScheduler())
+		first := startIdle(svc)
+
+		resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "another chat", Interactive: true})
+		Expect(err).NotTo(HaveOccurred())
+		settlesAs(resp.SessionId, session.StateAwaitingInput)
+		settlesAs(first, session.StateSuspended)
+		events := lifecycle(first)
+		Expect(events).To(HaveLen(1))
+		Expect(events[0].Reason).To(Equal("pressure"))
+	})
+
+	It("refuses a message to a session that is closing", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		_, err := svc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = svc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: id, Text: "too late"})
+		Expect(err).To(HaveOccurred())
+		Expect(connect.CodeOf(err)).To(BeElementOf(connect.CodeUnavailable, connect.CodeFailedPrecondition))
+	})
+
+	It("removes the clone of a session that stopped before its record was complete", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		sess, err := env.sessionMgr.Create(ctx, session.CreateParams{
+			ProjectName: "test-project", Prompt: "p", Mode: "interactive", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(env.sessionMgr.UpdateState(ctx, sess.ID, session.StateSuspended, "after a restart")).To(Succeed())
+		clone := filepath.Join(env.jobsDir, "interactive", sess.ID)
+		Expect(os.MkdirAll(clone, 0o700)).To(Succeed())
+
+		_, err = svc.EndSession(ctx, &v1.EndSessionRequest{SessionId: sess.ID})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(clone).NotTo(BeADirectory())
+	})
+})

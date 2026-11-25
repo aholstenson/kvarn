@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -467,6 +468,18 @@ type Service struct {
 	// previewSnapshots keeps the state stopped previews left behind; nil means
 	// previews here hold nothing between boots.
 	previewSnapshots snapshot.Store
+
+	// interactive is the policy for interactive sessions that wait for
+	// their user. See interactive_policy.go.
+	interactive InteractivePolicy
+	// reattach takes over a VM resumed after a restart; nil uses
+	// sandbox.Reattach.
+	reattach SandboxReattacher
+	// restoreMu makes the restore of a session's run from the store happen
+	// once.
+	restoreMu sync.Mutex
+	// pressure is what waits for capacity an idle session could give back.
+	pressure pressureState
 }
 
 // previewSnapshotID resolves where a preview's state is kept, which needs the
@@ -531,6 +544,13 @@ type ServiceOpts struct {
 	// PreviewSnapshots keeps the state stopped previews left behind; nil means
 	// previews here hold nothing between boots.
 	PreviewSnapshots snapshot.Store
+
+	// Interactive is the policy for interactive sessions that wait for their
+	// user: when they are suspended and where their snapshots go.
+	Interactive InteractivePolicy
+	// SandboxReattacher takes over a VM that an earlier process suspended;
+	// nil uses sandbox.Reattach.
+	SandboxReattacher SandboxReattacher
 }
 
 func NewService(p vm.Provider, createOpts vm.CreateOpts) *Service {
@@ -552,7 +572,9 @@ func NewService(p vm.Provider, createOpts vm.CreateOpts) *Service {
 	s.previews.prState = s.previewPRState
 	s.previews.snapshotIDs = s.previewSnapshotID
 	s.startDeliveries("", 0)
+	s.interactive.SnapshotDir = filepath.Join(s.deliveries.dir, "snapshots")
 	s.startDispatcher(DispatchPolicy{})
+	s.startInteractivePolicy()
 	return s
 }
 
@@ -613,7 +635,13 @@ func NewServiceWithOpts(opts ServiceOpts) *Service {
 	s.previews.snapshots = opts.PreviewSnapshots
 	s.previews.snapshotIDs = s.previewSnapshotID
 	s.startDeliveries(opts.JobsDir, opts.DeliveryRetryWindow)
+	s.interactive = opts.Interactive
+	if s.interactive.SnapshotDir == "" {
+		s.interactive.SnapshotDir = filepath.Join(s.deliveries.dir, "snapshots")
+	}
+	s.reattach = opts.SandboxReattacher
 	s.startDispatcher(opts.Dispatch)
+	s.startInteractivePolicy()
 	return s
 }
 
@@ -681,6 +709,12 @@ func (s *Service) Shutdown(ctx context.Context) {
 	// spent an attempt. An operator who wants running jobs to *finish* drains
 	// ahead of the signal and waits; this only stops the bleeding.
 	s.setDrain(true, "orchestrator shutting down")
+
+	// Interactive sessions are saved while their VMs still run, so each
+	// resumes from a memory snapshot in the next process.
+	suspendCtx, cancelSuspend := shutdownSuspendBudget(ctx)
+	s.suspendForShutdown(suspendCtx)
+	cancelSuspend()
 
 	// Previews hold VMs that nothing is waiting on, and their networks live in
 	// this process. Stopping them before cancelling is what keeps them from
@@ -1791,6 +1825,14 @@ func branchSlug(title string) string {
 
 // makeEventAdapter translates sandbox Events to session state updates.
 func (s *Service) makeEventAdapter(ctx context.Context, sessionID string) func(sandbox.Event) {
+	return s.makeEventAdapterHolding(ctx, sessionID, "")
+}
+
+// makeEventAdapterHolding is makeEventAdapter, but a non-empty hold replaces
+// every state the events would move the session to, so only the message
+// shows the progress. A resuming interactive session boots this way: its
+// state stays resuming until it is live again.
+func (s *Service) makeEventAdapterHolding(ctx context.Context, sessionID string, hold session.State) func(sandbox.Event) {
 	return func(e sandbox.Event) {
 		var state session.State
 		var message string
@@ -1888,6 +1930,9 @@ func (s *Service) makeEventAdapter(ctx context.Context, sessionID string) func(s
 			return
 		default:
 			return
+		}
+		if hold != "" {
+			state = hold
 		}
 		s.sessionMgr.UpdateState(ctx, sessionID, state, message)
 	}

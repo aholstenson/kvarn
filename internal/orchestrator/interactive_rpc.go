@@ -15,14 +15,6 @@ import (
 	"github.com/aholstenson/kvarn/internal/session"
 )
 
-// errInteractiveUnimplemented is what the interactive session RPCs this
-// orchestrator cannot serve yet return after their checks pass. The checks
-// run first, so a caller learns about a missing session or a missing
-// permission before it learns about the missing feature.
-func errInteractiveUnimplemented(procedure string) error {
-	return connect.Errorf(connect.CodeUnimplemented, "%s: not supported yet", procedure)
-}
-
 // maxMessageBytes bounds the text of one message. The message is recorded as
 // an event, and an event's payload has a cap that has to leave room for the
 // rest of the record.
@@ -56,24 +48,35 @@ func (s *Service) interactiveSession(ctx context.Context, sessionID, procedure s
 	return sess, nil
 }
 
-// liveRun returns the live run of a session that is ready for messages, or
-// the reason it is not.
-func (s *Service) liveRun(sess *session.Session) (*interactiveRun, error) {
+// liveRun returns the run of a session that can take commands, or the reason
+// it cannot. A session with no run in this process, which after a restart is
+// every suspended one, gets its run built from the store; the run resumes the
+// VM when a command needs it.
+func (s *Service) liveRun(ctx context.Context, sess *session.Session) (*interactiveRun, error) {
 	switch {
 	case sess.State.IsTerminal():
 		return nil, connect.Errorf(connect.CodeFailedPrecondition,
 			"session %s has already finished (%s)", sess.ID, sess.State)
-	case sess.State == session.StateSuspended || sess.State == session.StateSuspending || sess.State == session.StateResuming:
-		return nil, connect.Errorf(connect.CodeFailedPrecondition,
-			"session %s is %s; this orchestrator cannot resume a suspended session yet", sess.ID, sess.State)
 	case sess.State == session.StatePending:
 		return nil, connect.Errorf(connect.CodeFailedPrecondition,
 			"session %s has not started yet; send the message once it runs", sess.ID)
 	}
-	run := s.interactiveRunFor(sess.ID)
-	if run == nil {
+	if run := s.interactiveRunFor(sess.ID); run != nil {
+		if run.closing() {
+			return nil, connect.Errorf(connect.CodeUnavailable, "session %s is closing", sess.ID)
+		}
+		return run, nil
+	}
+	run, err := s.restoreRun(ctx, sess.ID)
+	switch {
+	case errors.Is(err, errSessionStarting):
 		return nil, connect.Errorf(connect.CodeFailedPrecondition,
-			"session %s is not live on this orchestrator", sess.ID)
+			"session %s has not started yet; send the message once it runs", sess.ID)
+	case errors.Is(err, errRunClosing):
+		return nil, connect.Errorf(connect.CodeUnavailable, "session %s: the orchestrator is shutting down", sess.ID)
+	case err != nil:
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s cannot be resumed on this orchestrator: %v", sess.ID, err)
 	}
 	return run, nil
 }
@@ -111,7 +114,7 @@ func (s *Service) SendMessage(ctx context.Context, req *v1.SendMessageRequest) (
 	// A retry of a message that was already recorded is answered before the
 	// session's state matters: the first send got through, and the client
 	// only lost the answer.
-	run, runErr := s.liveRun(sess)
+	run, runErr := s.liveRun(ctx, sess)
 	if runErr != nil && req.IdempotencyKey == "" {
 		return nil, runErr
 	}
@@ -133,7 +136,11 @@ func (s *Service) SendMessage(ctx context.Context, req *v1.SendMessageRequest) (
 	if duplicate {
 		return &v1.SendMessageResponse{Sequence: seq, Duplicate: true}, nil
 	}
-	queued := run.sendMessage(context.WithoutCancel(ctx), req.Text, files)
+	queued, err := run.sendMessage(context.WithoutCancel(ctx), req.Text, files)
+	if err != nil {
+		return nil, connect.Errorf(connect.CodeUnavailable,
+			"session %s is closing; the message was recorded but will not be answered", sess.ID)
+	}
 	return &v1.SendMessageResponse{Sequence: seq, Queued: queued}, nil
 }
 
@@ -186,7 +193,10 @@ func (s *Service) InterruptSession(ctx context.Context, req *v1.InterruptSession
 	if err != nil {
 		return nil, err
 	}
-	run, err := s.liveRun(sess)
+	if sess.State == session.StateSuspended {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition, "session %s has no turn running", sess.ID)
+	}
+	run, err := s.liveRun(ctx, sess)
 	if err != nil {
 		return nil, err
 	}
@@ -204,13 +214,14 @@ func (s *Service) SubmitSession(ctx context.Context, req *v1.SubmitSessionReques
 	if err != nil {
 		return nil, err
 	}
-	run, err := s.liveRun(sess)
-	if err != nil {
-		return nil, err
-	}
-	if sess.State != session.StateAwaitingInput {
+	// A suspended session resumes first, then submits.
+	if sess.State != session.StateAwaitingInput && sess.State != session.StateSuspended {
 		return nil, connect.Errorf(connect.CodeFailedPrecondition,
 			"session %s is %s; a submit needs it to wait for input", sess.ID, sess.State)
+	}
+	run, err := s.liveRun(ctx, sess)
+	if err != nil {
+		return nil, err
 	}
 	if err := run.requestSubmit(); err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err.Error())
@@ -218,20 +229,71 @@ func (s *Service) SubmitSession(ctx context.Context, req *v1.SubmitSessionReques
 	return &v1.SubmitSessionResponse{PreviousState: string(sess.State)}, nil
 }
 
+// SuspendSession suspends a session that waits for input now, instead of
+// when its idle timer runs out. It returns once the suspend is accepted; the
+// state changes arrive on WatchSession.
 func (s *Service) SuspendSession(ctx context.Context, req *v1.SuspendSessionRequest) (*v1.SuspendSessionResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceSuspendSessionProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+	resp := &v1.SuspendSessionResponse{PreviousState: string(sess.State)}
+	switch {
+	case sess.State.IsTerminal():
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has already finished (%s)", sess.ID, sess.State)
+	case sess.State == session.StateSuspended || sess.State == session.StateSuspending:
+		return resp, nil
+	case sess.State != session.StateAwaitingInput:
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s is %s; only a session that waits for input can be suspended", sess.ID, sess.State)
+	}
+	run := s.interactiveRunFor(sess.ID)
+	if run == nil {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition, "session %s is not live on this orchestrator", sess.ID)
+	}
+	run.mu.Lock()
+	busy := run.busy != activityIdle || run.hasWork()
+	run.mu.Unlock()
+	if busy {
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has a turn or a submit to run; wait for it to end", sess.ID)
+	}
+	if run.requestSuspend(suspendReasonRequested) == nil {
+		return nil, connect.Errorf(connect.CodeUnavailable, "session %s is closing", sess.ID)
+	}
+	return resp, nil
 }
 
+// ResumeSession gets a suspended session a VM again, so it is ready when its
+// user sends the next message. It returns once the resume is accepted; the
+// state changes arrive on WatchSession.
 func (s *Service) ResumeSession(ctx context.Context, req *v1.ResumeSessionRequest) (*v1.ResumeSessionResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceResumeSessionProcedure
-	if _, err := s.interactiveSession(ctx, req.SessionId, procedure); err != nil {
+	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
+	if err != nil {
 		return nil, err
 	}
-	return nil, errInteractiveUnimplemented(procedure)
+	resp := &v1.ResumeSessionResponse{PreviousState: string(sess.State)}
+	switch {
+	case sess.State.IsTerminal():
+		return nil, connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has already finished (%s)", sess.ID, sess.State)
+	case sess.State == session.StatePending:
+		return nil, connect.Errorf(connect.CodeFailedPrecondition, "session %s has not started yet", sess.ID)
+	case sess.State != session.StateSuspended && sess.State != session.StateSuspending:
+		// Live or resuming already.
+		return resp, nil
+	}
+	run, err := s.liveRun(ctx, sess)
+	if err != nil {
+		return nil, err
+	}
+	if err := run.push(runCommand{kind: commandResume, reason: resumeReasonRequested}); err != nil {
+		return nil, connect.Errorf(connect.CodeUnavailable, "session %s is closing", sess.ID)
+	}
+	return resp, nil
 }
 
 // EndSession closes an interactive session without delivering more. The

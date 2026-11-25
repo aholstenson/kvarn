@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -412,9 +413,15 @@ var _ = Describe("Interactive sessions", func() {
 			Expect(err).NotTo(HaveOccurred())
 			zr, err := gzip.NewReader(bytes.NewReader(raw))
 			Expect(err).NotTo(HaveOccurred())
-			state, err := io.ReadAll(zr)
+			data, err := io.ReadAll(zr)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(string(state)).To(Equal(`{"turns":1}`))
+			var stored struct {
+				Checkpoint string `json:"checkpoint"`
+				State      []byte `json:"state"`
+			}
+			Expect(json.Unmarshal(data, &stored)).To(Succeed())
+			Expect(string(stored.State)).To(Equal(`{"turns":1}`))
+			Expect(stored.Checkpoint).To(Equal(info.CheckpointCommit), "the conversation names the checkpoint it belongs to")
 
 			Expect(liveSandbox().closed.Load()).To(BeFalse(), "the VM stays up between turns")
 		})

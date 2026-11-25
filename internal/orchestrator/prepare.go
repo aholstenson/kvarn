@@ -12,6 +12,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/attachment"
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
 	modelcfg "github.com/aholstenson/kvarn/internal/config/model"
+	"github.com/aholstenson/kvarn/internal/config/project"
 	"github.com/aholstenson/kvarn/internal/config/secret"
 	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 	"github.com/aholstenson/kvarn/internal/logging"
@@ -23,6 +24,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/scm"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
+	"github.com/aholstenson/kvarn/internal/vm"
 )
 
 // preparedRun is a run brought to the point where the agent can start: the
@@ -64,6 +66,27 @@ type prepareOpts struct {
 	// noMerge leaves the base branch out of a continuation's clone, so the
 	// agent gets no merge tools.
 	noMerge bool
+
+	// rehydrate boots a fresh VM for an interactive session from its durable
+	// host clone instead of starting a run from the forge. Nil for a normal
+	// start.
+	rehydrate *rehydrateOpts
+}
+
+// rehydrateOpts are what a cold resume of an interactive session brings to
+// prepareRun. cloneDir already holds the repository with its worktree at the
+// commit the guest is to start from, so there is nothing to clone, and the
+// run already knows its config and its first message.
+type rehydrateOpts struct {
+	// cfg is the config the session resolved when it started. It is not read
+	// again from the clone, whose kvarn.yml the agent may have changed.
+	cfg *projconfig.Config
+	// lease is capacity already reserved for the VM, or nil to acquire it.
+	lease scheduler.Lease
+	// priority is the scheduler priority used when lease is nil.
+	priority int
+	// attachments are every file the session delivered to the VM so far.
+	attachments []session.Attachment
 }
 
 // prepareRun does everything a run needs before its agent starts, in the
@@ -90,7 +113,13 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	fr, err := s.resolveForge(ctx, proj)
 	if err != nil {
 		log.Error("failed to resolve forge", "forge", proj.Forge, "error", err)
+		if opts.rehydrate != nil && opts.rehydrate.lease != nil {
+			opts.rehydrate.lease.Release()
+		}
 		return nil, err
+	}
+	if opts.rehydrate != nil {
+		return s.prepareRehydrate(ctx, spec, opts, fr, branch, log)
 	}
 	forgeCfg, forgeImpl, creds, cloneURL := fr.cfg, fr.impl, fr.creds, fr.cloneURL
 
@@ -195,17 +224,10 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// instead of the clones.
 	releaseStaging()
 
-	lease, err := s.acquireRunLease(ctx, spec, cfg, modeName, log)
+	lease, err := s.acquireRunLease(ctx, spec, cfg, modeName, jobPriority(proj, modeName), "", log)
 	if err != nil {
 		return nil, err
 	}
-	// Until the run is handed over, a failure below gives the lease back.
-	handedOver := false
-	defer func() {
-		if !handedOver {
-			lease.Release()
-		}
-	}()
 
 	// Load repo context (instructions + skills). Non-fatal on error.
 	rc, err := repocontext.Load(cloneDir)
@@ -214,28 +236,119 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		rc = &repocontext.RepoContext{}
 	}
 
-	// Resolve secrets declared in kvarn.yml. env-typed secrets become real
-	// env vars in the VM; managed secrets are exposed as per-job placeholders
-	// that the egress proxy substitutes for the real value (per scheme) just
-	// before the request leaves the host.
-	var secretEnv map[string]string
-	var managed map[string]secret.Managed
-	if cfg != nil && len(cfg.Secrets) > 0 {
-		secretEnv, managed, err = secret.Resolve(ctx, s.secretStore, proj.Name, secretRefs(cfg.Secrets))
-	}
+	sess, err := s.bootSandbox(ctx, spec, bootOpts{
+		cloneDir:    cloneDir,
+		cfg:         cfg,
+		prBehavior:  prBehavior,
+		attachments: spec.attachments,
+		lease:       lease,
+	}, log)
 	if err != nil {
-		log.Error("failed to resolve secrets", "error", err)
 		return nil, err
 	}
 
-	createOpts := s.createOpts
-	if len(managed) > 0 {
-		createOpts.Network.SecretInjector = egressproxy.NewPlaceholderInjector(managedSecrets(managed), log)
+	return &preparedRun{
+		fr:                fr,
+		branch:            branch,
+		cfg:               cfg,
+		mode:              mode,
+		promptAttachments: promptAttachments,
+		agentPrompt:       agentPrompt,
+		prBehavior:        prBehavior,
+		mergeBaseSHA:      mergeBaseSHA,
+		lease:             lease,
+		rc:                rc,
+		sandbox:           sess,
+	}, nil
+}
+
+// prepareRehydrate is prepareRun for a cold resume of an interactive session:
+// the repository is the session's host clone and the config is the one the
+// session started with, so it only reserves capacity, boots the VM from the
+// clone and runs the setup steps. The state stays resuming throughout, with
+// the progress in the message.
+func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepareOpts, fr *resolvedForge, branch string, log *slog.Logger) (*preparedRun, error) {
+	rh := opts.rehydrate
+	cfg := rh.cfg
+	mode, err := resolveRunMode(cfg, opts.modeName, spec.modeSpec)
+	if err != nil {
+		if rh.lease != nil {
+			rh.lease.Release()
+		}
+		return nil, err
 	}
+	prBehavior := s.resolvePRBehavior(ctx, spec.proj, fr.cfg, cfg, opts.userDefaults, mode.Name, log)
+
+	lease := rh.lease
+	if lease == nil {
+		lease, err = s.acquireRunLease(ctx, spec, cfg, opts.modeName, rh.priority, session.StateResuming, log)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rc, err := repocontext.Load(opts.cloneDir)
+	if err != nil {
+		log.Warn("failed to load repo context", "error", err)
+		rc = &repocontext.RepoContext{}
+	}
+	sess, err := s.bootSandbox(ctx, spec, bootOpts{
+		cloneDir:    opts.cloneDir,
+		cfg:         cfg,
+		prBehavior:  prBehavior,
+		attachments: rh.attachments,
+		lease:       lease,
+		holdState:   session.StateResuming,
+	}, log)
+	if err != nil {
+		return nil, err
+	}
+	return &preparedRun{
+		fr:         fr,
+		branch:     branch,
+		cfg:        cfg,
+		mode:       mode,
+		prBehavior: prBehavior,
+		lease:      lease,
+		rc:         rc,
+		sandbox:    sess,
+	}, nil
+}
+
+// bootOpts are the inputs of bootSandbox.
+type bootOpts struct {
+	cloneDir    string
+	cfg         *projconfig.Config
+	prBehavior  forgeconfig.Behavior
+	attachments []session.Attachment
+	// lease is the capacity the VM runs on. bootSandbox gives it back when
+	// it fails.
+	lease scheduler.Lease
+	// holdState, when set, is the state shown during the boot in place of the
+	// states a fresh run goes through.
+	holdState session.State
+}
+
+// bootSandbox boots the run's VM from the clone and runs the setup steps.
+func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, log *slog.Logger) (Sandbox, error) {
+	sessionID, proj, cfg := spec.sessionID, spec.proj, opts.cfg
+	// Until the sandbox is handed over, a failure gives the lease back.
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			opts.lease.Release()
+		}
+	}()
+
+	secretEnv, network, err := s.runSecrets(ctx, proj, cfg, log)
+	if err != nil {
+		return nil, err
+	}
+	createOpts := s.createOpts
+	createOpts.Network = network
 
 	// The attachments' content is read only now, just before the VM boots, so
 	// a job that waited in the backlog held none of it in memory.
-	vmAttachments, err := loadAttachments(ctx, s.sessionMgr, spec.attachments,
+	vmAttachments, err := loadAttachments(ctx, s.sessionMgr, opts.attachments,
 		func(f attachment.File) bool { return f.Delivery.InVM() })
 	if err != nil {
 		log.Error("failed to read attachments", "error", err)
@@ -253,7 +366,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		NixpkgsRev: nixpkgs.Shared().Rev,
 		Config:     cfg,
 		Transferer: s.transferer,
-		SourceDir:  cloneDir,
+		SourceDir:  opts.cloneDir,
 		// The clone is untouched at this point, so its worktree is exactly
 		// HEAD: ship the repository alone and let the guest write the files.
 		PristineClone: true,
@@ -261,8 +374,8 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		// guest makes — the merge the agent resolves, above all — is already
 		// attributed correctly before the host rebuilds it.
 		CommitIdentity: sandbox.Identity{
-			Name:  prBehavior.CommitAuthorName,
-			Email: prBehavior.CommitAuthorEmail,
+			Name:  opts.prBehavior.CommitAuthorName,
+			Email: opts.prBehavior.CommitAuthorEmail,
 		},
 		WorkingDir:    s.workspaceDir,
 		Registry:      s.registry,
@@ -272,7 +385,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		Namespace:     s.cacheNamespace,
 		Secrets:       secretEnv,
 		Attachments:   vmAttachments,
-		OnEvent:       s.makeEventAdapter(ctx, sessionID),
+		OnEvent:       s.makeEventAdapterHolding(ctx, sessionID, opts.holdState),
 	})
 	if err != nil {
 		log.Error("sandbox start failed", "error", err)
@@ -282,7 +395,11 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// Run setup steps.
 	if cfg != nil && (len(cfg.Setup.Steps) > 0 || len(cfg.Setup.HealthChecks) > 0) {
 		log.Info("running setup steps")
-		s.sessionMgr.UpdateState(ctx, sessionID, session.StateSetup, "Running setup")
+		state := session.StateSetup
+		if opts.holdState != "" {
+			state = opts.holdState
+		}
+		s.sessionMgr.UpdateState(ctx, sessionID, state, "Running setup")
 
 		onStepDone := s.makeStepCallback(ctx, sessionID)
 		onOutput := s.makeOutputCallback(ctx, sessionID)
@@ -295,26 +412,60 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	}
 
 	handedOver = true
-	return &preparedRun{
-		fr:                fr,
-		branch:            branch,
-		cfg:               cfg,
-		mode:              mode,
-		promptAttachments: promptAttachments,
-		agentPrompt:       agentPrompt,
-		prBehavior:        prBehavior,
-		mergeBaseSHA:      mergeBaseSHA,
-		lease:             lease,
-		rc:                rc,
-		sandbox:           sess,
-	}, nil
+	return sess, nil
+}
+
+// runSecrets resolves the secrets declared in kvarn.yml and the host side of
+// the VM network that serves them. env-typed secrets become real env vars in
+// the VM; managed secrets are exposed as per-job placeholders that the egress
+// proxy substitutes for the real value (per scheme) just before the request
+// leaves the host. A VM that boots and a VM that resumes from a snapshot both
+// get their network from here, so the two cannot differ.
+func (s *Service) runSecrets(ctx context.Context, proj *project.Project, cfg *projconfig.Config, log *slog.Logger) (map[string]string, vm.NetworkConfig, error) {
+	network := s.createOpts.Network
+	if cfg == nil || len(cfg.Secrets) == 0 {
+		return nil, network, nil
+	}
+	secretEnv, managed, err := secret.Resolve(ctx, s.secretStore, proj.Name, secretRefs(cfg.Secrets))
+	if err != nil {
+		log.Error("failed to resolve secrets", "error", err)
+		return nil, vm.NetworkConfig{}, err
+	}
+	if len(managed) > 0 {
+		network.SecretInjector = egressproxy.NewPlaceholderInjector(managedSecrets(managed), log)
+	}
+	return secretEnv, network, nil
+}
+
+// resumeNetwork builds the host side of the network for a VM that resumes
+// from a memory snapshot: the same secrets, allowlist and aliases the VM
+// booted with.
+func (s *Service) resumeNetwork(ctx context.Context, spec jobSpec, cfg *projconfig.Config, log *slog.Logger) (vm.NetworkConfig, error) {
+	_, network, err := s.runSecrets(ctx, spec.proj, cfg, log)
+	if err != nil {
+		return vm.NetworkConfig{}, err
+	}
+	createOpts := s.createOpts
+	createOpts.Network = network
+	return sandbox.ResumeNetwork(ctx, sandbox.Opts{
+		CreateOpts: createOpts,
+		NixpkgsRev: nixpkgs.Shared().Rev,
+		Config:     cfg,
+		OnEvent:    s.makeEventAdapter(ctx, spec.sessionID),
+	})
 }
 
 // acquireRunLease reserves the capacity the run's VM needs, waiting in the
 // admission queue when the host is full. The footprint matches what
 // sandbox.Start will request, so the scheduler accounts for what actually
 // runs.
-func (s *Service) acquireRunLease(ctx context.Context, spec jobSpec, cfg *projconfig.Config, modeName string, log *slog.Logger) (scheduler.Lease, error) {
+//
+// priority ranks the request in the queue. waitState is the state shown while
+// the request waits; empty shows session.StateQueued.
+func (s *Service) acquireRunLease(ctx context.Context, spec jobSpec, cfg *projconfig.Config, modeName string, priority int, waitState session.State, log *slog.Logger) (scheduler.Lease, error) {
+	if waitState == "" {
+		waitState = session.StateQueued
+	}
 	sessionID := spec.sessionID
 	proj := spec.proj
 	cpuCount := uint(0)
@@ -348,7 +499,7 @@ func (s *Service) acquireRunLease(ctx context.Context, spec jobSpec, cfg *projco
 		MemBytes:      memBytes,
 		DiskBytes:     uint64(diskBytes),
 		Tenant:        scheduler.Tenant{Project: proj.Name, KeyID: spec.keyID},
-		Priority:      jobPriority(proj, modeName),
+		Priority:      priority,
 		ProjectLimits: projLimits,
 		KeyLimits:     keyLim,
 		OnWait: func(e scheduler.WaitEvent) {
@@ -357,13 +508,18 @@ func (s *Service) acquireRunLease(ctx context.Context, spec jobSpec, cfg *projco
 			if e.HostDiskLow {
 				// Free capacity is not the reason here and reporting it would
 				// send whoever reads this looking in the wrong place.
-				s.sessionMgr.UpdateState(ctx, sessionID, session.StateQueued,
+				s.sessionMgr.UpdateState(ctx, sessionID, waitState,
 					fmt.Sprintf("Position %d in queue; host disk below reserve, admission paused (%s)",
 						e.Position, need))
 				return
 			}
-			s.sessionMgr.UpdateState(ctx, sessionID, session.StateQueued,
+			s.sessionMgr.UpdateState(ctx, sessionID, waitState,
 				fmt.Sprintf("Position %d in queue; %s", e.Position, need))
+			if !e.Free.Fits(e.Need) {
+				// Capacity is what this request waits for, so an interactive
+				// session that only waits for its user can give some back.
+				s.notePressure(e.Need, sessionID)
+			}
 		},
 	}
 	admitStart := time.Now()

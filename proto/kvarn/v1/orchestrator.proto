@@ -893,8 +893,9 @@ message SendMessageResponse {
   // True when the idempotency key matched a message the session already
   // holds and nothing new was recorded.
   bool duplicate = 2;
-  // True when the message went into a turn that was already running, rather
-  // than starting a turn of its own.
+  // True when the message did not start a turn at once: it went into a turn
+  // that was already running, or it waits while a suspended session resumes
+  // and then starts a turn.
   bool queued = 3;
 }
 
@@ -977,9 +978,11 @@ message EndSessionResponse {
 }
 
 // GetSessionDiffRequest asks for the changes an interactive session has made
-// so far, against the commit it started from. A live session answers from its
-// VM's workspace, so a running turn's latest edits are included; a suspended
-// one answers from its last checkpoint commit without being resumed.
+// so far, against the commit it started from. The answer comes from the
+// newest checkpoint commit in the host clone, never from the live VM, so a
+// live session and a suspended one answer the same way and neither is
+// resumed. Edits a running turn has made since its last checkpoint are not
+// included.
 message GetSessionDiffRequest {
   string session_id = 1;
   // Upper bound on the size of the returned diff in bytes; 0 lets the server
@@ -990,8 +993,8 @@ message GetSessionDiffRequest {
 message GetSessionDiffResponse {
   // The commit the session started from, which the diff is measured against.
   string base_commit = 1;
-  // The checkpoint commit the diff was taken from, or empty when it was taken
-  // from the live workspace.
+  // The checkpoint commit the diff was taken from. It equals base_commit
+  // when no turn has finished yet.
   string checkpoint_commit = 2;
   // A unified diff in git's format.
   string diff = 3;
