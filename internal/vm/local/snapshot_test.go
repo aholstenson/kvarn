@@ -88,6 +88,17 @@ var _ = Describe("snapshot directory", func() {
 			Expect(dir).NotTo(BeADirectory())
 		})
 
+		It("removes the files of a QEMU snapshot", func() {
+			dir := filepath.Join(root, "snap")
+			Expect(os.Mkdir(dir, 0o700)).To(Succeed())
+			for _, name := range []string{"manifest.json", "state.qemu", "disk.qcow2", "seed.iso", "nvram", "ca.crt", "ca.key"} {
+				Expect(os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600)).To(Succeed())
+			}
+
+			Expect(local.RemoveSnapshot(dir)).To(Succeed())
+			Expect(dir).NotTo(BeADirectory())
+		})
+
 		It("keeps files it does not own", func() {
 			dir := filepath.Join(root, "snap")
 			Expect(os.Mkdir(dir, 0o700)).To(Succeed())

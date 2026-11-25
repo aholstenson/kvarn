@@ -5,25 +5,40 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"time"
 
 	"github.com/aholstenson/kvarn/internal/config/atomicfile"
+	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 )
+
+// caMinRemaining is how long the saved proxy CA must stay valid for Resume to
+// keep it. A resumed session can stay active for hours, and a CA that expires
+// in that time makes every TLS connection in the guest fail, so a CA close to
+// its end is replaced and the caller installs the new one.
+const caMinRemaining = 12 * time.Hour
 
 // The files of a snapshot directory. The manifest is written last, so a
 // directory without one is a suspend that did not complete and is never
 // resumed.
+//
+// Each provider uses its own names for the state and the disk, because the
+// formats differ: Virtualization.framework writes an encrypted save file and
+// boots a raw disk, QEMU writes a migration stream and runs a qcow2 overlay.
+// The seed, the NVRAM (OVMF variables on QEMU) and the CA are common.
 const (
-	snapshotManifestFile = "manifest.json"
-	snapshotStateFile    = "state.vzvmsave"
-	snapshotDiskFile     = "disk.img"
-	snapshotSeedFile     = "seed.iso"
-	snapshotNVRAMFile    = "nvram"
-	snapshotCACertFile   = "ca.crt"
-	snapshotCAKeyFile    = "ca.key"
+	snapshotManifestFile  = "manifest.json"
+	snapshotStateFile     = "state.vzvmsave"
+	snapshotDiskFile      = "disk.img"
+	snapshotQEMUStateFile = "state.qemu"
+	snapshotQEMUDiskFile  = "disk.qcow2"
+	snapshotSeedFile      = "seed.iso"
+	snapshotNVRAMFile     = "nvram"
+	snapshotCACertFile    = "ca.crt"
+	snapshotCAKeyFile     = "ca.key"
 )
 
 // snapshotFiles lists every file a snapshot can hold, for cleanup.
@@ -31,6 +46,8 @@ var snapshotFiles = []string{
 	snapshotManifestFile,
 	snapshotStateFile,
 	snapshotDiskFile,
+	snapshotQEMUStateFile,
+	snapshotQEMUDiskFile,
 	snapshotSeedFile,
 	snapshotNVRAMFile,
 	snapshotCACertFile,
@@ -40,6 +57,10 @@ var snapshotFiles = []string{
 // snapshotFormat is the version of the manifest layout. Resume refuses any
 // other version, so a change that an older reader cannot handle must
 // increment it.
+//
+// The QEMU fields did not change the format: they are optional, a manifest
+// without them reads as before, and a snapshot never leaves the host that
+// made it, so no older reader ever sees a QEMU manifest.
 const snapshotFormat = 1
 
 // machineSpec is everything that decides the hardware the guest sees. A
@@ -67,12 +88,51 @@ type machineSpec struct {
 	// the host must serve the caches on the same ports after a restore.
 	ImageCachePort uint16 `json:"image_cache_port,omitempty"`
 	NixCachePort   uint16 `json:"nix_cache_port,omitempty"`
+
+	// QEMU holds what only a QEMU VM needs for a restore. It is nil for a
+	// Virtualization.framework VM.
+	QEMU *qemuSpec `json:"qemu,omitempty"`
+}
+
+// qemuSpec is the part of the hardware of a QEMU VM that the command line
+// sets. A migration stream loads only into a VM with the same machine type,
+// devices, firmware and RAM sizes, so Resume starts QEMU from these values
+// and never from the current defaults of the host.
+type qemuSpec struct {
+	// Version is the QEMU that ran the VM. An older QEMU cannot load the
+	// stream of a newer one.
+	Version qemuVersion `json:"version"`
+
+	// MachineType is the versioned machine type, for example "pc-q35-8.2".
+	// The "q35" alias moves to a new machine type with each QEMU release,
+	// so the alias is resolved when the VM starts. Empty when that failed,
+	// which makes the VM unsavable.
+	MachineType string `json:"machine_type,omitempty"`
+
+	// GuestCID is the vsock context ID of the guest. The guest kernel holds
+	// it, and the runner bridge admits connections only from it.
+	GuestCID uint32 `json:"guest_cid"`
+
+	// FirmwareCode is the OVMF code image. Its contents are part of the
+	// migration stream as a ROM, so the file must still have the same size.
+	FirmwareCode     string `json:"firmware_code"`
+	FirmwareCodeSize int64  `json:"firmware_code_size"`
+
+	// BackingImage is the base image under the qcow2 overlay. The overlay
+	// holds only the blocks the guest wrote, so the base must still be the
+	// same file: size and modification time detect a rebuilt image.
+	BackingImage   string    `json:"backing_image"`
+	BackingSize    int64     `json:"backing_size"`
+	BackingModTime time.Time `json:"backing_mod_time"`
 }
 
 // snapshotManifest describes a suspended VM.
 type snapshotManifest struct {
-	Format      int         `json:"format"`
-	Arch        string      `json:"arch"`
+	Format int    `json:"format"`
+	Arch   string `json:"arch"`
+	// OS is the host OS that made the snapshot. Empty in manifests that
+	// macOS wrote before the field existed.
+	OS          string      `json:"os,omitempty"`
 	ID          string      `json:"id"`
 	Token       string      `json:"token"`
 	SuspendedAt time.Time   `json:"suspended_at"`
@@ -149,6 +209,9 @@ func readSnapshotManifest(dir string) (snapshotManifest, error) {
 	if m.Arch != runtime.GOARCH {
 		return m, fmt.Errorf("snapshot was made on %s, this host is %s", m.Arch, runtime.GOARCH)
 	}
+	if m.OS != "" && m.OS != runtime.GOOS {
+		return m, fmt.Errorf("snapshot was made on %s, this host is %s", m.OS, runtime.GOOS)
+	}
 	if m.ID == "" || m.Spec.CPUs == 0 || m.Spec.MemoryBytes == 0 || m.Spec.MAC == "" || m.Spec.VsockPort == 0 {
 		return m, errors.New("snapshot manifest is incomplete")
 	}
@@ -171,4 +234,71 @@ func removeSnapshot(dir string) error {
 	// right: those files stay, and so does dir.
 	_ = os.Remove(dir)
 	return errors.Join(errs...)
+}
+
+// writeSnapshotCA saves the proxy CA next to the snapshot. Both files are
+// private: the key signs certificates the guest trusts for any host.
+func writeSnapshotCA(dir string, ca *egressproxy.CA) error {
+	keyPEM, err := ca.KeyPEM()
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.Write(filepath.Join(dir, snapshotCACertFile), ca.CertPEM(), 0o600); err != nil {
+		return fmt.Errorf("write proxy CA certificate: %w", err)
+	}
+	if err := atomicfile.Write(filepath.Join(dir, snapshotCAKeyFile), keyPEM, 0o600); err != nil {
+		return fmt.Errorf("write proxy CA key: %w", err)
+	}
+	return nil
+}
+
+// loadSnapshotCA reads the proxy CA of a snapshot.
+func loadSnapshotCA(dir string) (*egressproxy.CA, error) {
+	certPEM, err := os.ReadFile(filepath.Join(dir, snapshotCACertFile))
+	if err != nil {
+		return nil, fmt.Errorf("read proxy CA certificate: %w", err)
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(dir, snapshotCAKeyFile))
+	if err != nil {
+		return nil, fmt.Errorf("read proxy CA key: %w", err)
+	}
+	ca, err := egressproxy.LoadCA(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("load proxy CA: %w", err)
+	}
+	return ca, nil
+}
+
+// resumeCA returns the CA a resumed VM uses: the saved one, or a new one when
+// the saved one expires within caMinRemaining. The caller installs a new CA
+// in the guest.
+func resumeCA(dir string, log *slog.Logger) (*egressproxy.CA, error) {
+	ca, err := loadSnapshotCA(dir)
+	if err != nil {
+		return nil, err
+	}
+	if time.Until(ca.NotAfter()) >= caMinRemaining {
+		return ca, nil
+	}
+	log.Info("saved proxy CA is close to its expiry; replacing it", "notAfter", ca.NotAfter())
+	ca, err = egressproxy.GenerateCA()
+	if err != nil {
+		return nil, fmt.Errorf("generate proxy CA: %w", err)
+	}
+	return ca, nil
+}
+
+// syncFile flushes a file to stable storage. The disk is written through the
+// host page cache, so this is what puts every block the guest wrote before
+// the stop on disk before the file moves into the snapshot.
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	return nil
 }

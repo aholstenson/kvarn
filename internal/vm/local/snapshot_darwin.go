@@ -6,23 +6,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"runtime"
 	"time"
 
 	"github.com/Code-Hex/vz/v3"
-	"github.com/aholstenson/kvarn/internal/config/atomicfile"
-	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 	"github.com/aholstenson/kvarn/internal/vm"
 	"github.com/aholstenson/kvarn/internal/vm/disk"
 )
-
-// caMinRemaining is how long the saved proxy CA must stay valid for Resume to
-// keep it. A resumed session can stay active for hours, and a CA that expires
-// in that time makes every TLS connection in the guest fail, so a CA close to
-// its end is replaced and the caller installs the new one.
-const caMinRemaining = 12 * time.Hour
 
 // Pause stops the vCPUs of the VM.
 func (p *Provider) Pause(_ context.Context, id string) error {
@@ -154,6 +145,7 @@ func (p *Provider) Suspend(_ context.Context, id string, dir string) (err error)
 	if err := writeSnapshotManifest(dir, snapshotManifest{
 		Format:      snapshotFormat,
 		Arch:        runtime.GOARCH,
+		OS:          runtime.GOOS,
 		ID:          inst.id,
 		Token:       inst.token,
 		SuspendedAt: time.Now().UTC(),
@@ -184,15 +176,9 @@ func (p *Provider) Resume(_ context.Context, dir string, opts vm.ResumeOpts) (_ 
 	}
 	log := slog.With("vm", m.ID, "dir", dir)
 
-	ca, err := loadSnapshotCA(dir)
+	ca, err := resumeCA(dir, log)
 	if err != nil {
 		return nil, nil, err
-	}
-	if time.Until(ca.NotAfter()) < caMinRemaining {
-		log.Info("saved proxy CA is close to its expiry; replacing it", "notAfter", ca.NotAfter())
-		if ca, err = egressproxy.GenerateCA(); err != nil {
-			return nil, nil, fmt.Errorf("generate proxy CA: %w", err)
-		}
 	}
 
 	var (
@@ -295,51 +281,4 @@ func (p *Provider) Resume(_ context.Context, dir string, opts vm.ResumeOpts) (_ 
 	}
 	log.Info("local VM resumed", "restore", restored.Sub(start), "total", time.Since(start))
 	return inst.vm(), runnerConn(listener), nil
-}
-
-// writeSnapshotCA saves the proxy CA next to the snapshot. Both files are
-// private: the key signs certificates the guest trusts for any host.
-func writeSnapshotCA(dir string, ca *egressproxy.CA) error {
-	keyPEM, err := ca.KeyPEM()
-	if err != nil {
-		return err
-	}
-	if err := atomicfile.Write(filepath.Join(dir, snapshotCACertFile), ca.CertPEM(), 0o600); err != nil {
-		return fmt.Errorf("write proxy CA certificate: %w", err)
-	}
-	if err := atomicfile.Write(filepath.Join(dir, snapshotCAKeyFile), keyPEM, 0o600); err != nil {
-		return fmt.Errorf("write proxy CA key: %w", err)
-	}
-	return nil
-}
-
-func loadSnapshotCA(dir string) (*egressproxy.CA, error) {
-	certPEM, err := os.ReadFile(filepath.Join(dir, snapshotCACertFile))
-	if err != nil {
-		return nil, fmt.Errorf("read proxy CA certificate: %w", err)
-	}
-	keyPEM, err := os.ReadFile(filepath.Join(dir, snapshotCAKeyFile))
-	if err != nil {
-		return nil, fmt.Errorf("read proxy CA key: %w", err)
-	}
-	ca, err := egressproxy.LoadCA(certPEM, keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("load proxy CA: %w", err)
-	}
-	return ca, nil
-}
-
-// syncFile flushes a file to stable storage. The disk is written through the
-// host page cache, so this is what puts every block the guest wrote before
-// the stop on disk before the file moves into the snapshot.
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
-	}
-	defer f.Close()
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync %s: %w", path, err)
-	}
-	return nil
 }

@@ -1,5 +1,10 @@
 package local
 
+import (
+	"context"
+	"runtime"
+)
+
 // SweepStaleVMFiles is exported for unit tests. It removes VM temp files left
 // in a directory by a previous orchestrator.
 var SweepStaleVMFiles = sweepStaleVMFiles
@@ -36,4 +41,74 @@ func SnapshotManifestRoundTrip(dir, id, token, arch string, format int) (string,
 		return "", "", err
 	}
 	return m.ID, m.Token, nil
+}
+
+// The QEMU types and pure functions, exported for unit tests.
+type (
+	QEMUVersion = qemuVersion
+	QEMUSpec    = qemuSpec
+	QEMULaunch  = qemuLaunch
+	QEMUMachine = qemuMachine
+	MachineSpec = machineSpec
+)
+
+var (
+	QEMUArgs           = qemuArgs
+	MigrationURIs      = migrationURIs
+	ParseQEMUVersion   = parseQEMUVersion
+	CheckQEMUSnapshot  = checkQEMUSnapshot
+	ResolveMachineType = resolveMachineType
+)
+
+// SnapshotSpecRoundTrip writes a manifest with spec to dir, as the given OS,
+// and returns the spec that reads back.
+func SnapshotSpecRoundTrip(dir, goos string, spec MachineSpec) (MachineSpec, error) {
+	err := writeSnapshotManifest(dir, snapshotManifest{
+		Format: snapshotFormat,
+		Arch:   runtime.GOARCH,
+		OS:     goos,
+		ID:     "local-1",
+		Spec:   spec,
+	})
+	if err != nil {
+		return MachineSpec{}, err
+	}
+	m, err := readSnapshotManifest(dir)
+	return m.Spec, err
+}
+
+// QMPSession is a QMP client session, for unit tests against a fake server.
+type QMPSession struct{ c *qmpClient }
+
+// DialQMP opens a QMP session on the socket at path.
+func DialQMP(ctx context.Context, path string) (*QMPSession, error) {
+	c, err := dialQMP(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return &QMPSession{c: c}, nil
+}
+
+func (s *QMPSession) Close() error { return s.c.Close() }
+
+func (s *QMPSession) Execute(ctx context.Context, cmd string, args, result any) error {
+	return s.c.execute(ctx, cmd, args, result)
+}
+
+func (s *QMPSession) Pause(ctx context.Context) error   { return s.c.pause(ctx) }
+func (s *QMPSession) Unpause(ctx context.Context) error { return s.c.unpause(ctx) }
+func (s *QMPSession) Quit(ctx context.Context) error    { return s.c.quit(ctx) }
+
+func (s *QMPSession) SaveState(ctx context.Context, uri string) error {
+	return s.c.saveState(ctx, uri)
+}
+
+func (s *QMPSession) LoadState(ctx context.Context, uri string) error {
+	return s.c.loadState(ctx, uri)
+}
+
+func (s *QMPSession) Version(ctx context.Context) (QEMUVersion, error) { return s.c.version(ctx) }
+
+func (s *QMPSession) MachineType(ctx context.Context, alias string) (string, error) {
+	return s.c.machineType(ctx, alias)
 }

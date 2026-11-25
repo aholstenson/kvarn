@@ -5,7 +5,7 @@ package local
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +57,17 @@ type Provider struct {
 	table    *vmtable.Store
 }
 
+var (
+	_ vm.Provider  = (*Provider)(nil)
+	_ vm.Pauser    = (*Provider)(nil)
+	_ vm.Suspender = (*Provider)(nil)
+)
+
+// gatewayMAC is the address of the host side of every VM's link. It is fixed
+// so that a restored guest, which remembers it in its neighbour cache, still
+// reaches a rebuilt gateway.
+const gatewayMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+
 // NewProvider creates a Provider, reaps any orphaned QEMU children left behind
 // by an earlier crash, and seeds the vsock CID counter above any CIDs still in
 // use so a fresh start can't collide with surviving guests.
@@ -85,39 +96,83 @@ func NewProvider() *Provider {
 }
 
 type vmInstance struct {
-	cmd           *exec.Cmd
-	cid           uint32
-	qmpSock       string
-	tmpDisk       string
-	tmpSeed       string
-	tmpVars       string
-	netCancel     context.CancelFunc
-	netFiles      []*os.File
-	network       *link.Network
+	id      string
+	token   string
+	spec    machineSpec
+	ca      *egressproxy.CA
+	cmd     *exec.Cmd
+	cid     uint32
+	qmpSock string
+	tmpDisk string
+	tmpSeed string
+	tmpVars string
+	net     *qemuNetwork
+	// listener is the host vsock listener the runner dials. A host vsock
+	// port stays bound until it is closed, so Suspend closes it: Resume
+	// listens on the same port again, because the guest dials that port.
+	listener      net.Listener
 	lifetimeTimer *time.Timer
+	// qmpMu serializes QMP sessions: QEMU serves one client at a time, and a
+	// second session would wait for the greeting until the first ends.
+	qmpMu sync.Mutex
 	// waitDone is closed by the watcher goroutine after cmd.Wait() returns,
 	// ensuring QEMU is always reaped exactly once.
 	waitDone chan struct{}
 	waitErr  error
+	// reaped is set by the watcher, under Provider.mu, once it has decided
+	// who cleans up. An instance that comes back to the map after that must
+	// be cleaned up by whoever puts it back.
+	reaped bool
 }
 
 // cleanup releases per-VM resources. Safe to call from either Destroy or
 // the watcher goroutine after an unexpected QEMU exit, but only one of
 // them should call it for a given instance.
 func (inst *vmInstance) cleanup() {
-	if inst.netCancel != nil {
-		inst.netCancel()
+	inst.releaseHost()
+	inst.removeFiles()
+}
+
+// releaseHost closes the host side of the VM: its network, its runner
+// listener and its QMP socket. The disk files stay.
+func (inst *vmInstance) releaseHost() {
+	if inst.net != nil {
+		inst.net.Close()
 	}
-	if inst.network != nil {
-		inst.network.Close()
+	if inst.listener != nil {
+		_ = inst.listener.Close()
 	}
-	for _, f := range inst.netFiles {
-		f.Close()
-	}
-	os.Remove(inst.tmpDisk)
-	os.Remove(inst.tmpSeed)
-	os.Remove(inst.tmpVars)
 	os.Remove(inst.qmpSock)
+}
+
+// removeFiles deletes the files the VM runs from.
+func (inst *vmInstance) removeFiles() {
+	for _, p := range []string{inst.tmpDisk, inst.tmpSeed, inst.tmpVars} {
+		if p != "" {
+			os.Remove(p)
+		}
+	}
+}
+
+// qmp runs fn in a new QMP session with the VM.
+func (inst *vmInstance) qmp(ctx context.Context, fn func(*qmpClient) error) error {
+	inst.qmpMu.Lock()
+	defer inst.qmpMu.Unlock()
+	c, err := dialQMP(ctx, inst.qmpSock)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return fn(c)
+}
+
+func (inst *vmInstance) vm() *vm.VM {
+	return &vm.VM{
+		ID:         inst.id,
+		Token:      inst.token,
+		ProxyCAPEM: inst.ca.CertPEM(),
+		DialGuest:  inst.net.network.DialGuest,
+	}
 }
 
 func (p *Provider) Name() string { return "local" }
@@ -150,22 +205,19 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 
 	// Track temp files for cleanup on failure.
 	var tmpDisk, tmpSeed, tmpVars, qmpSock string
-	var netFiles []*os.File
-	var network *link.Network
-	var netCancel context.CancelFunc
+	var hostNet *qemuNetwork
+	var cmd *exec.Cmd
 	success := false
 	defer func() {
 		if success {
 			return
 		}
-		for _, f := range netFiles {
-			f.Close()
+		if cmd != nil {
+			cmd.Process.Kill()
+			cmd.Wait()
 		}
-		if netCancel != nil {
-			netCancel()
-		}
-		if network != nil {
-			network.Close()
+		if hostNet != nil {
+			hostNet.Close()
 		}
 		for _, p := range []string{tmpDisk, tmpSeed, tmpVars, qmpSock} {
 			if p != "" {
@@ -197,6 +249,43 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	cid := p.allocateCID()
 	vsockPort := p.allocatePort()
 
+	spec := machineSpec{
+		CPUs:          opts.CPUs,
+		MemoryBytes:   opts.MemoryBytes,
+		DiskSizeBytes: diskSize,
+		VsockPort:     vsockPort,
+		QEMU: &qemuSpec{
+			GuestCID:     cid,
+			FirmwareCode: ovmf.codePath,
+		},
+	}
+	if spec.CPUs == 0 {
+		spec.CPUs = project.DefaultCPUs
+	}
+	if spec.MemoryBytes == 0 {
+		spec.MemoryBytes = project.DefaultMemory
+	}
+	if opts.Network.ImageCacheHandler != nil && opts.Network.ImageCachePort != 0 {
+		spec.ImageCachePort = opts.Network.ImageCachePort
+	}
+	if opts.Network.NixCacheHandler != nil && opts.Network.NixCachePort != 0 {
+		spec.NixCachePort = opts.Network.NixCachePort
+	}
+	// An explicit MAC keeps the guest NIC address out of QEMU's defaults,
+	// which a restore must match.
+	if spec.MAC, err = randomMAC(); err != nil {
+		return nil, nil, err
+	}
+	if info, err := os.Stat(ovmf.codePath); err == nil {
+		spec.QEMU.FirmwareCodeSize = info.Size()
+	}
+	// The overlay records the absolute path of its base, so that is the
+	// file a restore reads through to.
+	if abs, err := filepath.Abs(base.DiskImagePath); err == nil {
+		spec.QEMU.BackingImage = abs
+		spec.QEMU.BackingSize, spec.QEMU.BackingModTime, _ = backingInfo(abs)
+	}
+
 	// Generate per-VM CA so the proxy can MITM TLS. The public certificate
 	// is returned on the VM for the caller to install into the guest trust
 	// store over the runner connection.
@@ -222,11 +311,11 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 		NixCacheUpstreams:         opts.Network.NixCacheUpstreams,
 		NixCacheTrustedPublicKeys: opts.Network.NixCacheTrustedPublicKeys,
 	}
-	if opts.Network.ImageCacheHandler != nil && opts.Network.ImageCachePort != 0 {
-		cloudInit.ImageCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, opts.Network.ImageCachePort)
+	if spec.ImageCachePort != 0 {
+		cloudInit.ImageCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, spec.ImageCachePort)
 	}
-	if opts.Network.NixCacheHandler != nil && opts.Network.NixCachePort != 0 {
-		cloudInit.NixCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, opts.Network.NixCachePort)
+	if spec.NixCachePort != 0 {
+		cloudInit.NixCacheAddr = fmt.Sprintf("%s:%d", link.GatewayIP, spec.NixCachePort)
 	}
 	if err := disk.CreateCloudInitDisk(tmpSeed, cloudInit); err != nil {
 		return nil, nil, fmt.Errorf("create cloud-init seed disk: %w", err)
@@ -247,140 +336,92 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	// Create QMP socket path.
 	qmpSock = tmpDisk + ".qmp"
 
-	cpus := opts.CPUs
-	if cpus == 0 {
-		cpus = project.DefaultCPUs
-	}
-	memoryBytes := opts.MemoryBytes
-	if memoryBytes == 0 {
-		memoryBytes = project.DefaultMemory
-	}
-	memoryMB := memoryBytes / (1024 * 1024)
-
-	// Userspace network: a SOCK_STREAM socketpair carries length-prefixed
-	// ethernet frames between qemu and our gvisor netstack. The
-	// orchestrator owns the entire L3 fabric the VM sees; the egress
-	// proxy is the only reachable network endpoint.
-	hostFd, vmFd, err := unixSocketpairStream()
+	// Bring up the netstack and proxy so they are ready before the VM
+	// starts emitting frames.
+	hostNet, err = startQEMUNetwork(ca, opts.Network)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create network socket pair: %w", err)
-	}
-	hostFile := os.NewFile(uintptr(hostFd), "kvarn-vm-net-host")
-	vmFile := os.NewFile(uintptr(vmFd), "kvarn-vm-net-vm")
-	netFiles = []*os.File{hostFile, vmFile}
-
-	args := []string{
-		"-enable-kvm",
-		"-machine", "q35",
-		"-cpu", "host",
-		"-smp", fmt.Sprintf("%d", cpus),
-		"-m", fmt.Sprintf("%d", memoryMB),
-		"-nographic",
-		"-no-reboot",
-		"-drive", fmt.Sprintf("if=pflash,format=raw,unit=0,readonly=on,file=%s", ovmf.codePath),
-		"-drive", fmt.Sprintf("if=pflash,format=raw,unit=1,file=%s", tmpVars),
-		"-drive", fmt.Sprintf("file=%s,format=qcow2,if=virtio,cache=writeback", tmpDisk),
-		"-drive", fmt.Sprintf("file=%s,format=raw,if=virtio,media=cdrom,readonly=on", tmpSeed),
-		"-device", fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", cid),
-		// fd 3 = first ExtraFiles entry passed to qemu.
-		"-netdev", "stream,id=net0,addr.type=fd,addr.str=3",
-		"-device", "virtio-net-pci,netdev=net0",
-		"-qmp", fmt.Sprintf("unix:%s,server,nowait", qmpSock),
+		return nil, nil, err
 	}
 
-	cmd := exec.CommandContext(ctx, qemuBin, args...)
-	cmd.ExtraFiles = []*os.File{vmFile}
+	args := qemuArgs(qemuLaunch{
+		Spec:        spec,
+		MachineType: qemuMachineAlias,
+		Disk:        tmpDisk,
+		Seed:        tmpSeed,
+		Vars:        tmpVars,
+		QMPSock:     qmpSock,
+	})
 
-	// Capture serial output from stdout.
-	stdout, err := cmd.StdoutPipe()
+	log.Info("starting QEMU", "cid", cid, "vsockPort", vsockPort, "cpus", spec.CPUs, "memoryMB", spec.MemoryBytes/(1024*1024))
+
+	cmd, err = startQEMU(ctx, qemuBin, args, hostNet, opts.OnConsoleOutput)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create stdout pipe: %w", err)
+		cmd = nil
+		return nil, nil, err
 	}
 
-	cmd.Stderr = cmd.Stdout // merge stderr into stdout
-
-	log.Info("starting QEMU", "cid", cid, "vsockPort", vsockPort, "cpus", cpus, "memoryMB", memoryMB)
-
-	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("start QEMU: %w", err)
-	}
-
-	// Bring up the netstack on the host side of the socket pair. qemu
-	// owns the vmFile end now; close our reference so the kernel can
-	// reclaim the fd cleanly when qemu exits.
-	vmFile.Close()
-
-	rw := link.NewStreamFrameRW(hostFile)
-	gatewayMAC := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
-	ethEndpoint := link.NewEthernetEndpoint(rw, gatewayMAC, "", link.DefaultMTU)
-
-	network, err = link.New(link.Config{Endpoint: ethEndpoint, HostAliases: opts.Network.HostAliases})
+	// Connect to QMP and record what a later restore must match. A VM whose
+	// machine type is unknown still runs, but cannot be suspended.
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	c, err := dialQMP(qctx, qmpSock)
 	if err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
-		return nil, nil, fmt.Errorf("create userspace network: %w", err)
-	}
-
-	netCtx, cancel := context.WithCancel(context.Background())
-	netCancel = cancel
-	go ethEndpoint.Run(netCtx)
-	go func() { _ = network.Run(netCtx) }()
-
-	if err := startProxy(netCtx, network, ca, opts.Network); err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
-		return nil, nil, fmt.Errorf("start egress proxy: %w", err)
-	}
-
-	// Forward serial console output.
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if opts.OnConsoleOutput != nil {
-				opts.OnConsoleOutput(line + "\n")
-			}
-		}
-		if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			slog.Debug("serial console reader stopped", "error", err)
-		}
-	}()
-
-	// Connect to QMP and run handshake.
-	if err := qmpHandshake(qmpSock); err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
+		cancel()
 		return nil, nil, fmt.Errorf("QMP handshake: %w", err)
 	}
+	if v, err := c.version(qctx); err == nil {
+		spec.QEMU.Version = v
+		if mt, err := c.machineType(qctx, qemuMachineAlias); err == nil {
+			spec.QEMU.MachineType = mt
+		} else {
+			log.Warn("could not resolve the QEMU machine type; this VM cannot be suspended", "error", err)
+		}
+	} else {
+		log.Warn("could not read the QEMU version; this VM cannot be suspended", "error", err)
+	}
+	c.Close()
+	cancel()
 
 	// Listen on vsock for the runner to connect.
 	listener, err := vsock.Listen(vsockPort, nil)
 	if err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
 		return nil, nil, fmt.Errorf("vsock listen: %w", err)
 	}
 
 	id := fmt.Sprintf("local-%d", time.Now().UnixNano())
 
 	inst := &vmInstance{
-		cmd:       cmd,
-		cid:       cid,
-		qmpSock:   qmpSock,
-		tmpDisk:   tmpDisk,
-		tmpSeed:   tmpSeed,
-		tmpVars:   tmpVars,
-		netCancel: netCancel,
-		netFiles:  []*os.File{hostFile},
-		network:   network,
-		waitDone:  make(chan struct{}),
+		id:       id,
+		token:    opts.Token,
+		spec:     spec,
+		ca:       ca,
+		cmd:      cmd,
+		cid:      cid,
+		qmpSock:  qmpSock,
+		tmpDisk:  tmpDisk,
+		tmpSeed:  tmpSeed,
+		tmpVars:  tmpVars,
+		net:      hostNet,
+		listener: listener,
+		waitDone: make(chan struct{}),
 	}
+	p.register(inst, opts.MaxLifetime)
 
+	slog.Info("local VM started", "vm", id, "cid", cid, "vsockPort", vsockPort)
+
+	success = true
+	return inst.vm(), &vm.RunnerConn{
+		Listener:        listener,
+		ExpectedPeerCID: cid,
+	}, nil
+}
+
+// register records a started VM in the VM table and the provider map, and
+// starts the watcher that reaps its QEMU.
+func (p *Provider) register(inst *vmInstance, maxLifetime time.Duration) {
 	now := time.Now()
 	var deadline time.Time
-	if opts.MaxLifetime > 0 {
-		deadline = now.Add(opts.MaxLifetime)
+	if maxLifetime > 0 {
+		deadline = now.Add(maxLifetime)
 	}
 
 	// Persist before publishing so a crash between cmd.Start() and the table
@@ -388,16 +429,16 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	if p.table != nil {
 		// /proc/<pid>/comm is truncated to 15 bytes; record exactly what /proc
 		// will report so the reaper's pid-recycle check is exact.
-		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", cmd.Process.Pid))
+		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", inst.cmd.Process.Pid))
 		entry := vmtable.Entry{
-			ID:        id,
-			PID:       cmd.Process.Pid,
-			CID:       cid,
-			VsockPort: vsockPort,
-			QMPSock:   qmpSock,
-			TmpDisk:   tmpDisk,
-			TmpSeed:   tmpSeed,
-			TmpVars:   tmpVars,
+			ID:        inst.id,
+			PID:       inst.cmd.Process.Pid,
+			CID:       inst.cid,
+			VsockPort: inst.spec.VsockPort,
+			QMPSock:   inst.qmpSock,
+			TmpDisk:   inst.tmpDisk,
+			TmpSeed:   inst.tmpSeed,
+			TmpVars:   inst.tmpVars,
 			CreatedAt: now.UTC().Format(time.RFC3339Nano),
 			Comm:      strings.TrimRight(string(comm), "\n"),
 		}
@@ -405,7 +446,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 			entry.Deadline = deadline.UTC().Format(time.RFC3339Nano)
 		}
 		if err := p.table.Add(entry); err != nil {
-			slog.Warn("failed to persist VM table entry; orphan reaping may miss this VM on crash", "vm", id, "error", err)
+			slog.Warn("failed to persist VM table entry; orphan reaping may miss this VM on crash", "vm", inst.id, "error", err)
 		}
 	}
 
@@ -413,70 +454,226 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	if p.vms == nil {
 		p.vms = make(map[string]*vmInstance)
 	}
-	p.vms[id] = inst
-	if opts.MaxLifetime > 0 {
-		inst.lifetimeTimer = time.AfterFunc(opts.MaxLifetime, func() { p.expireDeadline(id) })
+	p.vms[inst.id] = inst
+	if maxLifetime > 0 {
+		id := inst.id
+		inst.lifetimeTimer = time.AfterFunc(maxLifetime, func() { p.expireDeadline(id) })
 	}
 	p.mu.Unlock()
 
 	// Reap QEMU exactly once. If it exits before Destroy is called we
 	// claim the instance from the map and run cleanup ourselves so we
 	// don't leak a zombie or its temp files.
-	go p.watchQEMU(id, inst)
-
-	slog.Info("local VM started", "vm", id, "cid", cid, "vsockPort", vsockPort)
-
-	success = true
-	return &vm.VM{
-			ID:         id,
-			Token:      opts.Token,
-			ProxyCAPEM: ca.CertPEM(),
-			DialGuest:  network.DialGuest,
-		}, &vm.RunnerConn{
-			Listener:        listener,
-			ExpectedPeerCID: cid,
-		}, nil
+	go p.watchQEMU(inst.id, inst)
 }
 
-func (p *Provider) Destroy(_ context.Context, id string) error {
-	p.mu.Lock()
-	inst, ok := p.vms[id]
-	if ok {
-		delete(p.vms, id)
-		if inst.lifetimeTimer != nil {
-			inst.lifetimeTimer.Stop()
+// startQEMU starts QEMU with args and forwards its serial console. The
+// network device gets the VM end of hostNet as file descriptor 3. QEMU is
+// bound to ctx the way exec.CommandContext binds a process.
+func startQEMU(ctx context.Context, bin string, args []string, hostNet *qemuNetwork, onOutput func(string)) (*exec.Cmd, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.ExtraFiles = []*os.File{hostNet.vmFile}
+
+	// Capture serial output from stdout.
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("create stdout pipe: %w", err)
+	}
+	cmd.Stderr = cmd.Stdout // merge stderr into stdout
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start QEMU: %w", err)
+	}
+	// QEMU owns the VM end now; close our reference so the kernel can
+	// reclaim the socket cleanly when QEMU exits.
+	hostNet.vmFile.Close()
+
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+		for scanner.Scan() {
+			if onOutput != nil {
+				onOutput(scanner.Text() + "\n")
+			}
 		}
+		if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrClosed) {
+			slog.Debug("serial console reader stopped", "error", err)
+		}
+	}()
+	return cmd, nil
+}
+
+// qemuNetwork is the host side of one VM's network: the netstack the guest
+// NIC is wired to, and the egress proxy and caches bound on the gateway.
+type qemuNetwork struct {
+	network  *link.Network
+	cancel   context.CancelFunc
+	hostFile *os.File
+	// vmFile is the socket pair end QEMU reads frames from. It is closed in
+	// this process once QEMU holds it.
+	vmFile *os.File
+}
+
+// startQEMUNetwork brings up the host side of a VM's network. A SOCK_STREAM
+// socket pair carries length-prefixed ethernet frames between QEMU and the
+// userspace netstack. The orchestrator owns the entire L3 fabric the VM
+// sees; the egress proxy is the only reachable network endpoint.
+//
+// Every value the guest can see — the gateway address and MAC, the DNS
+// forwarder, the proxy CA — is fixed or comes from the arguments, so a call
+// with the same CA gives a restored guest the same network it was saved with.
+func startQEMUNetwork(ca *egressproxy.CA, cfg vm.NetworkConfig) (_ *qemuNetwork, err error) {
+	// Close-on-exec keeps the sockets of one VM out of the QEMU of every
+	// other VM. ExtraFiles hands the VM end to its own QEMU regardless.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("create network socket pair: %w", err)
+	}
+	h := &qemuNetwork{
+		hostFile: os.NewFile(uintptr(fds[0]), "kvarn-vm-net-host"),
+		vmFile:   os.NewFile(uintptr(fds[1]), "kvarn-vm-net-vm"),
+	}
+	defer func() {
+		if err != nil {
+			h.Close()
+		}
+	}()
+
+	rw := link.NewStreamFrameRW(h.hostFile)
+	ethEndpoint := link.NewEthernetEndpoint(rw, gatewayMAC, "", link.DefaultMTU)
+
+	h.network, err = link.New(link.Config{Endpoint: ethEndpoint, HostAliases: cfg.HostAliases})
+	if err != nil {
+		return nil, fmt.Errorf("create userspace network: %w", err)
+	}
+
+	netCtx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	go ethEndpoint.Run(netCtx)
+	go func() { _ = h.network.Run(netCtx) }()
+
+	if err := startProxy(netCtx, h.network, ca, cfg); err != nil {
+		return nil, fmt.Errorf("start egress proxy: %w", err)
+	}
+	return h, nil
+}
+
+// Close stops the netstack and the proxy and closes both socket ends.
+func (h *qemuNetwork) Close() {
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.network != nil {
+		h.network.Close()
+	}
+	h.hostFile.Close()
+	h.vmFile.Close()
+}
+
+// randomMAC returns a random unicast, locally administered MAC address.
+func randomMAC() (string, error) {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("create MAC address: %w", err)
+	}
+	b[0] = (b[0] | 0x02) &^ 0x01
+	return net.HardwareAddr(b).String(), nil
+}
+
+// lookup returns the running instance with id.
+func (p *Provider) lookup(id string) (*vmInstance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inst, ok := p.vms[id]
+	if !ok {
+		return nil, fmt.Errorf("VM %s not found", id)
+	}
+	return inst, nil
+}
+
+// take removes the instance with id from the map and returns it, so that no
+// other call, and not the watcher, acts on the VM while the caller does.
+func (p *Provider) take(id string) (*vmInstance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inst, ok := p.vms[id]
+	if !ok {
+		return nil, fmt.Errorf("VM %s not found", id)
+	}
+	delete(p.vms, id)
+	return inst, nil
+}
+
+// put returns an instance to the map after an operation on it failed without
+// harm. If QEMU exited in the meantime, the watcher left the cleanup to the
+// owner, which is now this call.
+func (p *Provider) put(inst *vmInstance) {
+	p.mu.Lock()
+	if !inst.reaped {
+		if p.vms == nil {
+			p.vms = make(map[string]*vmInstance)
+		}
+		p.vms[inst.id] = inst
+		p.mu.Unlock()
+		return
+	}
+	if inst.lifetimeTimer != nil {
+		inst.lifetimeTimer.Stop()
 	}
 	p.mu.Unlock()
+	slog.Warn("QEMU exited during a failed suspend", "vm", inst.id, "error", inst.waitErr)
+	inst.cleanup()
+	p.forget(inst.id)
+}
 
-	if !ok {
-		return fmt.Errorf("VM %s not found", id)
+// forget removes the VM table entry of id.
+func (p *Provider) forget(id string) {
+	if p.table == nil {
+		return
+	}
+	if err := p.table.Remove(id); err != nil {
+		slog.Warn("failed to remove VM table entry", "vm", id, "error", err)
+	}
+}
+
+func (p *Provider) Destroy(ctx context.Context, id string) error {
+	inst, err := p.take(id)
+	if err != nil {
+		return err
+	}
+	if inst.lifetimeTimer != nil {
+		inst.lifetimeTimer.Stop()
 	}
 
 	// Attempt graceful shutdown via QMP.
-	if err := qmpShutdown(inst.qmpSock); err != nil {
+	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	err = inst.qmp(qctx, func(c *qmpClient) error {
+		return c.execute(qctx, "system_powerdown", nil, nil)
+	})
+	cancel()
+	if err != nil {
 		slog.Warn("QMP shutdown failed, will force kill", "vm", id, "error", err)
 	}
 
 	// Wait up to 10s for graceful exit. The watcher goroutine owns
 	// cmd.Wait(); we only observe completion via waitDone.
+	inst.waitExit(10 * time.Second)
+
+	inst.cleanup()
+	p.forget(id)
+	slog.Info("local VM destroyed", "vm", id)
+	return nil
+}
+
+// waitExit waits up to timeout for QEMU to exit and kills it after that.
+func (inst *vmInstance) waitExit(timeout time.Duration) {
 	select {
 	case <-inst.waitDone:
-		// Process exited.
-	case <-time.After(10 * time.Second):
-		slog.Warn("QEMU did not exit gracefully, killing", "vm", id)
+	case <-time.After(timeout):
+		slog.Warn("QEMU did not exit gracefully, killing", "vm", inst.id)
 		inst.cmd.Process.Kill()
 		<-inst.waitDone
 	}
-
-	inst.cleanup()
-	if p.table != nil {
-		if err := p.table.Remove(id); err != nil {
-			slog.Warn("failed to remove VM table entry", "vm", id, "error", err)
-		}
-	}
-	slog.Info("local VM destroyed", "vm", id)
-	return nil
 }
 
 // expireDeadline destroys a VM that has exceeded its configured max lifetime.
@@ -503,8 +700,10 @@ func (p *Provider) watchQEMU(id string, inst *vmInstance) {
 	close(inst.waitDone)
 
 	// If the instance is still in the map, Destroy has not been called
-	// and ownership of cleanup falls to us.
+	// and ownership of cleanup falls to us. An instance that a suspend took
+	// out of the map is cleaned up by that suspend.
 	p.mu.Lock()
+	inst.reaped = true
 	_, stillRegistered := p.vms[id]
 	if stillRegistered {
 		delete(p.vms, id)
@@ -517,23 +716,8 @@ func (p *Provider) watchQEMU(id string, inst *vmInstance) {
 	if stillRegistered {
 		slog.Warn("QEMU exited unexpectedly", "vm", id, "error", inst.waitErr)
 		inst.cleanup()
-		if p.table != nil {
-			if err := p.table.Remove(id); err != nil {
-				slog.Warn("failed to remove VM table entry", "vm", id, "error", err)
-			}
-		}
+		p.forget(id)
 	}
-}
-
-// unixSocketpairStream returns a SOCK_STREAM AF_UNIX socket pair. One end
-// is plumbed into the gvisor netstack; the other is handed to qemu via
-// cmd.ExtraFiles so it can attach via "-netdev stream,addr.type=fd".
-func unixSocketpairStream() (host, vm int, err error) {
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
-	if err != nil {
-		return 0, 0, err
-	}
-	return fds[0], fds[1], nil
 }
 
 func (p *Provider) List(_ context.Context) ([]*vm.VM, error) {
@@ -553,12 +737,37 @@ func (p *Provider) allocateCID() uint32 {
 	// CIDs 0-2 are reserved (hypervisor, local, host). nextCID starts at 0
 	// (yielding CID 3 on first call) or is pre-seeded by NewProvider() to
 	// avoid collisions with already-running VMs after an orchestrator restart.
-	return p.nextCID.Add(1) + 2
+	// A resumed VM keeps the CID it was saved with, which the counter of
+	// this process may not have passed yet, so a CID in use is skipped.
+	for {
+		cid := p.nextCID.Add(1) + 2
+		if !p.inUse(func(inst *vmInstance) bool { return inst.cid == cid }) {
+			return cid
+		}
+	}
 }
 
 func (p *Provider) allocatePort() uint32 {
-	// Start vsock ports at 1024 to avoid privileged range.
-	return p.nextPort.Add(1) + 1023
+	// Start vsock ports at 1024 to avoid privileged range. A resumed VM keeps
+	// its port, so a port in use is skipped.
+	for {
+		port := p.nextPort.Add(1) + 1023
+		if !p.inUse(func(inst *vmInstance) bool { return inst.spec.VsockPort == port }) {
+			return port
+		}
+	}
+}
+
+// inUse reports whether a VM in the map matches.
+func (p *Provider) inUse(match func(*vmInstance) bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, inst := range p.vms {
+		if match(inst) {
+			return true
+		}
+	}
+	return false
 }
 
 // reapOrphans terminates QEMU children left behind by an earlier orchestrator
@@ -814,84 +1023,4 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
-}
-
-// qmpHandshake connects to the QMP socket and performs the capabilities
-// negotiation. QEMU may take a moment to create the socket, so we retry.
-func qmpHandshake(sockPath string) error {
-	var conn net.Conn
-	var err error
-
-	for i := 0; i < 50; i++ {
-		conn, err = net.Dial("unix", sockPath)
-		if err == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err != nil {
-		return fmt.Errorf("connect to QMP socket: %w", err)
-	}
-	defer conn.Close()
-
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-
-	// Read the QMP greeting.
-	dec := json.NewDecoder(conn)
-	var greeting json.RawMessage
-	if err := dec.Decode(&greeting); err != nil {
-		return fmt.Errorf("read QMP greeting: %w", err)
-	}
-
-	// Send qmp_capabilities to exit capabilities negotiation mode.
-	if _, err := conn.Write([]byte(`{"execute":"qmp_capabilities"}` + "\n")); err != nil {
-		return fmt.Errorf("send qmp_capabilities: %w", err)
-	}
-
-	// Read the success response.
-	var resp json.RawMessage
-	if err := dec.Decode(&resp); err != nil {
-		return fmt.Errorf("read qmp_capabilities response: %w", err)
-	}
-
-	return nil
-}
-
-// qmpShutdown sends a system_powerdown command via QMP for graceful shutdown.
-func qmpShutdown(sockPath string) error {
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("connect to QMP socket: %w", err)
-	}
-	defer conn.Close()
-
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-
-	dec := json.NewDecoder(conn)
-
-	// Read greeting.
-	var greeting json.RawMessage
-	if err := dec.Decode(&greeting); err != nil {
-		return fmt.Errorf("read QMP greeting: %w", err)
-	}
-
-	// Negotiate capabilities.
-	if _, err := conn.Write([]byte(`{"execute":"qmp_capabilities"}` + "\n")); err != nil {
-		return fmt.Errorf("send qmp_capabilities: %w", err)
-	}
-	var capResp json.RawMessage
-	if err := dec.Decode(&capResp); err != nil {
-		return fmt.Errorf("read qmp_capabilities response: %w", err)
-	}
-
-	// Send system_powerdown.
-	if _, err := conn.Write([]byte(`{"execute":"system_powerdown"}` + "\n")); err != nil {
-		return fmt.Errorf("send system_powerdown: %w", err)
-	}
-	var pdResp json.RawMessage
-	if err := dec.Decode(&pdResp); err != nil {
-		return fmt.Errorf("read system_powerdown response: %w", err)
-	}
-
-	return nil
 }
