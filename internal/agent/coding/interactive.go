@@ -104,7 +104,7 @@ func (c *codingConversation) PlanPromptAttachments(_ context.Context, candidates
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	return planPromptAttachments(c.models.Classes[ModelMain], candidates)
+	return planPromptAttachments(c.parent(), candidates)
 }
 
 // transcript returns the conversation's messages so far.

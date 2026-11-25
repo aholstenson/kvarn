@@ -147,11 +147,12 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 		mergeTarget, checkpointer = nil, nil
 	}
 
-	mainCfg := models.ClassConfigs[ModelMain]
+	mainModel, mainCfg := models.parentModel(interactive)
 	c := &codingConversation{
 		models:    models,
 		agentCtx:  agentCtx,
 		mode:      mode,
+		mainModel: mainModel,
 		mainCfg:   mainCfg,
 		textBufs:  make(map[string]*strings.Builder),
 		turns:     make(map[string]*turnState),
@@ -183,7 +184,7 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 		MergeTarget:  mergeTarget,
 		Checkpointer: checkpointer,
 		Progress:     progress,
-		ViewModel:    models.Classes[ModelMain],
+		ViewModel:    mainModel,
 	})
 	if interactive {
 		// Set on the parent's toolkit only. Sub-agents build toolkits of
@@ -227,7 +228,6 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 		opts = append(opts, llms.WithStreamingFunc(c.handleStreamingEvent))
 	}
 
-	mainModel := models.Classes[ModelMain]
 	c.start = func(ctx context.Context, msgs ...*llms.Message) (agentSession, error) {
 		sessOpts := append(slices.Clone(opts), llms.WithMessages(msgs...))
 		return llms.NewSession(ctx, mainModel, sessOpts...)
@@ -252,7 +252,10 @@ type codingConversation struct {
 	models   Models
 	agentCtx *agent.Context
 	mode     *Mode
-	mainCfg  modelcfg.Entry
+	// mainModel and mainCfg are what the parent loop runs on: the main class
+	// for a job, the interactive slot for an interactive session.
+	mainModel llms.Model
+	mainCfg   modelcfg.Entry
 	// sess is the live session. In an interactive conversation it is nil
 	// between turns that ended outside the session (an interrupt, a failure,
 	// a restore), and history holds the transcript then.
@@ -708,8 +711,7 @@ func (c *codingConversation) requestSummary(
 		opts = append(opts, llms.WithReasoningEffort(c.mainCfg.ReasoningEffort))
 	}
 
-	mainModel := c.models.Classes[ModelMain]
-	result, err := mainModel.GenerateContent(ctx, opts...)
+	result, err := c.parent().GenerateContent(ctx, opts...)
 	if c.agentCtx.Cost != nil {
 		c.agentCtx.Cost.CheckBudget()
 	}
@@ -721,6 +723,15 @@ func (c *codingConversation) requestSummary(
 		return nil, "", fmt.Errorf("summary call returned %T, want a structured result", result)
 	}
 	return &structured.Data, structured.Raw, nil
+}
+
+// parent returns the model of the parent loop. A conversation built by hand
+// in a test may leave mainModel unset; it then runs on the main class.
+func (c *codingConversation) parent() llms.Model {
+	if c.mainModel != nil {
+		return c.mainModel
+	}
+	return c.models.Classes[ModelMain]
 }
 
 func (c *codingConversation) Close() error {

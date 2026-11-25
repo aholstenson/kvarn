@@ -108,7 +108,7 @@ const summaryToolResultCap = 1024
 // summary then still gets written instead of failing on the context window.
 func (c *codingConversation) summaryTranscript() []*llms.Message {
 	msgs := c.transcript()
-	budget := summaryBudget(c.models.Classes[ModelMain])
+	budget := summaryBudget(c.parent())
 	if transcriptSize(msgs) <= budget {
 		return msgs
 	}

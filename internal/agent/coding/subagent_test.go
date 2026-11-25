@@ -480,14 +480,19 @@ var _ = Describe("Model classes", func() {
 		}
 	})
 
-	It("reports the class each built-in sub-agent and the validator runs on", func() {
+	It("reports the class each built-in sub-agent, the validator and the interactive parent runs on", func() {
 		Expect(coding.DefaultAgentClasses()).To(Equal(map[string]string{
-			coding.Explore.Name:       string(coding.ClassFast),
-			coding.Plan.Name:          string(coding.ClassReasoning),
-			coding.General.Name:       string(coding.ClassBalanced),
-			coding.Worker.Name:        string(coding.ClassFast),
-			coding.ValidatorAgentName: string(coding.ClassReasoning),
+			coding.Explore.Name:         string(coding.ClassFast),
+			coding.Plan.Name:            string(coding.ClassReasoning),
+			coding.General.Name:         string(coding.ClassBalanced),
+			coding.Worker.Name:          string(coding.ClassFast),
+			coding.ValidatorAgentName:   string(coding.ClassReasoning),
+			coding.InteractiveAgentName: string(coding.ClassBalanced),
 		}))
+	})
+
+	It("does not let the coding agent spawn the interactive parent", func() {
+		Expect(coding.BuiltinSubAgents()).NotTo(HaveKey(coding.InteractiveAgentName))
 	})
 
 	It("does not let the coding agent spawn the validator", func() {

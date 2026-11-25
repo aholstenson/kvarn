@@ -111,4 +111,28 @@ var _ = Describe("Resolver", func() {
 		_, err := coding.NewResolver(mgr, modeltoml.New(path), "").Resolve(ctx)
 		Expect(err).To(HaveOccurred())
 	})
+	Describe("the interactive agent slot", func() {
+		It("runs on the main class when agents.toml has no block for it", func() {
+			models, err := resolver.Resolve(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(coding.DefaultAgentClasses()).To(HaveKeyWithValue(coding.InteractiveAgentName, coding.ModelMain))
+			Expect(models.AgentConfigs[coding.InteractiveAgentName]).To(Equal(models.ClassConfigs[coding.ModelMain]))
+			Expect(models.Agents[coding.InteractiveAgentName]).To(Equal(models.Classes[coding.ModelMain]))
+		})
+
+		It("follows --model like the main loop when it has no block", func() {
+			models, err := coding.NewResolver(mgr, modeltoml.New(path), "test/override").Resolve(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(models.Agents[coding.InteractiveAgentName]).To(Equal(models.Classes[coding.ModelMain]))
+		})
+
+		It("moves to another class with an [agents.interactive] block", func() {
+			write(configWith("", "[agents.interactive]\nclass = \"coding-agent-fast\"\nmax_steps = 9\n"))
+			models, err := resolver.Resolve(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			cfg := models.AgentConfigs[coding.InteractiveAgentName]
+			Expect(cfg.ModelID).To(Equal("test/fast"))
+			Expect(cfg.MaxSteps).To(Equal(9))
+		})
+	})
 })

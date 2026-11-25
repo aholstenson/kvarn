@@ -2,6 +2,7 @@ package coding
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -111,6 +112,17 @@ func ResolveModels(ctx context.Context, mgr *llms.Manager, store ModelStore, mai
 	if err != nil {
 		return Models{}, err
 	}
+	// Without its own block, the interactive parent is the main loop under
+	// another name. It then takes the main class's model as Resolve gave it,
+	// so `--model` moves it too, exactly as it moves the main loop.
+	overrides, err := store.Agents(ctx)
+	if err != nil {
+		return Models{}, fmt.Errorf("load agent config: %w", err)
+	}
+	if _, ok := overrides[InteractiveAgentName]; !ok {
+		agents[InteractiveAgentName] = classes[ModelMain]
+		agentCfgs[InteractiveAgentName] = classCfgs[ModelMain]
+	}
 	return Models{
 		Classes:      classes,
 		ClassConfigs: classCfgs,
@@ -171,14 +183,34 @@ func (r *Resolver) Resolve(ctx context.Context) (Models, error) {
 	return models, nil
 }
 
-// DefaultAgentClasses maps each named agent — the sub-agents and the
-// validator — to the class it runs on unless an [agents.<name>] block repoints
-// it.
+// InteractiveAgentName is the agent slot of the parent loop of an interactive
+// session. A chat is a different use of the same loop: a person reads each
+// reply and waits for it, so an operator may want a faster or a stronger
+// model there than in unattended jobs. Without an [agents.interactive] block
+// it runs on the same class as the main loop of a job.
+const InteractiveAgentName = "interactive"
+
+// DefaultAgentClasses maps each named agent — the sub-agents, the validator
+// and the interactive parent — to the class it runs on unless an
+// [agents.<name>] block repoints it.
 func DefaultAgentClasses() map[string]string {
-	out := make(map[string]string, len(BuiltinSubAgents())+1)
+	out := make(map[string]string, len(BuiltinSubAgents())+2)
 	for name, sub := range BuiltinSubAgents() {
 		out[name] = string(sub.Class)
 	}
 	out[ValidatorAgentName] = string(validatorClass)
+	out[InteractiveAgentName] = ModelMain
 	return out
+}
+
+// parentModel returns the model and settings the parent loop runs on. An
+// interactive conversation uses the interactive slot; a job, or a Models
+// value without that slot, uses the main class.
+func (m Models) parentModel(interactive bool) (llms.Model, modelcfg.Entry) {
+	if interactive {
+		if model, ok := m.Agents[InteractiveAgentName]; ok && model != nil {
+			return model, m.AgentConfigs[InteractiveAgentName]
+		}
+	}
+	return m.Classes[ModelMain], m.ClassConfigs[ModelMain]
 }
