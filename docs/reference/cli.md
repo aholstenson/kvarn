@@ -265,7 +265,7 @@ EOF
 | --- | --- |
 | `/attach [DELIVERY=]PATH...` | Stage files for the next message. Put a path with spaces in quotes, or write a `\` before each space. |
 | `/attachments` | List the staged files with their sizes and types. |
-| `/detach` | Remove all staged files. |
+| `/unattach` | Remove all staged files. |
 | `/send` | Send the staged files without text. |
 
 The next message sends the staged files with it. If the send fails, the files

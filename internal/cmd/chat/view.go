@@ -347,7 +347,7 @@ A message with more than one line:
   /attach [D=]PATH...  Stage files for the next message (D: auto, vm, prompt,
                        both). Put a path with spaces in quotes.
   /attachments         List the staged files.
-  /detach              Remove all staged files.
+  /unattach            Remove all staged files.
   /send                Send the staged files without text.
   /end [REASON]        End the session. Work since the last submit is discarded.
   /quit                Leave the chat. The session stays open (also Ctrl-D).
@@ -368,7 +368,7 @@ func (v *view) command(ctx context.Context, line string) bool {
 	switch name {
 	case "/help", "/?":
 		fmt.Fprintln(v.term.out, helpText)
-	case "/quit", "/exit":
+	case "/quit", "/exit", "/detach":
 		v.detach()
 		return true
 	case "/interrupt":
@@ -411,7 +411,7 @@ func (v *view) command(ctx context.Context, line string) bool {
 		v.attach(arg)
 	case "/attachments":
 		v.listStaged()
-	case "/detach":
+	case "/unattach":
 		if len(v.staged) == 0 {
 			fmt.Fprintln(v.term.out, "No files are staged.")
 			break

@@ -777,12 +777,12 @@ var _ = Describe("kvarn chat", func() {
 			Eventually(s.done).Should(Receive(BeNil()))
 		})
 
-		It("removes staged files with /detach and stays in the chat", func() {
+		It("removes staged files with /unattach and stays in the chat", func() {
 			s := attach(false)
-			s.lines <- "/detach"
+			s.lines <- "/unattach"
 			Eventually(s.out).Should(gbytes.Say("No files are staged."))
 			s.lines <- "/attach " + writeFile("a.txt", "a")
-			s.lines <- "/detach"
+			s.lines <- "/unattach"
 			Eventually(s.out).Should(gbytes.Say("Removed 1 file. The next message goes without files."))
 			s.lines <- "plain"
 			Eventually(fake.sent).Should(HaveLen(1))
