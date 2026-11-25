@@ -1,0 +1,797 @@
+package orchestrator_test
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/agent"
+	"github.com/aholstenson/kvarn/internal/attachment"
+	"github.com/aholstenson/kvarn/internal/config/credential"
+	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
+	"github.com/aholstenson/kvarn/internal/config/project"
+	"github.com/aholstenson/kvarn/internal/forge"
+	"github.com/aholstenson/kvarn/internal/orchestrator"
+	"github.com/aholstenson/kvarn/internal/runner"
+	"github.com/aholstenson/kvarn/internal/sandbox"
+	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
+	"github.com/aholstenson/kvarn/internal/session"
+	"github.com/aholstenson/kvarn/internal/vm"
+)
+
+// chatAgent is an interactive agent driven by the spec. By default each turn
+// writes turn<N>.txt into the workspace and replies. A spec can hold a turn
+// open, ask a question instead of replying, or change what a turn does.
+type chatAgent struct {
+	mu       sync.Mutex
+	messages []agent.UserMessage
+	enqueued []agent.UserMessage
+	// hold, when set, keeps every turn open until it is closed, the turn is
+	// interrupted, or its context ends.
+	hold chan struct{}
+	// question makes the next turn ask instead of reply.
+	question *agent.Question
+	// onTurn, when set, runs in the workspace at the start of every turn.
+	onTurn func(workDir string, msg agent.UserMessage)
+	// marksFinal makes the agent report its reply as a final message itself.
+	marksFinal bool
+	running    atomic.Bool
+}
+
+func (a *chatAgent) Start(_ context.Context, actx *agent.Context) (agent.Conversation, error) {
+	return &scriptedConversation{a: &scriptedAgent{title: "batch"}, agentCtx: actx}, nil
+}
+
+func (a *chatAgent) StartInteractive(_ context.Context, actx *agent.Context, _ agent.InteractiveOptions) (agent.InteractiveConversation, error) {
+	return &chatConversation{a: a, actx: actx}, nil
+}
+
+func (a *chatAgent) RestoreInteractive(ctx context.Context, actx *agent.Context, _ []byte, opts agent.InteractiveOptions) (agent.InteractiveConversation, error) {
+	return a.StartInteractive(ctx, actx, opts)
+}
+
+func (a *chatAgent) received() []agent.UserMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]agent.UserMessage(nil), a.messages...)
+}
+
+func (a *chatAgent) injected() []agent.UserMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]agent.UserMessage(nil), a.enqueued...)
+}
+
+type chatConversation struct {
+	a    *chatAgent
+	actx *agent.Context
+
+	mu        sync.Mutex
+	interrupt chan struct{}
+	turns     int
+}
+
+func (c *chatConversation) Run(ctx context.Context, followup string) (string, error) {
+	res, err := c.RunTurn(ctx, agent.UserMessage{Text: followup})
+	if err != nil {
+		return "", err
+	}
+	return res.Text, nil
+}
+
+func (c *chatConversation) Summarize(context.Context) (*agent.Result, error) {
+	return &agent.Result{Title: "Add the chat changes", Description: "Changes made in a chat."}, nil
+}
+
+func (c *chatConversation) Close() error { return nil }
+
+func (c *chatConversation) PlanPromptAttachments(_ context.Context, candidates []attachment.File) ([]attachment.File, error) {
+	return candidates, nil
+}
+
+func (c *chatConversation) RunTurn(ctx context.Context, msg agent.UserMessage) (*agent.TurnResult, error) {
+	a := c.a
+	a.mu.Lock()
+	a.messages = append(a.messages, msg)
+	hold, question, onTurn := a.hold, a.question, a.onTurn
+	a.question = nil
+	a.mu.Unlock()
+
+	c.mu.Lock()
+	c.turns++
+	turn := c.turns
+	c.interrupt = make(chan struct{})
+	interrupted := c.interrupt
+	c.mu.Unlock()
+	a.running.Store(true)
+	defer func() {
+		a.running.Store(false)
+		c.mu.Lock()
+		c.interrupt = nil
+		c.mu.Unlock()
+	}()
+
+	if onTurn != nil {
+		onTurn(c.actx.WorkingDir, msg)
+	} else {
+		name := filepath.Join(c.actx.WorkingDir, fmt.Sprintf("turn%d.txt", turn))
+		if err := os.WriteFile(name, []byte(msg.Text+"\n"), 0o644); err != nil {
+			return nil, err
+		}
+	}
+	c.actx.OnProgress(agent.ProgressToolUse{ToolID: "write_file", ArgumentsJSON: `{}`})
+
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-interrupted:
+			return &agent.TurnResult{Outcome: agent.OutcomeInterrupted}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	text := fmt.Sprintf("Done with turn %d.", turn)
+	if a.marksFinal {
+		c.actx.OnProgress(agent.ProgressTextMessage{Text: text, Final: true})
+	}
+	if question != nil {
+		return &agent.TurnResult{Outcome: agent.OutcomeInputRequested, Text: question.Text, Question: question}, nil
+	}
+	return &agent.TurnResult{Outcome: agent.OutcomeReply, Text: text}, nil
+}
+
+func (c *chatConversation) Enqueue(msg agent.UserMessage) bool {
+	if !c.a.running.Load() {
+		return false
+	}
+	c.a.mu.Lock()
+	c.a.enqueued = append(c.a.enqueued, msg)
+	c.a.mu.Unlock()
+	return true
+}
+
+func (c *chatConversation) Interrupt() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.interrupt == nil {
+		return false
+	}
+	close(c.interrupt)
+	c.interrupt = nil
+	return true
+}
+
+func (c *chatConversation) ExportState() ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return []byte(fmt.Sprintf(`{"turns":%d}`, c.turns)), nil
+}
+
+// closeTrackingSandbox records whether the run closed its VM.
+type closeTrackingSandbox struct {
+	*testSandbox
+	closed atomic.Bool
+}
+
+func (s *closeTrackingSandbox) Close() {
+	s.closed.Store(true)
+	s.testSandbox.Close()
+}
+
+var _ = Describe("Interactive sessions", func() {
+	var (
+		ctx        context.Context
+		svc        *orchestrator.Service
+		sessionMgr session.Manager
+		chat       *chatAgent
+		forgeInst  *mockForge
+		tmpDir     string
+		bareDir    string
+		jobsDir    string
+		baseTip    string
+		kvarnYML   string
+		sandboxes  []*closeTrackingSandbox
+		sandboxMu  sync.Mutex
+		policy     orchestrator.DispatchPolicy
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		chat = &chatAgent{}
+		sandboxes = nil
+		kvarnYML = "version: 1\n"
+		policy = orchestrator.DispatchPolicy{}
+
+		var err error
+		tmpDir, err = os.MkdirTemp("", "interactive-test-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(os.RemoveAll, tmpDir)
+		jobsDir = filepath.Join(tmpDir, "jobs")
+		bareDir = filepath.Join(tmpDir, "repo.git")
+		gitIn(tmpDir, "init", "--bare", "-b", "main", bareDir)
+	})
+
+	// boot seeds the repository with the current kvarnYML and starts the
+	// service.
+	boot := func() {
+		GinkgoHelper()
+		seed := filepath.Join(tmpDir, "seed")
+		gitIn(tmpDir, "clone", bareDir, seed)
+		gitIn(seed, "config", "user.email", "test@test.com")
+		gitIn(seed, "config", "user.name", "Test")
+		Expect(os.WriteFile(filepath.Join(seed, "hello.txt"), []byte("hello\n"), 0o644)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(seed, "kvarn.yml"), []byte(kvarnYML), 0o644)).To(Succeed())
+		gitIn(seed, "add", "-A")
+		gitIn(seed, "commit", "-m", "initial")
+		gitIn(seed, "push", "origin", "main")
+		baseTip = gitIn(seed, "rev-parse", "HEAD")
+
+		factory := func(_ context.Context, opts sandbox.Opts) (orchestrator.Sandbox, error) {
+			wsDir, err := os.MkdirTemp("", "interactive-ws-*")
+			if err != nil {
+				return nil, err
+			}
+			cp := exec.Command("cp", "-a", opts.SourceDir+"/.", wsDir)
+			if out, err := cp.CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("copy source: %s: %w", out, err)
+			}
+			proxy := &localRunnerProxy{handler: runner.NewUnprivilegedHandler()}
+			resp, err := proxy.CreateSession(context.Background(), &v1.CreateSessionRequest{WorkingDir: wsDir})
+			if err != nil {
+				return nil, err
+			}
+			sb := &closeTrackingSandbox{testSandbox: newTestSandbox(proxy, resp.SessionId, wsDir)}
+			sandboxMu.Lock()
+			sandboxes = append(sandboxes, sb)
+			sandboxMu.Unlock()
+			return sb, nil
+		}
+
+		forgeInst = &mockForge{scmImpl: &gitscm.Git{}, pullRequests: map[string]*forge.PullRequestDetails{}}
+		sessionMgr = session.NewManager(session.NewMemStore())
+		svc = orchestrator.NewServiceWithOpts(orchestrator.ServiceOpts{
+			JobsDir:    jobsDir,
+			CreateOpts: vm.CreateOpts{},
+			ProjectStore: &memProjectStore{projects: map[string]*project.Project{
+				"test-project": {Name: "test-project", RepoURL: bareDir, DefaultBranch: "main", Forge: "test-forge"},
+			}},
+			CredentialStore: &memCredentialStore{creds: map[string]*credential.Credential{
+				"test-cred": {Name: "test-cred", Config: map[string]string{"token": "ghp_fake"}},
+			}},
+			ForgeConfigStore: &memForgeConfigStore{configs: map[string]*forgeconfig.ForgeConfig{
+				"test-forge": {Name: "test-forge", Type: "mock", BranchPrefix: "kvarn", Credential: "test-cred"},
+			}},
+			ForgeTypes:     map[string]forge.Forge{"mock": forgeInst},
+			SessionMgr:     sessionMgr,
+			Agent:          chat,
+			SandboxFactory: factory,
+			Dispatch:       policy,
+		})
+		DeferCleanup(func() {
+			c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			svc.Shutdown(c)
+		})
+	}
+
+	sessionOf := func(id string) *session.Session {
+		GinkgoHelper()
+		sess, err := sessionMgr.Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		return sess
+	}
+	stateOf := func(id string) func() session.State {
+		return func() session.State {
+			sess, err := sessionMgr.Get(ctx, id)
+			if err != nil {
+				return ""
+			}
+			return sess.State
+		}
+	}
+	settlesAs := func(id string, state session.State) {
+		GinkgoHelper()
+		Eventually(stateOf(id), "20s", "20ms").Should(Equal(state))
+	}
+	events := func(id string) []session.Event {
+		GinkgoHelper()
+		list, err := sessionMgr.ListEvents(ctx, id, 0, 10000)
+		Expect(err).NotTo(HaveOccurred())
+		out := make([]session.Event, len(list))
+		for i, we := range list {
+			out[i] = we.Event
+		}
+		return out
+	}
+	turnEnds := func(id string) []session.TurnEvent {
+		var out []session.TurnEvent
+		for _, e := range events(id) {
+			if t, ok := e.(session.TurnEvent); ok && t.Phase == session.TurnEnded {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	turnsEnded := func(id string) func() int {
+		return func() int { return len(turnEnds(id)) }
+	}
+	start := func() string {
+		GinkgoHelper()
+		resp, err := svc.StartJob(ctx, &v1.StartJobRequest{
+			Project: "test-project", Prompt: "add a greeting", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		return resp.SessionId
+	}
+	startIdle := func() string {
+		GinkgoHelper()
+		id := start()
+		settlesAs(id, session.StateAwaitingInput)
+		return id
+	}
+	send := func(id, text, key string) *v1.SendMessageResponse {
+		GinkgoHelper()
+		resp, err := svc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: id, Text: text, IdempotencyKey: key})
+		Expect(err).NotTo(HaveOccurred())
+		return resp
+	}
+	submit := func(id string) {
+		GinkgoHelper()
+		resp, err := svc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.PreviousState).To(Equal(string(session.StateAwaitingInput)))
+	}
+	liveSandbox := func() *closeTrackingSandbox {
+		sandboxMu.Lock()
+		defer sandboxMu.Unlock()
+		Expect(sandboxes).To(HaveLen(1))
+		return sandboxes[0]
+	}
+
+	Describe("starting", func() {
+		It("runs the prompt as the first turn and then waits for input", func() {
+			boot()
+			id := startIdle()
+
+			sess := sessionOf(id)
+			Expect(sess.Interactive).To(BeTrue())
+			Expect(sess.Mode).To(Equal("interactive"))
+			Expect(chat.received()).To(HaveLen(1))
+			Expect(chat.received()[0].Text).To(ContainSubstring("add a greeting"))
+
+			var started, ended []session.TurnEvent
+			var finals []string
+			var checkpoints []session.CheckpointEvent
+			for _, e := range events(id) {
+				switch e := e.(type) {
+				case session.TurnEvent:
+					if e.Phase == session.TurnStarted {
+						started = append(started, e)
+					} else {
+						ended = append(ended, e)
+					}
+				case session.AgentMessageEvent:
+					if e.Final && e.AgentID == "" {
+						finals = append(finals, e.Text)
+					}
+				case session.CheckpointEvent:
+					checkpoints = append(checkpoints, e)
+				}
+			}
+			Expect(started).To(HaveLen(1))
+			Expect(started[0].Turn).To(Equal(1))
+			Expect(ended).To(HaveLen(1))
+			Expect(ended[0].Outcome).To(Equal(session.TurnOutcomeReply))
+			Expect(finals).To(Equal([]string{"Done with turn 1."}))
+			Expect(checkpoints).To(HaveLen(1))
+			Expect(checkpoints[0].ChangedFiles).To(Equal(1))
+
+			info, err := sessionMgr.GetSuspendInfo(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.ClonePath).To(Equal(filepath.Join(jobsDir, "interactive", id)))
+			Expect(info.BaseCommit).To(Equal(baseTip))
+			Expect(info.CheckpointCommit).To(Equal(checkpoints[0].Commit))
+			Expect(gitIn(info.ClonePath, "rev-parse", info.CheckpointCommit+"^")).To(Equal(baseTip))
+
+			raw, err := sessionMgr.GetTranscript(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+			zr, err := gzip.NewReader(bytes.NewReader(raw))
+			Expect(err).NotTo(HaveOccurred())
+			state, err := io.ReadAll(zr)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(state)).To(Equal(`{"turns":1}`))
+
+			Expect(liveSandbox().closed.Load()).To(BeFalse(), "the VM stays up between turns")
+		})
+
+		It("does not report the reply twice when the agent marks it final", func() {
+			chat.marksFinal = true
+			boot()
+			id := startIdle()
+			finals := 0
+			for _, e := range events(id) {
+				if m, ok := e.(session.AgentMessageEvent); ok && m.Final {
+					finals++
+				}
+			}
+			Expect(finals).To(Equal(1))
+		})
+
+		It("refuses the interactive mode for a one-shot job", func() {
+			boot()
+			_, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "p", Mode: "interactive"})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
+			Expect(err.Error()).To(ContainSubstring("interactive"))
+		})
+
+		It("runs another mode as a session when asked to", func() {
+			boot()
+			resp, err := svc.StartJob(ctx, &v1.StartJobRequest{
+				Project: "test-project", Prompt: "fix it", Mode: "fix", Interactive: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(resp.SessionId, session.StateAwaitingInput)
+			Expect(sessionOf(resp.SessionId).Mode).To(Equal("fix"))
+		})
+	})
+
+	Describe("turns", func() {
+		It("starts a turn for a message sent while the session waits", func() {
+			boot()
+			id := startIdle()
+
+			resp := send(id, "now add a farewell", "")
+			Expect(resp.Queued).To(BeFalse())
+			Expect(resp.Duplicate).To(BeFalse())
+			Expect(resp.Sequence).To(BeNumerically(">", 0))
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			settlesAs(id, session.StateAwaitingInput)
+			Expect(chat.received()[1].Text).To(Equal("now add a farewell"))
+
+			var user []session.UserMessageEvent
+			for _, e := range events(id) {
+				if m, ok := e.(session.UserMessageEvent); ok {
+					user = append(user, m)
+				}
+			}
+			Expect(user).To(HaveLen(1))
+			Expect(user[0].Text).To(Equal("now add a farewell"))
+		})
+
+		It("gives a message sent during a turn to that turn", func() {
+			chat.hold = make(chan struct{})
+			boot()
+			id := start()
+			settlesAs(id, session.StateRunning)
+			Eventually(chat.running.Load).Should(BeTrue())
+
+			resp := send(id, "also handle errors", "")
+			Expect(resp.Queued).To(BeTrue())
+			Expect(chat.injected()).To(HaveLen(1))
+			Expect(chat.injected()[0].Text).To(Equal("also handle errors"))
+
+			close(chat.hold)
+			settlesAs(id, session.StateAwaitingInput)
+			Expect(chat.received()).To(HaveLen(1), "the message did not start a turn of its own")
+		})
+
+		It("records a question as input requested", func() {
+			chat.question = &agent.Question{Text: "Which language?", Choices: []string{"Go", "Rust"}}
+			boot()
+			id := startIdle()
+
+			var asked []session.InputRequestedEvent
+			for _, e := range events(id) {
+				if q, ok := e.(session.InputRequestedEvent); ok {
+					asked = append(asked, q)
+				}
+			}
+			Expect(asked).To(HaveLen(1))
+			Expect(asked[0].Turn).To(Equal(1))
+			Expect(asked[0].Question).To(Equal("Which language?"))
+			Expect(asked[0].Choices).To(Equal([]string{"Go", "Rust"}))
+			Expect(turnEnds(id)[0].Outcome).To(Equal(session.TurnOutcomeInputRequested))
+		})
+
+		It("interrupts a running turn and keeps the session", func() {
+			chat.hold = make(chan struct{})
+			boot()
+			id := start()
+			Eventually(chat.running.Load, "10s").Should(BeTrue())
+
+			resp, err := svc.InterruptSession(ctx, &v1.InterruptSessionRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.PreviousState).To(Equal(string(session.StateRunning)))
+			settlesAs(id, session.StateAwaitingInput)
+			Expect(turnEnds(id)[0].Outcome).To(Equal(session.TurnOutcomeInterrupted))
+
+			_, err = svc.InterruptSession(ctx, &v1.InterruptSessionRequest{SessionId: id})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+		})
+
+		It("records a message once for one idempotency key", func() {
+			boot()
+			id := startIdle()
+
+			first := send(id, "again", "msg-1")
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			settlesAs(id, session.StateAwaitingInput)
+			second := send(id, "again", "msg-1")
+			Expect(second.Duplicate).To(BeTrue())
+			Expect(second.Sequence).To(Equal(first.Sequence))
+			Consistently(func() int { return len(chat.received()) }, "300ms").Should(Equal(2))
+		})
+
+		It("puts files sent with a message into it and lists them", func() {
+			boot()
+			id := startIdle()
+			_, err := svc.SendMessage(ctx, &v1.SendMessageRequest{
+				SessionId: id, Text: "use this",
+				Attachments: []*v1.Attachment{{
+					Name: "notes.txt", Data: []byte("abc"),
+					Delivery: v1.AttachmentDelivery_ATTACHMENT_DELIVERY_PROMPT,
+				}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			msg := chat.received()[1]
+			Expect(msg.Text).To(ContainSubstring("use this"))
+			Expect(msg.Text).To(ContainSubstring("notes.txt"))
+			Expect(msg.Attachments).To(HaveLen(1))
+			Expect(msg.Attachments[0].Data).To(Equal([]byte("abc")))
+		})
+	})
+
+	Describe("the diff", func() {
+		It("is the work from the base commit to the newest checkpoint", func() {
+			boot()
+			id := startIdle()
+
+			resp, err := svc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.BaseCommit).To(Equal(baseTip))
+			Expect(resp.CheckpointCommit).NotTo(Equal(baseTip))
+			Expect(resp.ChangedPaths).To(ConsistOf("turn1.txt"))
+			Expect(resp.Diff).To(ContainSubstring("+++ b/turn1.txt"))
+			Expect(resp.Truncated).To(BeFalse())
+
+			short, err := svc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id, MaxBytes: 10})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(short.Truncated).To(BeTrue())
+			Expect(short.Diff).To(HaveLen(10))
+			Expect(short.ChangedPaths).To(ConsistOf("turn1.txt"))
+		})
+
+		It("leaves out a file a later turn changed back", func() {
+			chat.onTurn = func(dir string, msg agent.UserMessage) {
+				if strings.Contains(msg.Text, "revert") {
+					_ = os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o644)
+					return
+				}
+				_ = os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("changed\n"), 0o644)
+			}
+			boot()
+			id := startIdle()
+			send(id, "revert it", "")
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			settlesAs(id, session.StateAwaitingInput)
+
+			resp, err := svc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.ChangedPaths).To(BeEmpty())
+		})
+	})
+
+	Describe("submitting", func() {
+		branchCommits := func(branch string) []string {
+			GinkgoHelper()
+			out := gitIn(bareDir, "rev-list", "refs/heads/"+branch, "^"+baseTip)
+			if out == "" {
+				return nil
+			}
+			return strings.Split(out, "\n")
+		}
+		prBranch := func() string {
+			GinkgoHelper()
+			out := gitIn(bareDir, "for-each-ref", "--format=%(refname:short)", "refs/heads/kvarn")
+			Expect(out).NotTo(BeEmpty())
+			return strings.Split(out, "\n")[0]
+		}
+
+		It("opens a pull request with one commit and keeps the session open", func() {
+			boot()
+			id := startIdle()
+			send(id, "one more", "")
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			settlesAs(id, session.StateAwaitingInput)
+
+			submit(id)
+			Eventually(func() string { return sessionOf(id).PullRequestURL }, "20s").
+				Should(Equal("https://github.com/test/repo/pull/1"))
+			settlesAs(id, session.StateAwaitingInput)
+			Eventually(func() string { return sessionOf(id).Message }, "10s").Should(ContainSubstring("Submitted"))
+
+			branch := prBranch()
+			commits := branchCommits(branch)
+			Expect(commits).To(HaveLen(1), "the turns are squashed into one commit")
+			Expect(gitIn(bareDir, "rev-parse", commits[0]+"^")).To(Equal(baseTip))
+			Expect(gitIn(bareDir, "log", "-1", "--format=%s", commits[0])).To(Equal("Add the chat changes"))
+			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring("turn2.txt"))
+			Expect(forgeInst.prCalls).To(Equal(1))
+
+			Expect(liveSandbox().closed.Load()).To(BeFalse(), "the VM stays up after a submit")
+			info, err := sessionMgr.GetSuspendInfo(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.ClonePath).To(BeADirectory(), "the host clone survives the delivery")
+			Expect(gitIn(info.ClonePath, "rev-parse", "refs/kvarn/submitted")).To(Equal(commits[0]))
+		})
+
+		It("adds a follow-up commit on the next submit", func() {
+			boot()
+			id := startIdle()
+			submit(id)
+			Eventually(func() string { return sessionOf(id).Message }, "20s").Should(ContainSubstring("Submitted"))
+			settlesAs(id, session.StateAwaitingInput)
+
+			branch := prBranch()
+			first := branchCommits(branch)
+			Expect(first).To(HaveLen(1))
+			forgeInst.mu.Lock()
+			forgeInst.pullRequests["1"] = &forge.PullRequestDetails{
+				Ref: "1", State: "open", HeadBranch: branch, HeadSHA: first[0], BaseBranch: "main",
+				URL: "https://github.com/test/repo/pull/1",
+			}
+			forgeInst.mu.Unlock()
+
+			send(id, "second change", "")
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			settlesAs(id, session.StateAwaitingInput)
+			submit(id)
+			Eventually(func() []string { return branchCommits(branch) }, "20s").Should(HaveLen(2))
+			settlesAs(id, session.StateAwaitingInput)
+
+			commits := branchCommits(branch)
+			Expect(gitIn(bareDir, "rev-parse", commits[0]+"^")).To(Equal(first[0]))
+			Expect(forgeInst.prCalls).To(Equal(1), "no second pull request")
+			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring("turn2.txt"))
+		})
+
+		It("says so when there is nothing new to submit", func() {
+			boot()
+			id := startIdle()
+			submit(id)
+			Eventually(func() string { return sessionOf(id).Message }, "20s").Should(ContainSubstring("Submitted"))
+			settlesAs(id, session.StateAwaitingInput)
+			submit(id)
+			Eventually(func() string { return sessionOf(id).Message }, "10s").Should(Equal("Nothing new to submit"))
+			Expect(forgeInst.prCalls).To(Equal(1))
+		})
+
+		It("refuses a submit while a turn runs", func() {
+			chat.hold = make(chan struct{})
+			boot()
+			id := start()
+			Eventually(chat.running.Load, "10s").Should(BeTrue())
+			_, err := svc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+			close(chat.hold)
+		})
+
+		It("gives a validation failure back to the agent before it delivers", func() {
+			kvarnYML = "version: 1\nvalidation:\n  required:\n    - name: Fixed\n      run: test -f fixed.txt\n"
+			chat.onTurn = func(dir string, msg agent.UserMessage) {
+				if strings.Contains(msg.Text, "Required validation steps failed") {
+					_ = os.WriteFile(filepath.Join(dir, "fixed.txt"), []byte("ok\n"), 0o644)
+					return
+				}
+				_ = os.WriteFile(filepath.Join(dir, "work.txt"), []byte("work\n"), 0o644)
+			}
+			boot()
+			id := startIdle()
+			submit(id)
+			Eventually(func() string { return sessionOf(id).Message }, "20s").Should(ContainSubstring("Submitted"))
+			settlesAs(id, session.StateAwaitingInput)
+
+			Expect(turnEnds(id)).To(HaveLen(2), "the fix ran as a turn")
+			commits := branchCommits(prBranch())
+			Expect(commits).To(HaveLen(1))
+			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring("fixed.txt"))
+		})
+
+		It("reports a validation that still fails and does not deliver", func() {
+			kvarnYML = "version: 1\nvalidation:\n  required:\n    - name: Never\n      run: exit 1\n"
+			boot()
+			id := startIdle()
+			submit(id)
+			Eventually(func() string { return sessionOf(id).Message }, "20s").Should(ContainSubstring("required validation steps failed"))
+			settlesAs(id, session.StateAwaitingInput)
+			Expect(forgeInst.prCalls).To(BeZero())
+		})
+	})
+
+	Describe("closing", func() {
+		It("ends a session and removes its work", func() {
+			boot()
+			id := startIdle()
+			info, err := sessionMgr.GetSuspendInfo(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+
+			resp, err := svc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id, Reason: "done for today"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.PreviousState).To(Equal(string(session.StateAwaitingInput)))
+			settlesAs(id, session.StateCompleted)
+			Expect(sessionOf(id).Message).To(Equal("done for today"))
+			Eventually(liveSandbox().closed.Load).Should(BeTrue())
+			Expect(info.ClonePath).NotTo(BeAnExistingFile())
+			_, err = sessionMgr.GetSuspendInfo(ctx, id)
+			Expect(err).To(MatchError(session.ErrSuspendInfoNotFound))
+		})
+
+		It("cancels a session during a turn", func() {
+			chat.hold = make(chan struct{})
+			boot()
+			id := start()
+			Eventually(chat.running.Load, "10s").Should(BeTrue())
+
+			_, err := svc.CancelJob(ctx, &v1.CancelJobRequest{SessionId: id, Reason: "wrong repo"})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(id, session.StateCancelled)
+			Eventually(liveSandbox().closed.Load).Should(BeTrue())
+			Expect(filepath.Join(jobsDir, "interactive", id)).NotTo(BeAnExistingFile())
+		})
+
+		It("cancels a session that has no run on this orchestrator", func() {
+			boot()
+			sess, err := sessionMgr.Create(ctx, session.CreateParams{
+				ProjectName: "test-project", Prompt: "p", Mode: "interactive", Interactive: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sessionMgr.UpdateState(ctx, sess.ID, session.StateSuspended, "Suspended")).To(Succeed())
+			clone := filepath.Join(tmpDir, "orphan-clone")
+			snap := filepath.Join(tmpDir, "orphan-snapshot")
+			Expect(os.MkdirAll(clone, 0o700)).To(Succeed())
+			Expect(os.MkdirAll(snap, 0o700)).To(Succeed())
+			Expect(sessionMgr.SaveSuspendInfo(ctx, &session.SuspendInfo{
+				SessionID: sess.ID, ClonePath: clone, SnapshotDir: snap, BaseCommit: baseTip,
+			})).To(Succeed())
+
+			_, err = svc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: sess.ID, Text: "hi"})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+
+			resp, err := svc.CancelJob(ctx, &v1.CancelJobRequest{SessionId: sess.ID})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.PreviousState).To(Equal(string(session.StateSuspended)))
+			Expect(stateOf(sess.ID)()).To(Equal(session.StateCancelled))
+			Expect(clone).NotTo(BeAnExistingFile())
+			Expect(snap).NotTo(BeAnExistingFile())
+		})
+	})
+
+	Describe("capacity", func() {
+		It("does not hold a pipeline place while it waits for input", func() {
+			policy = orchestrator.DispatchPolicy{MaxDispatched: 1, Interval: 50 * time.Millisecond}
+			boot()
+			id := startIdle()
+
+			resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "batch work"})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(resp.SessionId, session.StateCompleted)
+			Expect(stateOf(id)()).To(Equal(session.StateAwaitingInput))
+		})
+	})
+})
