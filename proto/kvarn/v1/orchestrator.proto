@@ -411,6 +411,7 @@ message SessionUpdate {
     Turn turn = 27;
     SessionLifecycle lifecycle = 28;
     Checkpoint checkpoint = 29;
+    BudgetEvent budget = 30;
   }
 }
 
@@ -465,6 +466,12 @@ enum TurnOutcome {
   // The agent could not finish the turn because of an error. The session
   // survives, and the next message starts a new turn.
   TURN_OUTCOME_FAILED = 4;
+  // The turn reached a budget: the cap on one turn, or the session total. A
+  // BudgetEvent just before says which. The session survives. After the cap
+  // on one turn, the next message starts a turn with a fresh turn budget;
+  // after the session total, no turn starts until RaiseSessionBudget raises
+  // it.
+  TURN_OUTCOME_BUDGET_REACHED = 5;
 }
 
 // Turn brackets one turn of an interactive session: the agent's work from one
@@ -526,6 +533,44 @@ message Checkpoint {
   string commit = 2;
   // How many files differ from the session's base commit.
   int32 changed_files = 3;
+}
+
+enum BudgetEventKind {
+  BUDGET_EVENT_KIND_UNSPECIFIED = 0;
+  // The session total is spent. The running turn stops, and no turn starts
+  // until RaiseSessionBudget raises the total. SubmitSession still delivers
+  // the work that exists.
+  BUDGET_EVENT_KIND_REACHED = 1;
+  // A client set a new session total with RaiseSessionBudget.
+  BUDGET_EVENT_KIND_RAISED = 2;
+  // One turn reached the cap on a single turn and stopped. The next message
+  // starts a turn with a fresh turn budget.
+  BUDGET_EVENT_KIND_TURN_CAP_REACHED = 3;
+}
+
+// BudgetEvent reports a change in the budget of an interactive session. An
+// interactive session has a budget of its own, apart from the cost cap of a
+// job: a session total over all its turns, a cap on each turn, and a ceiling
+// up to which a client may raise the total.
+message BudgetEvent {
+  BudgetEventKind kind = 1;
+  // What the session has spent in all, in USD.
+  double spent_usd = 2;
+  // The session total in force after the event. For RAISED, the new total.
+  double limit_usd = 3;
+  // The session total before a raise. Set only for RAISED.
+  double previous_limit_usd = 4;
+  // The highest value RaiseSessionBudget accepts.
+  double ceiling_usd = 5;
+  // What the turn spent and the cap on one turn. Set only for
+  // TURN_CAP_REACHED.
+  double turn_spent_usd = 6;
+  double turn_limit_usd = 7;
+  // The turn the event happened in, or 0 for a raise between turns.
+  int32 turn = 8;
+  // The API key that raised the budget. Set only for RAISED, and empty when
+  // auth is disabled.
+  string raised_by_key_id = 9;
 }
 
 message StateChange {
@@ -1005,6 +1050,32 @@ message GetSessionDiffResponse {
   repeated string changed_paths = 5;
 }
 
+// RaiseSessionBudgetRequest sets the session total of an interactive session:
+// the most all its turns together may spend. A client uses it when the
+// session reports BUDGET_EVENT_KIND_REACHED, so the next message can start a
+// turn again. The new total applies to this session only, survives suspend
+// and restart, and is recorded as a BudgetEvent of kind RAISED.
+//
+// The request is refused with INVALID_ARGUMENT when max_usd is not a positive
+// amount, is above the session's ceiling, or is not above what the session
+// has spent. A value below the current total that passes these checks is
+// accepted, so a client can also lower the budget. The cap on one turn does
+// not change.
+message RaiseSessionBudgetRequest {
+  string session_id = 1;
+  // The new session total, in USD.
+  double max_usd = 2;
+}
+
+message RaiseSessionBudgetResponse {
+  // The session total now in force.
+  double max_usd = 1;
+  // The highest value this session's total may be raised to.
+  double ceiling_usd = 2;
+  // What the session has spent so far.
+  double spent_usd = 3;
+}
+
 // A preview environment is a long-lived VM pinned to a git ref, reachable over
 // HTTP at a stable hostname, booted on demand and stopped when it goes idle.
 // Unlike a job it has no end state: stopping one leaves the record and its
@@ -1172,6 +1243,7 @@ service OrchestratorService {
   rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
   rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
   rpc GetSessionDiff(GetSessionDiffRequest) returns (GetSessionDiffResponse);
+  rpc RaiseSessionBudget(RaiseSessionBudgetRequest) returns (RaiseSessionBudgetResponse);
   rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
   rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);
   rpc SetDrain(SetDrainRequest) returns (SetDrainResponse);

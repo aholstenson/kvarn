@@ -485,6 +485,8 @@ func interactiveEventToUpdate(e session.Event) *v1.SessionUpdate {
 				},
 			},
 		}
+	case session.BudgetEvent:
+		return budgetEventToUpdate(e)
 	default:
 		return nil
 	}
@@ -511,6 +513,8 @@ func turnOutcomeToProto(o session.TurnOutcome) v1.TurnOutcome {
 		return v1.TurnOutcome_TURN_OUTCOME_INTERRUPTED
 	case session.TurnOutcomeFailed:
 		return v1.TurnOutcome_TURN_OUTCOME_FAILED
+	case session.TurnOutcomeBudget:
+		return v1.TurnOutcome_TURN_OUTCOME_BUDGET_REACHED
 	default:
 		return v1.TurnOutcome_TURN_OUTCOME_UNSPECIFIED
 	}
