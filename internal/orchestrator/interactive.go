@@ -158,6 +158,9 @@ type interactiveRun struct {
 	// when it expires, or zero when it is not known.
 	proxyCA    []byte
 	caNotAfter time.Time
+	// caCycledFor is the CA expiry a suspend and resume was last asked for,
+	// so the same CA is not cycled for twice.
+	caCycledFor time.Time
 	// suspendPending is set while a suspend that the idle policy, a shutdown
 	// or capacity pressure asked for waits in the mailbox, so the policy does
 	// not ask twice.

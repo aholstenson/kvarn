@@ -137,6 +137,10 @@ func (s *Service) applyIdlePolicy(now time.Time) {
 		r.mu.Lock()
 		since, idle := r.waitsIdleLocked()
 		caNotAfter := r.caNotAfter
+		// A cycle that did not give the VM a later CA is not tried again
+		// for the same CA, so a provider that keeps the CA does not make
+		// the session cycle on every tick.
+		rotate := !caNotAfter.IsZero() && caNotAfter.Sub(now) < caRotateMargin && !caNotAfter.Equal(r.caCycledFor)
 		r.mu.Unlock()
 		if !idle {
 			continue
@@ -144,8 +148,11 @@ func (s *Service) applyIdlePolicy(now time.Time) {
 		switch {
 		case s.interactive.IdleSuspend > 0 && now.Sub(since) >= s.interactive.IdleSuspend:
 			r.requestSuspend(suspendReasonIdle)
-		case !caNotAfter.IsZero() && caNotAfter.Sub(now) < caRotateMargin:
+		case rotate:
 			r.log.Info("the VM's proxy CA nears its end; suspending and resuming the session", "not_after", caNotAfter)
+			r.mu.Lock()
+			r.caCycledFor = caNotAfter
+			r.mu.Unlock()
 			if r.requestSuspend(suspendReasonCertificate) != nil {
 				_ = r.push(runCommand{kind: commandResume, reason: suspendReasonCertificate})
 			}

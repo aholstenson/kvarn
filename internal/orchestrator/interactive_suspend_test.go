@@ -22,6 +22,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/config/credential"
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
 	"github.com/aholstenson/kvarn/internal/config/project"
+	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 	"github.com/aholstenson/kvarn/internal/forge"
 	"github.com/aholstenson/kvarn/internal/orchestrator"
 	"github.com/aholstenson/kvarn/internal/orchestrator/scheduler"
@@ -122,6 +123,8 @@ func (p *snapProvider) counts() (int, int) {
 type snapSandbox struct {
 	*testSandbox
 	id string
+	// ca is the proxy CA the VM reports.
+	ca []byte
 
 	mu           sync.Mutex
 	gone         bool
@@ -138,7 +141,7 @@ func (s *snapSandbox) VM() *vm.VM {
 	if s.gone {
 		return nil
 	}
-	return &vm.VM{ID: s.id}
+	return &vm.VM{ID: s.id, ProxyCAPEM: s.ca}
 }
 
 func (s *snapSandbox) PrepareSuspend(context.Context) (*sandbox.ResumeState, error) {
@@ -252,6 +255,9 @@ type suspendEnv struct {
 	agent                    *restoringAgent
 	forgeInst                *mockForge
 
+	// caPEM is the proxy CA every new VM reports.
+	caPEM []byte
+
 	mu         sync.Mutex
 	sandboxes  []*snapSandbox
 	reattached int
@@ -291,7 +297,7 @@ func (e *suspendEnv) newSandbox(id, wsDir string) (*snapSandbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	sb := &snapSandbox{testSandbox: newTestSandbox(proxy, resp.SessionId, wsDir), id: id}
+	sb := &snapSandbox{testSandbox: newTestSandbox(proxy, resp.SessionId, wsDir), id: id, ca: e.caPEM}
 	e.mu.Lock()
 	e.sandboxes = append(e.sandboxes, sb)
 	e.mu.Unlock()
@@ -750,6 +756,23 @@ var _ = Describe("Suspending and resuming interactive sessions", func() {
 		events := lifecycle(first)
 		Expect(events).To(HaveLen(1))
 		Expect(events[0].Reason).To(Equal("pressure"))
+	})
+
+	It("cycles a session whose VM's proxy CA nears its end", func() {
+		ca, err := egressproxy.GenerateCA()
+		Expect(err).NotTo(HaveOccurred())
+		env.caPEM = ca.CertPEM()
+		DeferCleanup(orchestrator.SetCARotateMarginForTest(48 * time.Hour))
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+
+		Eventually(func() int { return len(lifecycle(id)) }, "10s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+		events := lifecycle(id)
+		Expect(events[0].Reason).To(Equal("certificate"))
+		Expect(events[1].Reason).To(Equal("certificate"))
+		Consistently(func() int { return len(lifecycle(id)) }, "500ms").Should(Equal(2),
+			"a resume that kept the CA is not cycled again")
 	})
 
 	It("refuses a message to a session that is closing", func() {

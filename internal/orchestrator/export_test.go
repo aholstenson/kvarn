@@ -40,3 +40,11 @@ func (s *Service) SweepSnapshotsForTest() {
 func (s *Service) SnapshotDirForTest(sessionID string) string {
 	return s.snapshotDir(sessionID)
 }
+
+// SetCARotateMarginForTest replaces how close to its end a VM's proxy CA may
+// come before the session is cycled.
+func SetCARotateMarginForTest(d time.Duration) func() {
+	prev := caRotateMargin
+	caRotateMargin = d
+	return func() { caRotateMargin = prev }
+}
