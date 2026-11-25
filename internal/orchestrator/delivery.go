@@ -218,8 +218,10 @@ type deliveryExtras struct {
 	// reach a final state or the delivery is handed off. The run uses it for
 	// its final cost record, which has to include what the revision spent.
 	settle func()
-	// jobCtx is the run's own context. A cancel that reaches the run before
-	// the worker owns the delivery lands there, so the worker carries it over.
+	// jobCtx is the run's own context. A cancel that reaches a job's run
+	// before the worker owns the delivery lands there, so the worker carries
+	// it over. The worker ignores it for an interactive session, whose
+	// delivery no close stops.
 	jobCtx context.Context
 }
 

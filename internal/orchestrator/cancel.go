@@ -106,7 +106,7 @@ func (s *Service) cancelSession(ctx context.Context, sess *session.Session, caus
 			"session %s has already finished (%s)", sess.ID, sess.State)
 	}
 	if sess.Interactive {
-		return s.closeInteractive(ctx, sess, cause, session.StateCancelled, true)
+		return s.closeInteractive(ctx, sess, cause, session.StateCancelled)
 	}
 
 	// A delivery outlives its run, so it is asked first: between the run

@@ -188,8 +188,9 @@ func (w *deliveryWorker) start(plan *deliveryPlan, cloneDir string, extras *deli
 	// Until this returns, the run is still registered, so a cancel can still
 	// reach the run's context instead of the worker. Only a cancel is carried
 	// over: a cost-cap trip on the run must not stop the delivery of work that
-	// is already paid for.
-	if extras != nil && extras.jobCtx != nil {
+	// is already paid for. An interactive session carries over nothing,
+	// because closing it never stops a delivery of work the user submitted.
+	if extras != nil && extras.jobCtx != nil && !plan.Interactive {
 		forward := func() {
 			if cause := context.Cause(extras.jobCtx); errors.Is(cause, errJobCancelled) {
 				od.cancel(cause)
@@ -222,10 +223,10 @@ func (w *deliveryWorker) start(plan *deliveryPlan, cloneDir string, extras *deli
 // registers every one of them before it returns, so a cancel that arrives
 // right after startup finds the delivery it is meant for.
 //
-// A delivery of a finished session is dropped, with one exception: an
-// interactive session the user ended. Ending a session leaves its delivery to
-// finish, because the delivery carries work the user submitted, and a restart
-// must not change that.
+// A delivery of a finished job is dropped. A delivery of an interactive
+// session is kept whatever state the session is in: ending or cancelling a
+// session leaves its delivery to finish, because the delivery carries work
+// the user submitted, and a restart must not change that.
 //
 // A plan that cannot be read fails a job, whose delivery is its last step.
 // An interactive session lives on after a submit, so for one the plan is
@@ -265,7 +266,7 @@ func (w *deliveryWorker) resume() {
 			}
 			continue
 		}
-		if sess.State.IsTerminal() && !(plan.Interactive && sess.State == session.StateCompleted) {
+		if sess.State.IsTerminal() && !plan.Interactive {
 			w.drop(d.SessionID)
 			continue
 		}

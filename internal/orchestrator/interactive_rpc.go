@@ -325,7 +325,7 @@ func (s *Service) EndSession(ctx context.Context, req *v1.EndSessionRequest) (*v
 		return nil, connect.Errorf(connect.CodeFailedPrecondition,
 			"session %s has already finished (%s)", sess.ID, sess.State)
 	}
-	if err := s.closeInteractive(ctx, sess, endCause(req.Reason), session.StateCompleted, false); err != nil {
+	if err := s.closeInteractive(ctx, sess, endCause(req.Reason), session.StateCompleted); err != nil {
 		return nil, err
 	}
 	return &v1.EndSessionResponse{PreviousState: string(sess.State)}, nil
@@ -334,13 +334,14 @@ func (s *Service) EndSession(ctx context.Context, req *v1.EndSessionRequest) (*v
 // closeInteractive closes an interactive session wherever it is: in the
 // backlog, live on this orchestrator, or without a run here (suspended, or
 // left by a process that is gone). cause is errSessionEnded or
-// errJobCancelled, and final the state it is recorded as. cancelDelivery
-// also stops a delivery under way.
-func (s *Service) closeInteractive(ctx context.Context, sess *session.Session, cause error, final session.State, cancelDelivery bool) error {
+// errJobCancelled, and final the state it is recorded as.
+//
+// A delivery under way is never stopped here, whichever the cause: it
+// carries work the user submitted, and closing the session only stops the
+// work that is not submitted yet. The delivery worker finishes it, also
+// after a restart.
+func (s *Service) closeInteractive(ctx context.Context, sess *session.Session, cause error, final session.State) error {
 	log := reqid.LoggerFrom(ctx).With("session_id", sess.ID, "project", sess.ProjectName)
-	if cancelDelivery && s.deliveries.cancel(sess.ID, cause) {
-		log.Info("delivery cancelled")
-	}
 	message := cause.Error()
 	if final == session.StateCompleted {
 		message = endMessage(cause)
