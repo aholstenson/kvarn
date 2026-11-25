@@ -1340,19 +1340,14 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 					Expect(evs[0].Kind).To(Equal("state_change"))
 				})
 
-				It("leaves pending, suspended, terminal and delivering interactive sessions alone", func() {
+				It("leaves pending, suspended and terminal interactive sessions alone", func() {
 					for _, s := range []*session.Session{
 						interactive("chat-pending", session.StatePending),
 						interactive("chat-suspended", session.StateSuspended),
 						interactive("chat-closed", session.StateCompleted),
-						interactive("chat-delivering", session.StateSubmitting),
 					} {
 						Expect(store.CreateSession(ctx, s)).To(Succeed())
 					}
-					Expect(store.SaveDelivery(ctx, &session.Delivery{
-						SessionID: "chat-delivering", Plan: []byte(`{}`),
-						NextAttemptAt: base, Deadline: base.Add(time.Hour),
-					})).To(Succeed())
 
 					res, err := store.ReconcileStartup(ctx, opts)
 					Expect(err).NotTo(HaveOccurred())
@@ -1360,11 +1355,31 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 					Expect(res.Requeued).To(BeEmpty())
 					Expect(res.Failed).To(BeEmpty())
 
-					for _, id := range []string{"chat-pending", "chat-suspended", "chat-closed", "chat-delivering"} {
+					for _, id := range []string{"chat-pending", "chat-suspended", "chat-closed"} {
 						evs, err := store.ListEvents(ctx, id, 0, 0)
 						Expect(err).NotTo(HaveOccurred())
 						Expect(evs).To(BeEmpty(), id)
 					}
+				})
+
+				It("suspends an interactive session that has a delivery and keeps the delivery", func() {
+					Expect(store.CreateSession(ctx, interactive("chat-delivering", session.StateAwaitingInput))).To(Succeed())
+					Expect(store.SaveDelivery(ctx, &session.Delivery{
+						SessionID: "chat-delivering", Plan: []byte(`{}`),
+						NextAttemptAt: base, Deadline: base.Add(time.Hour),
+					})).To(Succeed())
+
+					res, err := store.ReconcileStartup(ctx, opts)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(res.Suspended).To(Equal([]string{"chat-delivering"}))
+
+					got, err := store.GetSession(ctx, "chat-delivering")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.State).To(Equal(session.StateSuspended))
+					list, err := store.ListDeliveries(ctx)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(list).To(HaveLen(1))
+					Expect(list[0].SessionID).To(Equal("chat-delivering"))
 				})
 			})
 

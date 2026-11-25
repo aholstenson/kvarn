@@ -637,9 +637,13 @@ func (s *Store) ReconcileStartup(ctx context.Context, opts session.ReconcileOpts
 		// the backlog this reconciliation feeds, and touching them would charge
 		// an attempt for a restart they sat out.
 		placeholders, stateArgs := terminalStates()
-		// Sessions with a delivery are excluded too: the run is over, but the
-		// delivery resumes from its stored plan, and failing the session here
-		// would abandon output that is still on its way to the forge.
+		// One-shot sessions with a delivery are excluded too: the run is over,
+		// but the delivery resumes from its stored plan, and failing the
+		// session here would abandon output that is still on its way to the
+		// forge. An interactive session is suspended even with a delivery:
+		// the delivery works on its own copy of the clone and does not end
+		// the session, so the session needs a state a later resume can start
+		// from.
 		//
 		// A suspended interactive session is already where reconciliation
 		// would put it, so it is left alone rather than suspended again.
@@ -648,7 +652,7 @@ func (s *Store) ReconcileStartup(ctx context.Context, opts session.ReconcileOpts
 			`SELECT `+sessionColumns+` FROM sessions
 			  WHERE state NOT IN (`+placeholders+`, ?)
 			    AND NOT (interactive = 1 AND state = ?)
-			    AND id NOT IN (SELECT session_id FROM deliveries)
+			    AND (interactive = 1 OR id NOT IN (SELECT session_id FROM deliveries))
 			  ORDER BY id`,
 			stateArgs...)
 		if err != nil {

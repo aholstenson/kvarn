@@ -547,8 +547,10 @@ func (m *memStore) ReconcileStartup(_ context.Context, opts ReconcileOpts) (Reco
 		if row.Interactive && state == StateSuspended {
 			continue
 		}
-		// A session with a delivery resumes its delivery instead.
-		if _, ok := m.deliveries[id]; ok {
+		// A one-shot session with a delivery resumes its delivery instead. An
+		// interactive one is suspended all the same: its delivery does not
+		// end it.
+		if _, ok := m.deliveries[id]; ok && !row.Interactive {
 			continue
 		}
 		sess, err := RowToSession(row)
