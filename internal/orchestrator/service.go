@@ -2464,6 +2464,8 @@ func sessionEventToUpdate(we session.WatchEvent) *v1.SessionUpdate {
 				},
 			},
 		}
+	case session.BootTimingEvent:
+		update = bootTimingToUpdate(e)
 	default:
 		update = interactiveEventToUpdate(we.Event)
 	}
