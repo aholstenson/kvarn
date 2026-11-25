@@ -875,6 +875,68 @@ func (s *Store) DeleteDelivery(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+// SaveAbandonedBranch inserts or replaces the record for b.Project and
+// b.Branch. b.AbandonedAt is set to the stored value.
+func (s *Store) SaveAbandonedBranch(ctx context.Context, b *session.AbandonedBranch) error {
+	at := b.AbandonedAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	micros := session.ToMicros(at)
+	err := retryBusy(func() error {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO abandoned_branches (project, branch, session_id, commit_sha, abandoned_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (project, branch) DO UPDATE SET
+			   session_id = excluded.session_id,
+			   commit_sha = excluded.commit_sha,
+			   abandoned_at = excluded.abandoned_at`,
+			b.Project, b.Branch, b.SessionID, b.Commit, micros)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("save abandoned branch: %w", err)
+	}
+	b.AbandonedAt = session.FromMicros(micros)
+	return nil
+}
+
+func (s *Store) ListAbandonedBranches(ctx context.Context, cutoff time.Time) ([]*session.AbandonedBranch, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT project, branch, session_id, commit_sha, abandoned_at
+		   FROM abandoned_branches WHERE abandoned_at < ?
+		  ORDER BY abandoned_at ASC, project ASC, branch ASC`, session.ToMicros(cutoff))
+	if err != nil {
+		return nil, fmt.Errorf("list abandoned branches: %w", err)
+	}
+	defer rows.Close()
+	var out []*session.AbandonedBranch
+	for rows.Next() {
+		var (
+			b  session.AbandonedBranch
+			at int64
+		)
+		if err := rows.Scan(&b.Project, &b.Branch, &b.SessionID, &b.Commit, &at); err != nil {
+			return nil, fmt.Errorf("scan abandoned branch: %w", err)
+		}
+		b.AbandonedAt = session.FromMicros(at)
+		out = append(out, &b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteAbandonedBranch(ctx context.Context, project, branch string) error {
+	err := retryBusy(func() error {
+		_, err := s.db.ExecContext(ctx,
+			`DELETE FROM abandoned_branches WHERE project = ? AND branch = ?`, project, branch)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("delete abandoned branch: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) PruneTerminalBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	var n int64
 	placeholders, args := terminalStates()

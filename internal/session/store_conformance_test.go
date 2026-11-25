@@ -1200,6 +1200,98 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 			})
 		})
 
+		Describe("abandoned branches", func() {
+			branch := func(project, name string, at time.Time) *session.AbandonedBranch {
+				return &session.AbandonedBranch{
+					Project:     project,
+					Branch:      name,
+					SessionID:   "s-" + name,
+					Commit:      "c0ffee" + name,
+					AbandonedAt: at,
+				}
+			}
+
+			It("round-trips every field", func() {
+				b := branch("p", "kvarn/a", base)
+				Expect(store.SaveAbandonedBranch(ctx, b)).To(Succeed())
+
+				list, err := store.ListAbandonedBranches(ctx, base.Add(time.Second))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list).To(HaveLen(1))
+				Expect(*list[0]).To(Equal(*b))
+			})
+
+			It("sets AbandonedAt to now when the caller leaves it zero", func() {
+				before := time.Now().Add(-time.Second)
+				b := branch("p", "kvarn/a", time.Time{})
+				Expect(store.SaveAbandonedBranch(ctx, b)).To(Succeed())
+				Expect(b.AbandonedAt).To(BeTemporally(">", before))
+
+				list, err := store.ListAbandonedBranches(ctx, time.Now().Add(time.Second))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list).To(HaveLen(1))
+				Expect(list[0].AbandonedAt.Equal(b.AbandonedAt)).To(BeTrue())
+			})
+
+			It("lists only the records abandoned before the cutoff, oldest first", func() {
+				Expect(store.SaveAbandonedBranch(ctx, branch("p", "kvarn/new", base))).To(Succeed())
+				Expect(store.SaveAbandonedBranch(ctx, branch("p", "kvarn/older", base.Add(-2*time.Hour)))).To(Succeed())
+				Expect(store.SaveAbandonedBranch(ctx, branch("q", "kvarn/old", base.Add(-time.Hour)))).To(Succeed())
+
+				list, err := store.ListAbandonedBranches(ctx, base)
+				Expect(err).NotTo(HaveOccurred())
+				names := make([]string, len(list))
+				for i, b := range list {
+					names[i] = b.Project + ":" + b.Branch
+				}
+				Expect(names).To(Equal([]string{"p:kvarn/older", "q:kvarn/old"}))
+			})
+
+			It("replaces the record for the same project and branch", func() {
+				Expect(store.SaveAbandonedBranch(ctx, branch("p", "kvarn/a", base.Add(-time.Hour)))).To(Succeed())
+				again := branch("p", "kvarn/a", base)
+				again.SessionID, again.Commit = "s2", "beef"
+				Expect(store.SaveAbandonedBranch(ctx, again)).To(Succeed())
+				// The same branch name in another project is another record.
+				Expect(store.SaveAbandonedBranch(ctx, branch("q", "kvarn/a", base))).To(Succeed())
+
+				list, err := store.ListAbandonedBranches(ctx, base.Add(time.Second))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list).To(HaveLen(2))
+				Expect(*list[0]).To(Equal(*again))
+				Expect(list[1].Project).To(Equal("q"))
+			})
+
+			It("deletes one record and accepts a delete of one that does not exist", func() {
+				Expect(store.SaveAbandonedBranch(ctx, branch("p", "kvarn/a", base))).To(Succeed())
+				Expect(store.SaveAbandonedBranch(ctx, branch("p", "kvarn/b", base))).To(Succeed())
+
+				Expect(store.DeleteAbandonedBranch(ctx, "p", "kvarn/a")).To(Succeed())
+				Expect(store.DeleteAbandonedBranch(ctx, "p", "kvarn/a")).To(Succeed())
+
+				list, err := store.ListAbandonedBranches(ctx, base.Add(time.Second))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list).To(HaveLen(1))
+				Expect(list[0].Branch).To(Equal("kvarn/b"))
+			})
+
+			It("keeps the record when its session is pruned", func() {
+				Expect(store.CreateSession(ctx, makeSession("gone", "p", session.StateFailed, base.Add(-48*time.Hour)))).To(Succeed())
+				b := branch("p", "kvarn/a", base.Add(-48*time.Hour))
+				b.SessionID = "gone"
+				Expect(store.SaveAbandonedBranch(ctx, b)).To(Succeed())
+
+				n, err := store.PruneTerminalBefore(ctx, base.Add(-24*time.Hour))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(n).To(Equal(1))
+
+				list, err := store.ListAbandonedBranches(ctx, base)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list).To(HaveLen(1))
+				Expect(list[0].SessionID).To(Equal("gone"))
+			})
+		})
+
 		Describe("interactive sessions", func() {
 			interactive := func(id string, state session.State) *session.Session {
 				s := makeSession(id, "p", state, base)

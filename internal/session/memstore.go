@@ -36,7 +36,13 @@ type memStore struct {
 	// user messages carried, so pruning keeps that content while the session
 	// exists.
 	messageBlobs map[string][]string
+	// abandoned holds the abandoned branch records by project and branch.
+	// Pruning a session leaves them, as the SQLite store does.
+	abandoned map[abandonedKey]AbandonedBranch
 }
+
+// abandonedKey identifies an abandoned branch record.
+type abandonedKey struct{ project, branch string }
 
 // newMemStore creates an empty in-memory store.
 func newMemStore() *memStore {
@@ -49,6 +55,7 @@ func newMemStore() *memStore {
 		suspend:      make(map[string]SuspendInfo),
 		messageKeys:  make(map[string]map[string]int64),
 		messageBlobs: make(map[string][]string),
+		abandoned:    make(map[abandonedKey]AbandonedBranch),
 	}
 }
 
@@ -710,6 +717,51 @@ func (m *memStore) DeleteDelivery(_ context.Context, sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.deliveries, sessionID)
+	return nil
+}
+
+func (m *memStore) SaveAbandonedBranch(_ context.Context, b *AbandonedBranch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at := microsUTC(b.AbandonedAt)
+	if b.AbandonedAt.IsZero() {
+		at = microsUTC(time.Now())
+	}
+	stored := *b
+	stored.AbandonedAt = at
+	m.abandoned[abandonedKey{b.Project, b.Branch}] = stored
+	b.AbandonedAt = at
+	return nil
+}
+
+func (m *memStore) ListAbandonedBranches(_ context.Context, cutoff time.Time) ([]*AbandonedBranch, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	limit := ToMicros(cutoff)
+	var out []*AbandonedBranch
+	for _, b := range m.abandoned {
+		if ToMicros(b.AbandonedAt) >= limit {
+			continue
+		}
+		cp := b
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].AbandonedAt.Equal(out[j].AbandonedAt) {
+			return out[i].AbandonedAt.Before(out[j].AbandonedAt)
+		}
+		if out[i].Project != out[j].Project {
+			return out[i].Project < out[j].Project
+		}
+		return out[i].Branch < out[j].Branch
+	})
+	return out, nil
+}
+
+func (m *memStore) DeleteAbandonedBranch(_ context.Context, project, branch string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.abandoned, abandonedKey{project, branch})
 	return nil
 }
 

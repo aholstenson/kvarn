@@ -296,8 +296,21 @@ type Store interface {
 	// returns an error when the session does not exist.
 	SetBudget(ctx context.Context, id string, maxUSD float64) error
 
+	// SaveAbandonedBranch records a branch a delivery left on the forge
+	// without a pull request. A record for the same project and branch is
+	// replaced. A zero AbandonedAt is set to now. The session need not exist.
+	SaveAbandonedBranch(ctx context.Context, b *AbandonedBranch) error
+	// ListAbandonedBranches returns the records abandoned before cutoff,
+	// oldest first.
+	ListAbandonedBranches(ctx context.Context, cutoff time.Time) ([]*AbandonedBranch, error)
+	// DeleteAbandonedBranch removes the record for a project and branch.
+	// Removing one that does not exist is not an error.
+	DeleteAbandonedBranch(ctx context.Context, project, branch string) error
+
 	// PruneTerminalBefore deletes terminal sessions whose created_at is before
 	// cutoff; their events, transcript, SuspendInfo and message keys cascade.
+	// Abandoned branch records stay, because their branches stay on the
+	// forge.
 	// Attachment content that no remaining session or message refers to is
 	// deleted with them. Returns the number of sessions removed.
 	PruneTerminalBefore(ctx context.Context, cutoff time.Time) (int, error)

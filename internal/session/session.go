@@ -899,6 +899,15 @@ type Manager interface {
 	// total is stored before the event, so a reader that sees the event also
 	// sees the total.
 	RaiseBudget(ctx context.Context, id string, raise BudgetRaise) error
+
+	// SaveAbandonedBranch records a branch a delivery left on the forge
+	// without a pull request. See Store.SaveAbandonedBranch.
+	SaveAbandonedBranch(ctx context.Context, b *AbandonedBranch) error
+	// ListAbandonedBranches returns the records abandoned before cutoff,
+	// oldest first.
+	ListAbandonedBranches(ctx context.Context, cutoff time.Time) ([]*AbandonedBranch, error)
+	// DeleteAbandonedBranch removes the record, if there is one.
+	DeleteAbandonedBranch(ctx context.Context, project, branch string) error
 }
 
 // UserMessage is a message a user sends to an interactive session.

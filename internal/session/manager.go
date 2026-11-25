@@ -312,6 +312,18 @@ func (m *manager) DeleteSuspendInfo(ctx context.Context, id string) error {
 	return m.store.DeleteSuspendInfo(ctx, id)
 }
 
+func (m *manager) SaveAbandonedBranch(ctx context.Context, b *AbandonedBranch) error {
+	return m.store.SaveAbandonedBranch(ctx, b)
+}
+
+func (m *manager) ListAbandonedBranches(ctx context.Context, cutoff time.Time) ([]*AbandonedBranch, error) {
+	return m.store.ListAbandonedBranches(ctx, cutoff)
+}
+
+func (m *manager) DeleteAbandonedBranch(ctx context.Context, project, branch string) error {
+	return m.store.DeleteAbandonedBranch(ctx, project, branch)
+}
+
 func (m *manager) List(ctx context.Context, filter SessionFilter) ([]*Session, error) {
 	return m.store.ListSessions(ctx, filter)
 }
