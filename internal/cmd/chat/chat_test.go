@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -35,9 +37,12 @@ type fakeOrchestrator struct {
 	// sendFailures is how many SendMessage calls fail as unavailable before
 	// one succeeds.
 	sendFailures int
-	watchScripts []func(kvarnv1connect.OrchestratorServiceWatchSessionServerStream) error
-	diff         *v1.GetSessionDiffResponse
-	budgets      []float64
+	// sendRejections is how many SendMessage calls fail with an error that
+	// a retry cannot fix.
+	sendRejections int
+	watchScripts   []func(kvarnv1connect.OrchestratorServiceWatchSessionServerStream) error
+	diff           *v1.GetSessionDiffResponse
+	budgets        []float64
 
 	events chan *v1.SessionUpdate
 }
@@ -111,6 +116,10 @@ func (f *fakeOrchestrator) SendMessage(_ context.Context, req *v1.SendMessageReq
 	if f.sendFailures > 0 {
 		f.sendFailures--
 		return nil, connect.NewError(connect.CodeUnavailable, "unavailable")
+	}
+	if f.sendRejections > 0 {
+		f.sendRejections--
+		return nil, connect.NewError(connect.CodeInvalidArgument, "rejected")
 	}
 	return &v1.SendMessageResponse{Sequence: int64(len(f.sends)), Queued: f.state == "running"}, nil
 }
@@ -229,6 +238,13 @@ func update(seq int64, ev any) *v1.SessionUpdate {
 		Fail("unknown event type")
 	}
 	return u
+}
+
+// writeFile writes a file into a new temporary directory and returns its path.
+func writeFile(name, content string) string {
+	p := filepath.Join(GinkgoT().TempDir(), name)
+	Expect(os.WriteFile(p, []byte(content), 0o644)).To(Succeed())
+	return p
 }
 
 func turnStarted(n int32) *v1.Turn {
@@ -533,6 +549,367 @@ var _ = Describe("kvarn chat", func() {
 			cmd := &SendCmd{connectFlags: connectFlags{Addr: addr}, SessionID: "s1", Text: "hi", IdempotencyKey: "k-1"}
 			Expect(cmd.run(ctx, strings.NewReader(""), gbytes.NewBuffer())).To(Succeed())
 			Expect(fake.sent()[0].IdempotencyKey).To(Equal("k-1"))
+		})
+	})
+	Describe("composing a message", func() {
+		feed := func(c *composer, lines ...string) []composed {
+			var out []composed
+			for _, l := range lines {
+				if msg, done := c.add(l); done {
+					out = append(out, msg)
+				}
+			}
+			return out
+		}
+
+		It("joins lines that end in a backslash", func() {
+			var c composer
+			msgs := feed(&c, `first \`, `second\`, "third")
+			Expect(msgs).To(Equal([]composed{{text: "first \nsecond\nthird", multi: true}}))
+			Expect(c.active()).To(BeFalse())
+		})
+
+		It("sends the lines between two fences as they are", func() {
+			var c composer
+			msgs := feed(&c, `  """ `, "/submit", `ends in \`, "", "  indented", `"""`)
+			Expect(msgs).To(Equal([]composed{{text: "/submit\nends in \\\n\n  indented", multi: true, block: true}}))
+		})
+
+		It("takes a line with other text next to the quotes as text", func() {
+			var c composer
+			Expect(feed(&c, `"""quoted"""`)).To(Equal([]composed{{text: `"""quoted"""`}}))
+		})
+
+		It("shows a prompt that says which form is open", func() {
+			var c composer
+			c.add(`"""`)
+			Expect(c.prompt()).To(Equal(`"""> `))
+			c.reset()
+			c.add(`a \`)
+			Expect(c.prompt()).To(Equal("...> "))
+		})
+	})
+
+	Describe("splitting the arguments of /attach", func() {
+		It("reads quotes and backslashes the way a shell does", func() {
+			Expect(splitArgs(`a.txt  "my file.png" 'it''s' prompt=x\ y.pdf`)).To(Equal([]string{"a.txt", "my file.png", "its", "prompt=x y.pdf"}))
+			Expect(splitArgs("")).To(BeEmpty())
+		})
+
+		It("refuses an open quote", func() {
+			_, err := splitArgs(`"no end`)
+			Expect(err).To(MatchError(ContainSubstring("not closed")))
+		})
+	})
+
+	Describe("multi-line messages in the chat view", func() {
+		BeforeEach(func() {
+			fake = newFake("awaiting_input")
+			addr = fake.serve()
+		})
+
+		It("sends a message continued with backslashes as one message", func() {
+			s := attach(true)
+			Eventually(s.output).Should(ContainSubstring("[waiting] you> "))
+			s.lines <- `fix the bug \`
+			Eventually(s.output).Should(ContainSubstring("...> "))
+			s.lines <- "and add a test"
+			Eventually(fake.sent).Should(HaveLen(1))
+			Expect(fake.sent()[0].Text).To(Equal("fix the bug \nand add a test"))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("sends a block as written, with slash lines as text", func() {
+			s := attach(true)
+			Eventually(s.output).Should(ContainSubstring("[waiting] you> "))
+			s.lines <- `"""`
+			Eventually(s.output).Should(ContainSubstring(`"""> `))
+			for _, l := range []string{"Here is the log:", "/submit", "  2", `"""`} {
+				s.lines <- l
+			}
+			Eventually(fake.sent).Should(HaveLen(1))
+			Expect(fake.sent()[0].Text).To(Equal("Here is the log:\n/submit\n  2"))
+			Expect(fake.recorded()).To(BeEmpty(), "a slash line in a block is not a command")
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("keeps the // escape on the first line of a continued message", func() {
+			s := attach(false)
+			s.lines <- `//etc/hosts \`
+			s.lines <- "is wrong"
+			Eventually(fake.sent).Should(HaveLen(1))
+			Expect(fake.sent()[0].Text).To(Equal("/etc/hosts \nis wrong"))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("says so when a block is empty and sends nothing", func() {
+			s := attach(false)
+			s.lines <- `"""`
+			s.lines <- "  "
+			s.lines <- `"""`
+			Eventually(s.errOut).Should(gbytes.Say("The message is empty; nothing was sent."))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+			Expect(fake.sent()).To(BeEmpty())
+		})
+
+		It("discards an unfinished block on Ctrl-C without interrupting the turn", func() {
+			s := attach(true)
+			fake.events <- update(1, turnStarted(1))
+			Eventually(s.output).Should(ContainSubstring("[working] you> "))
+			s.lines <- `"""`
+			s.lines <- "half a thought"
+			s.signals <- os.Interrupt
+			Eventually(s.output).Should(ContainSubstring("Discarded the unfinished message."))
+			Eventually(s.output).Should(HaveSuffix("[working] you> "))
+
+			s.lines <- "a new message"
+			Eventually(fake.sent).Should(HaveLen(1))
+			Expect(fake.sent()[0].Text).To(Equal("a new message"))
+			Expect(fake.recorded()).To(BeEmpty())
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("sends nothing and says so when the input ends inside a block", func() {
+			s := attach(false)
+			s.lines <- `"""`
+			s.lines <- "never finished"
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+			Expect(s.errors()).To(ContainSubstring("The input ended inside an unfinished message; nothing was sent."))
+			Expect(s.output()).To(ContainSubstring("Detached."))
+			Expect(fake.sent()).To(BeEmpty())
+		})
+
+		It("documents both forms in /help", func() {
+			s := attach(false)
+			s.lines <- "/help"
+			Eventually(s.out).Should(gbytes.Say(`End a line with \\ to continue`))
+			Expect(s.output()).To(ContainSubstring(`type """ on a line of its own`))
+			Expect(s.output()).To(ContainSubstring("/attachments"))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+	})
+
+	Describe("attachments in the chat view", func() {
+		BeforeEach(func() {
+			fake = newFake("awaiting_input")
+			addr = fake.serve()
+		})
+
+		It("stages files, lists them and sends them with the next message", func() {
+			notes := writeFile("notes.txt", "remember the edge case\n")
+			spaced := writeFile("my log.txt", strings.Repeat("x", 2048))
+
+			s := attach(true)
+			Eventually(s.output).Should(ContainSubstring("[waiting] you> "))
+			s.lines <- `/attach ` + notes + ` "vm=` + spaced + `"`
+			Eventually(s.out).Should(gbytes.Say(`Staged notes.txt \(23 B, text/plain; charset=utf-8\)\.`))
+			Eventually(s.out).Should(gbytes.Say(`Staged my log.txt \(2.0 KiB, text/plain; charset=utf-8, delivery vm\)\.`))
+			Eventually(s.out).Should(gbytes.Say(`The next message sends 2 files \(2.0 KiB\)\.`))
+			Eventually(s.output).Should(ContainSubstring("[waiting, 2 files] you> "))
+
+			s.lines <- "/attachments"
+			Eventually(s.out).Should(gbytes.Say(`  notes.txt \(23 B, .*\) from ` + regexp.QuoteMeta(notes)))
+			Expect(fake.sent()).To(BeEmpty())
+
+			s.lines <- "look at these"
+			Eventually(fake.sent).Should(HaveLen(1))
+			sent := fake.sent()[0]
+			Expect(sent.Text).To(Equal("look at these"))
+			Expect(sent.Attachments).To(HaveLen(2))
+			Expect(sent.Attachments[0].Name).To(Equal("notes.txt"))
+			Expect(string(sent.Attachments[0].Data)).To(Equal("remember the edge case\n"))
+			Expect(sent.Attachments[0].Delivery).To(Equal(v1.AttachmentDelivery_ATTACHMENT_DELIVERY_UNSPECIFIED))
+			Expect(sent.Attachments[1].Name).To(Equal("my log.txt"))
+			Expect(sent.Attachments[1].Delivery).To(Equal(v1.AttachmentDelivery_ATTACHMENT_DELIVERY_VM))
+			Expect(sent.Attachments[1].MediaType).To(BeEmpty(), "the orchestrator detects the type")
+			Eventually(s.out).Should(gbytes.Say("Sent with 2 files."))
+
+			By("sending the next message without them")
+			s.lines <- "and one more thing"
+			Eventually(fake.sent).Should(HaveLen(2))
+			Expect(fake.sent()[1].Attachments).To(BeEmpty())
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("refuses a file the orchestrator would refuse and stages nothing of that command", func() {
+			good := writeFile("a.txt", "a")
+			again := writeFile("a.txt", "another a")
+			binary := writeFile("blob.bin", "\x00\x01\x02\x03")
+
+			s := attach(false)
+			s.lines <- "/attach " + filepath.Join(filepath.Dir(good), "missing.txt")
+			Eventually(s.errOut).Should(gbytes.Say("Nothing staged: attachment: .*missing.txt"))
+			s.lines <- "/attach " + good
+			Eventually(s.out).Should(gbytes.Say("Staged a.txt"))
+			s.lines <- "/attach " + again
+			Eventually(s.errOut).Should(gbytes.Say(`Nothing staged: attachment "a.txt" is given more than once`))
+			s.lines <- "/attach prompt=" + binary
+			Eventually(s.errOut).Should(gbytes.Say(`Nothing staged: attachment "blob.bin": a application/octet-stream file cannot go into the prompt`))
+			s.lines <- "/attach"
+			Eventually(s.errOut).Should(gbytes.Say(`Usage: /attach \[DELIVERY=\]PATH\.\.\.`))
+			s.lines <- "/attachments"
+			Eventually(s.out).Should(gbytes.Say(`The next message sends 1 file \(1 B\)\.`))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("keeps the files staged when a send fails", func() {
+			fake.sendRejections = 1
+			s := attach(false)
+			s.lines <- "/attach " + writeFile("a.txt", "a")
+			s.lines <- "first try"
+			Eventually(s.errOut).Should(gbytes.Say("Message not sent: .*rejected"))
+			Eventually(s.errOut).Should(gbytes.Say("The 1 file stay staged for the next message."))
+
+			s.lines <- "second try"
+			Eventually(fake.sent).Should(HaveLen(2))
+			Expect(fake.sent()[1].Attachments).To(HaveLen(1))
+			Expect(fake.sent()[1].IdempotencyKey).NotTo(Equal(fake.sent()[0].IdempotencyKey))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("removes staged files with /detach and stays in the chat", func() {
+			s := attach(false)
+			s.lines <- "/detach"
+			Eventually(s.out).Should(gbytes.Say("No files are staged."))
+			s.lines <- "/attach " + writeFile("a.txt", "a")
+			s.lines <- "/detach"
+			Eventually(s.out).Should(gbytes.Say("Removed 1 file. The next message goes without files."))
+			s.lines <- "plain"
+			Eventually(fake.sent).Should(HaveLen(1))
+			Expect(fake.sent()[0].Attachments).To(BeEmpty())
+			Consistently(s.done).ShouldNot(Receive())
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("sends staged files without text with /send", func() {
+			s := attach(false)
+			s.lines <- "/send"
+			Eventually(s.errOut).Should(gbytes.Say("No files are staged."))
+			s.lines <- "/attach " + writeFile("shot.txt", "pixels")
+			s.lines <- "/send"
+			Eventually(fake.sent).Should(HaveLen(1))
+			Expect(fake.sent()[0].Text).To(BeEmpty())
+			Expect(fake.sent()[0].Attachments).To(HaveLen(1))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+	})
+
+	Describe("one-shot messages", func() {
+		BeforeEach(func() {
+			fake = newFake("awaiting_input")
+			addr = fake.serve()
+		})
+
+		send := func(cmd *SendCmd, stdin string) error {
+			cmd.connectFlags = connectFlags{Addr: addr}
+			cmd.SessionID = "s1"
+			return cmd.run(ctx, strings.NewReader(stdin), gbytes.NewBuffer())
+		}
+
+		It("reads a multi-line message from --file", func() {
+			p := writeFile("msg.md", "line one\n/not a command\nline three\n")
+			Expect(send(&SendCmd{File: p}, "")).To(Succeed())
+			Expect(fake.sent()[0].Text).To(Equal("line one\n/not a command\nline three\n"))
+		})
+
+		It("reads the message from stdin with --file -", func() {
+			Expect(send(&SendCmd{File: "-"}, "piped\ntext")).To(Succeed())
+			Expect(fake.sent()[0].Text).To(Equal("piped\ntext"))
+		})
+
+		It("refuses text and --file together", func() {
+			err := send(&SendCmd{Text: "hi", File: writeFile("m", "x")}, "")
+			Expect(err).To(MatchError(ContainSubstring("not both")))
+			Expect(fake.sent()).To(BeEmpty())
+		})
+
+		It("sends files with --attach, also without text", func() {
+			p := writeFile("trace.txt", "stack")
+			Expect(send(&SendCmd{Attach: []string{"both=" + p}}, "")).To(Succeed())
+			sent := fake.sent()[0]
+			Expect(sent.Text).To(BeEmpty())
+			Expect(sent.Attachments).To(HaveLen(1))
+			Expect(sent.Attachments[0].Name).To(Equal("trace.txt"))
+			Expect(sent.Attachments[0].Delivery).To(Equal(v1.AttachmentDelivery_ATTACHMENT_DELIVERY_BOTH))
+		})
+
+		It("refuses an empty message and a bad file before it sends", func() {
+			Expect(send(&SendCmd{}, "")).To(MatchError(ContainSubstring("the message is empty")))
+			Expect(send(&SendCmd{File: "-"}, "  \n")).To(MatchError(ContainSubstring("the message is empty")))
+			err := send(&SendCmd{Text: "hi", Attach: []string{"prompt=" + writeFile("b.bin", "\x00\x01")}}, "")
+			Expect(err).To(MatchError(ContainSubstring("cannot go into the prompt")))
+			Expect(fake.sent()).To(BeEmpty())
+		})
+
+		It("retries a send with files under the same idempotency key", func() {
+			fake.sendFailures = 1
+			Expect(send(&SendCmd{Text: "hi", Attach: []string{writeFile("a.txt", "a")}}, "")).To(Succeed())
+			sends := fake.sent()
+			Expect(sends).To(HaveLen(2))
+			Expect(sends[1].IdempotencyKey).To(Equal(sends[0].IdempotencyKey))
+			Expect(sends[1].Attachments).To(HaveLen(1))
+		})
+
+		It("starts a session with the first message from --file and its files", func() {
+			s, t := newSession(false)
+			p := writeFile("task.md", "step one\nstep two\n")
+			cmd := &StartCmd{connectFlags: connectFlags{Addr: addr}, Project: "alpha", File: p,
+				Attach: []string{writeFile("spec.txt", "spec")}, Detach: true}
+			Expect(cmd.run(ctx, t)).To(Succeed())
+			Expect(s.output()).To(Equal("Session: s1\n"))
+			Expect(fake.starts[0].Prompt).To(Equal("step one\nstep two\n"))
+			Expect(fake.starts[0].Attachments).To(HaveLen(1))
+		})
+
+		It("starts a session with the first message from stdin only with --detach", func() {
+			_, t := newSession(false)
+			t.in = strings.NewReader("from stdin\n")
+			cmd := &StartCmd{connectFlags: connectFlags{Addr: addr}, Project: "alpha", Prompt: "-"}
+			Expect(cmd.run(ctx, t)).To(MatchError(ContainSubstring("needs --detach")))
+			Expect(fake.starts).To(BeEmpty())
+
+			cmd.Detach = true
+			Expect(cmd.run(ctx, t)).To(Succeed())
+			Expect(fake.starts[0].Prompt).To(Equal("from stdin\n"))
+		})
+
+		It("takes a block when it asks for the first message", func() {
+			s, t := newSession(true)
+			cmd := &StartCmd{connectFlags: connectFlags{Addr: addr}, Project: "alpha"}
+			s.start(func() error { return cmd.run(ctx, t) })
+
+			Eventually(s.out).Should(gbytes.Say("What should the agent do\\? "))
+			s.lines <- `"""`
+			Eventually(s.out).Should(gbytes.Say(`"""> `))
+			s.lines <- "first line"
+			s.lines <- "second line"
+			s.lines <- `"""`
+			Eventually(s.out).Should(gbytes.Say("Session: s1"))
+			Expect(fake.starts[0].Prompt).To(Equal("first line\nsecond line"))
+			close(s.lines)
+			Eventually(s.done).Should(Receive(BeNil()))
+		})
+
+		It("gives up on the first message on Ctrl-C", func() {
+			s, t := newSession(true)
+			cmd := &StartCmd{connectFlags: connectFlags{Addr: addr}, Project: "alpha"}
+			s.start(func() error { return cmd.run(ctx, t) })
+			Eventually(s.out).Should(gbytes.Say("What should the agent do\\? "))
+			s.signals <- os.Interrupt
+			Eventually(s.done).Should(Receive(MatchError(ContainSubstring("no prompt given"))))
+			Expect(fake.starts).To(BeEmpty())
 		})
 	})
 })

@@ -90,8 +90,9 @@ type SendCmd struct {
 	connectFlags
 
 	SessionID string   `arg:"" name:"session-id" help:"Interactive session to send to."`
-	Text      string   `arg:"" help:"The message, or - to read it from stdin."`
-	Attach    []string `help:"File to send with the message, as [DELIVERY=]PATH (repeatable). Same rules as 'kvarn jobs start --attach'." placeholder:"[DELIVERY=]PATH"`
+	Text      string   `arg:"" optional:"" help:"The message, or - to read it from stdin. Leave it out to send the text of --file, or only the files of --attach."`
+	File      string   `help:"Read the message from this file, or from stdin with -. The text is sent as it is, so it can have more than one line." placeholder:"PATH" default:""`
+	Attach    []string `help:"File to send with the message, as [DELIVERY=]PATH (repeatable). Same rules as 'kvarn jobs start --attach'." placeholder:"[DELIVERY=]PATH" sep:"none"`
 
 	IdempotencyKey string `help:"Key that makes the send safe to repeat: the session records a message with a given key once. Empty = a new key, which the command reuses for its own retries." default:""`
 	JSON           bool   `help:"Emit JSON instead of text." name:"json"`
@@ -102,20 +103,16 @@ func (c *SendCmd) Run() error {
 }
 
 func (c *SendCmd) run(ctx context.Context, in io.Reader, out io.Writer) error {
-	text := c.Text
-	if text == "-" {
-		b, err := io.ReadAll(in)
-		if err != nil {
-			return fmt.Errorf("read message: %w", err)
-		}
-		text = string(b)
-	}
-	if strings.TrimSpace(text) == "" {
-		return fmt.Errorf("the message is empty")
+	text, err := readMessage(c.Text, c.File, in)
+	if err != nil {
+		return err
 	}
 	attachments, err := client.Attachments(c.Attach)
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
+		return fmt.Errorf("the message is empty: give text, --file or --attach")
 	}
 	key := c.IdempotencyKey
 	if key == "" {
@@ -142,6 +139,30 @@ func (c *SendCmd) run(ctx context.Context, in io.Reader, out io.Writer) error {
 		fmt.Fprintf(out, "Message %d sent.\n", resp.Sequence)
 	}
 	return nil
+}
+
+// readMessage returns the text of a message given as an argument or with
+// --file. "-" in either place reads in, so a script can pipe a message of any
+// length and with any characters.
+func readMessage(text, file string, in io.Reader) (string, error) {
+	if text != "" && file != "" {
+		return "", fmt.Errorf("give the message as an argument or with --file, not both")
+	}
+	switch {
+	case text == "-" || file == "-":
+		b, err := io.ReadAll(in)
+		if err != nil {
+			return "", fmt.Errorf("read message: %w", err)
+		}
+		return string(b), nil
+	case file != "":
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("read message: %w", err)
+		}
+		return string(b), nil
+	}
+	return text, nil
 }
 
 // sessionArg is the one argument of the commands that act on a session.

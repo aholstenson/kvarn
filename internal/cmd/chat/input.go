@@ -34,7 +34,11 @@ func readLines(r io.Reader) <-chan string {
 // terminal is where the chat view reads and writes. Commands use the process's
 // own streams; tests give their own.
 type terminal struct {
-	lines  <-chan string
+	lines <-chan string
+	// in is stdin as one stream, for a first message given as "-". It is
+	// set only when lines is not, because two readers of one stream would
+	// each get part of it.
+	in     io.Reader
 	out    io.Writer
 	errOut io.Writer
 	// tty is true when a person types at a terminal. Only then does the view

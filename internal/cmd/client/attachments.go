@@ -6,14 +6,23 @@ import (
 )
 
 // Attachments reads the files named by `--attach [DELIVERY=]PATH` arguments
-// and returns them in their wire form. The media type is left for the
-// orchestrator to detect, so a file is typed the same way whichever client
-// sent it.
+// and returns them in their wire form. They are checked with the rules the
+// orchestrator applies, so a bad file is reported before anything is sent.
 func Attachments(args []string) ([]*v1.Attachment, error) {
 	files, err := attachment.ReadArgs(args)
 	if err != nil {
 		return nil, err
 	}
+	if _, err := attachment.Prepare(files); err != nil {
+		return nil, err
+	}
+	return AttachmentsToProto(files), nil
+}
+
+// AttachmentsToProto returns files in their wire form. The media type is left
+// for the orchestrator to detect, so a file is typed the same way whichever
+// client sent it.
+func AttachmentsToProto(files []attachment.File) []*v1.Attachment {
 	out := make([]*v1.Attachment, 0, len(files))
 	for _, f := range files {
 		out = append(out, &v1.Attachment{
@@ -22,7 +31,7 @@ func Attachments(args []string) ([]*v1.Attachment, error) {
 			Delivery: DeliveryToProto(f.Delivery),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // DeliveryToProto converts an attachment delivery to its wire value.

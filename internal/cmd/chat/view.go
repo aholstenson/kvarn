@@ -15,7 +15,8 @@ import (
 
 // view is the line-based chat with one interactive session. It prints the
 // session's events as they arrive and reads lines from the user: a plain line
-// is a message to the agent, a line that starts with "/" is a command.
+// is a message to the agent, a line that starts with "/" is a command, and the
+// composer joins the lines of a message that has more than one.
 //
 // One goroutine owns all of its state and does all of its output. The event
 // stream and the input each feed it through a channel, so a line the user types
@@ -46,7 +47,10 @@ type view struct {
 	// They are cleared when the next turn starts.
 	choices []string
 	// staged are files added with /attach, sent with the next message.
-	staged []*v1.Attachment
+	staged []stagedFile
+	// composer holds a message that has more than one line until its last
+	// line arrives.
+	composer composer
 	// confirmEnd holds the reason of an /end that waits for confirmation.
 	confirmEnd *string
 	// promptShown is true while the prompt is the last thing on the screen.
@@ -104,6 +108,10 @@ func (v *view) run(ctx context.Context) error {
 			}
 		case line, ok := <-v.term.lines:
 			if !ok {
+				if v.composer.active() {
+					v.clearPrompt()
+					fmt.Fprintln(v.term.errOut, "The input ended inside an unfinished message; nothing was sent.")
+				}
 				v.detach()
 				return nil
 			}
@@ -207,9 +215,14 @@ func (v *view) showPrompt() {
 	if !v.term.tty || v.promptShown {
 		return
 	}
-	if v.confirmEnd != nil {
+	switch {
+	case v.confirmEnd != nil:
 		fmt.Fprint(v.term.out, "End the session? Type yes to confirm: ")
-	} else {
+	case v.composer.active():
+		fmt.Fprint(v.term.out, v.composer.prompt())
+	case len(v.staged) > 0:
+		fmt.Fprintf(v.term.out, "[%s, %s] you> ", v.mode(), countFiles(len(v.staged)))
+	default:
 		fmt.Fprintf(v.term.out, "[%s] you> ", v.mode())
 	}
 	v.promptShown = true
@@ -238,38 +251,72 @@ func (v *view) handleLine(ctx context.Context, line string) bool {
 		return false
 	}
 
-	trimmed := strings.TrimSpace(line)
-	switch {
-	case trimmed == "":
-		return false
-	case strings.HasPrefix(trimmed, "//"):
-		// The escape for a message that starts with a slash.
-		v.send(ctx, trimmed[1:])
-		return false
-	case strings.HasPrefix(trimmed, "/"):
-		return v.command(ctx, trimmed)
+	// A command is one line. Inside a message that has more than one line,
+	// a line that starts with "/" is text like any other.
+	if !v.composer.active() {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+			return v.command(ctx, trimmed)
+		}
 	}
-	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 && n <= len(v.choices) {
-		v.send(ctx, v.choices[n-1])
-		return false
+	msg, done := v.composer.add(line)
+	if done {
+		v.message(ctx, msg)
 	}
-	v.send(ctx, line)
 	return false
 }
 
-// send sends one message with a key of its own. The retries inside sendMessage
-// reuse that key, so a message is never recorded twice.
+// message sends a message the user finished. A block is sent as it was
+// written; the other forms keep the shortcuts of a single line.
+func (v *view) message(ctx context.Context, msg composed) {
+	text := msg.text
+	if !msg.block {
+		lead := strings.TrimLeft(text, " \t")
+		switch {
+		case strings.HasPrefix(lead, "//"):
+			// The escape for a message that starts with a slash.
+			text = lead[1:]
+			if !msg.multi {
+				text = strings.TrimSpace(text)
+			}
+		case !msg.multi:
+			if n, err := strconv.Atoi(strings.TrimSpace(text)); err == nil && n >= 1 && n <= len(v.choices) {
+				text = v.choices[n-1]
+			}
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		// An empty line is not a message. An empty block or continuation
+		// is a mistake the user must hear about.
+		if msg.multi {
+			fmt.Fprintln(v.term.errOut, "The message is empty; nothing was sent.")
+		}
+		return
+	}
+	v.send(ctx, text)
+}
+
+// send sends one message, with the staged files, under a key of its own. The
+// retries inside sendMessage reuse that key, so a message is never recorded
+// twice. The staged files stay when the send fails, so the user can send the
+// message again without attaching them again.
 func (v *view) send(ctx context.Context, text string) {
 	req := &v1.SendMessageRequest{
 		SessionId:      v.sessionID,
 		Text:           text,
-		Attachments:    v.staged,
+		Attachments:    client.AttachmentsToProto(stagedFiles(v.staged)),
 		IdempotencyKey: v.newKey(),
 	}
 	resp, err := sendMessage(ctx, v.oc, req, v.backoff)
 	if err != nil {
 		fmt.Fprintf(v.term.errOut, "Message not sent: %v\n", err)
+		if len(v.staged) > 0 {
+			fmt.Fprintf(v.term.errOut, "The %s stay staged for the next message.\n", countFiles(len(v.staged)))
+		}
 		return
+	}
+	if len(v.staged) > 0 {
+		fmt.Fprintf(v.term.out, "Sent with %s.\n", countFiles(len(v.staged)))
 	}
 	v.staged = nil
 	v.choices = nil
@@ -284,19 +331,30 @@ func (v *view) send(ctx context.Context, text string) {
 const helpText = `Type a message and press Enter to send it to the agent. When the agent asks
 a question with numbered choices, type the number to answer with that choice.
 
-  /submit            Validate the work and open or update the pull request.
-  /interrupt         Stop the running turn. The session stays open.
-  /suspend           Save the VM to disk and give back its capacity now.
-  /resume            Get a live VM again for a suspended session.
-  /diff [MAX-BYTES]  Show the changes against the starting commit.
-  /budget USD        Set the total the session may spend, up to its ceiling.
-  /attach [D=]PATH   Send a file with the next message (D: auto, vm, prompt, both).
-  /end [REASON]      End the session. Work since the last submit is discarded.
-  /quit              Detach. The session stays open (also Ctrl-D).
-  /help              Show this help.
+A message with more than one line:
+  End a line with \ to continue the message on the next line.
+  Or type """ on a line of its own, then the text, then """ again. The text
+  between the two """ lines is sent as it is, so use this form to paste.
+  Inside a message, a line that starts with / is text, not a command.
+  Ctrl-C discards an unfinished message.
+
+  /submit              Validate the work and open or update the pull request.
+  /interrupt           Stop the running turn. The session stays open.
+  /suspend             Save the VM to disk and give back its capacity now.
+  /resume              Get a live VM again for a suspended session.
+  /diff [MAX-BYTES]    Show the changes against the starting commit.
+  /budget USD          Set the total the session may spend, up to its ceiling.
+  /attach [D=]PATH...  Stage files for the next message (D: auto, vm, prompt,
+                       both). Put a path with spaces in quotes.
+  /attachments         List the staged files.
+  /detach              Remove all staged files.
+  /send                Send the staged files without text.
+  /end [REASON]        End the session. Work since the last submit is discarded.
+  /quit                Leave the chat. The session stays open (also Ctrl-D).
+  /help                Show this help.
 
 Start a line with // to send a message that starts with /.
-Ctrl-C interrupts a running turn; at the prompt it detaches.`
+Ctrl-C interrupts a running turn; at the prompt it leaves the chat.`
 
 // command runs one slash command. It returns true when the user detaches.
 func (v *view) command(ctx context.Context, line string) bool {
@@ -310,7 +368,7 @@ func (v *view) command(ctx context.Context, line string) bool {
 	switch name {
 	case "/help", "/?":
 		fmt.Fprintln(v.term.out, helpText)
-	case "/quit", "/exit", "/detach":
+	case "/quit", "/exit":
 		v.detach()
 		return true
 	case "/interrupt":
@@ -351,6 +409,24 @@ func (v *view) command(ctx context.Context, line string) bool {
 		fmt.Fprintln(v.term.out, budgetSummary(resp))
 	case "/attach":
 		v.attach(arg)
+	case "/attachments":
+		v.listStaged()
+	case "/detach":
+		if len(v.staged) == 0 {
+			fmt.Fprintln(v.term.out, "No files are staged.")
+			break
+		}
+		fmt.Fprintf(v.term.out, "Removed %s. The next message goes without files.\n", countFiles(len(v.staged)))
+		v.staged = nil
+	case "/send":
+		switch {
+		case arg != "":
+			fmt.Fprintln(v.term.errOut, "Usage: /send (it sends the staged files; type text as a message)")
+		case len(v.staged) == 0:
+			fmt.Fprintln(v.term.errOut, "No files are staged. Stage them with /attach, or type a message.")
+		default:
+			v.send(ctx, "")
+		}
 	case "/end":
 		reason := arg
 		v.confirmEnd = &reason
@@ -364,25 +440,41 @@ func (v *view) command(ctx context.Context, line string) bool {
 	return false
 }
 
-// attach stages files for the next message, or lists the staged files when
-// arg is empty.
+// attach stages files for the next message. The files are checked together
+// with the files staged before, with the rules the orchestrator applies, so a
+// file that would make the message fail is refused now and nothing of this
+// call is staged.
 func (v *view) attach(arg string) {
-	if arg == "" {
-		if len(v.staged) == 0 {
-			fmt.Fprintln(v.term.out, "No files wait for the next message.")
-		}
-		for _, a := range v.staged {
-			fmt.Fprintf(v.term.out, "Waits for the next message: %s (%d bytes)\n", a.Name, len(a.Data))
-		}
-		return
+	paths, err := splitArgs(arg)
+	if err == nil && len(paths) == 0 {
+		err = fmt.Errorf("give at least one path")
 	}
-	files, err := client.Attachments([]string{arg})
 	if err != nil {
-		fmt.Fprintf(v.term.errOut, "Attach failed: %v\n", err)
+		fmt.Fprintf(v.term.errOut, "Usage: /attach [DELIVERY=]PATH... (%v)\n", err)
 		return
 	}
-	v.staged = append(v.staged, files...)
-	fmt.Fprintf(v.term.out, "%s goes with the next message.\n", files[0].Name)
+	added, err := stageFiles(v.staged, paths)
+	if err != nil {
+		fmt.Fprintf(v.term.errOut, "Nothing staged: %v\n", err)
+		return
+	}
+	v.staged = append(v.staged, added...)
+	for _, f := range added {
+		fmt.Fprintf(v.term.out, "Staged %s.\n", f.describe())
+	}
+	fmt.Fprintf(v.term.out, "The next message sends %s (%s).\n", countFiles(len(v.staged)), formatBytes(stagedBytes(v.staged)))
+}
+
+// listStaged prints the files that go with the next message.
+func (v *view) listStaged() {
+	if len(v.staged) == 0 {
+		fmt.Fprintln(v.term.out, "No files are staged.")
+		return
+	}
+	for _, f := range v.staged {
+		fmt.Fprintf(v.term.out, "  %s from %s\n", f.describe(), f.path)
+	}
+	fmt.Fprintf(v.term.out, "The next message sends %s (%s).\n", countFiles(len(v.staged)), formatBytes(stagedBytes(v.staged)))
 }
 
 func (v *view) end(ctx context.Context, reason string) {
@@ -391,10 +483,16 @@ func (v *view) end(ctx context.Context, reason string) {
 	v.report("End", wrap(v.oc.EndSession(callCtx, &v1.EndSessionRequest{SessionId: v.sessionID, Reason: reason})))
 }
 
-// handleSignal acts on Ctrl-C: the first one during a turn asks to interrupt
-// it, any other one detaches. It returns true when the user detaches.
+// handleSignal acts on Ctrl-C: during an unfinished message it discards the
+// message, the first one during a turn asks to interrupt it, any other one
+// detaches. It returns true when the user detaches.
 func (v *view) handleSignal(ctx context.Context) bool {
 	v.clearPrompt()
+	if v.composer.active() {
+		v.composer.reset()
+		fmt.Fprintln(v.term.out, "Discarded the unfinished message.")
+		return false
+	}
 	if !v.working() || v.interruptSent {
 		v.detach()
 		return true
