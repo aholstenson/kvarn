@@ -1,0 +1,196 @@
+package git
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// SnapshotCommitOpts configures recording the worktree as an ordinary commit.
+type SnapshotCommitOpts struct {
+	RepoDir     string
+	Message     string
+	AuthorName  string
+	AuthorEmail string
+}
+
+// SnapshotCommit records the whole worktree as a commit on top of HEAD and
+// moves HEAD onto it. It is the single-parent form of MergeCommit: the
+// worktree holds files extracted from a VM, and the commit only writes them
+// down, so the index and the worktree are not touched by anything but the
+// staging.
+//
+// A worktree that does not differ from HEAD records nothing. SnapshotCommit
+// then returns HEAD and false, because a commit that changes nothing only
+// makes the history longer.
+func SnapshotCommit(ctx context.Context, opts SnapshotCommitOpts) (string, bool, error) {
+	if opts.RepoDir == "" {
+		return "", false, errors.New("repo dir is required")
+	}
+	if opts.Message == "" {
+		return "", false, errors.New("commit message is required")
+	}
+
+	head, err := resolveCommit(ctx, opts.RepoDir, "HEAD")
+	if err != nil {
+		return "", false, fmt.Errorf("resolve HEAD: %w", err)
+	}
+	if _, err := Run(ctx, Cmd{Dir: opts.RepoDir, Sub: "add", Flags: []string{"-A"}}); err != nil {
+		return "", false, fmt.Errorf("stage worktree: %w", err)
+	}
+	tree, err := Run(ctx, Cmd{Dir: opts.RepoDir, Sub: "write-tree"})
+	if err != nil {
+		return "", false, fmt.Errorf("write tree: %w", err)
+	}
+	treeOID := strings.TrimSpace(tree)
+	if !isObjectID(treeOID) {
+		return "", false, fmt.Errorf("write-tree returned %q, want an object id", treeOID)
+	}
+	headTree, err := Run(ctx, Cmd{
+		Dir:      opts.RepoDir,
+		Sub:      "rev-parse",
+		Flags:    []string{"--verify", "--quiet"},
+		Operands: []string{head + "^{tree}"},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("resolve tree of HEAD: %w", err)
+	}
+	if strings.TrimSpace(headTree) == treeOID {
+		return head, false, nil
+	}
+
+	out, err := Run(ctx, Cmd{
+		Dir: opts.RepoDir,
+		Config: []string{
+			"user.name=" + opts.AuthorName,
+			"user.email=" + opts.AuthorEmail,
+			"commit.gpgsign=false",
+		},
+		Sub:   "commit-tree",
+		Flags: []string{treeOID, "-p", head, "-F", "-"},
+		Stdin: opts.Message,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("create commit: %w", err)
+	}
+	sha := strings.TrimSpace(out)
+	if !isObjectID(sha) {
+		return "", false, fmt.Errorf("commit-tree returned %q, want an object id", sha)
+	}
+	if _, err := Run(ctx, Cmd{
+		Dir:      opts.RepoDir,
+		Sub:      "update-ref",
+		Operands: []string{"HEAD", sha},
+	}); err != nil {
+		return "", false, fmt.Errorf("move HEAD onto the new commit: %w", err)
+	}
+	return sha, true, nil
+}
+
+// ResetWorktree makes the index and the worktree hold exactly the tree of rev,
+// without moving HEAD. Files that the index tracks and rev does not have are
+// removed.
+//
+// It is what lets a flat diff be applied more than once: a diff measured from
+// rev only lists the paths that differ from rev, so it is complete only when
+// it is applied to rev itself. Applied to a later commit, a path that went
+// back to how rev had it would keep its later content.
+func ResetWorktree(ctx context.Context, repoDir, rev string) error {
+	oid, err := resolveCommit(ctx, repoDir, rev)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", rev, err)
+	}
+	if _, err := Run(ctx, Cmd{
+		Dir:   repoDir,
+		Sub:   "read-tree",
+		Flags: []string{"--reset", "-u", oid},
+	}); err != nil {
+		return fmt.Errorf("reset worktree to %s: %w", oid, err)
+	}
+	return nil
+}
+
+// DetachHead points HEAD directly at rev without touching the index or the
+// worktree, so the next commit has rev as its parent.
+func DetachHead(ctx context.Context, repoDir, rev string) error {
+	oid, err := resolveCommit(ctx, repoDir, rev)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", rev, err)
+	}
+	if _, err := Run(ctx, Cmd{
+		Dir:      repoDir,
+		Sub:      "update-ref",
+		Flags:    []string{"--no-deref"},
+		Operands: []string{"HEAD", oid},
+	}); err != nil {
+		return fmt.Errorf("detach HEAD at %s: %w", oid, err)
+	}
+	return nil
+}
+
+// CopyRepo makes dest a copy of the local repository src with no files
+// checked out. The objects are hard-linked where the filesystem allows it, so
+// a copy costs little, and the copy does not depend on src afterwards: src can
+// be deleted while the copy is still in use. The copy has no remote, for the
+// reason SanitizeClone gives.
+func CopyRepo(ctx context.Context, src, dest string) error {
+	if _, err := Run(ctx, Cmd{
+		Sub:      "clone",
+		Flags:    []string{"--local", "--no-checkout", "--quiet"},
+		Operands: []string{src, dest},
+	}); err != nil {
+		return fmt.Errorf("copy repository: %w", err)
+	}
+	return SanitizeClone(ctx, dest)
+}
+
+// FetchRef copies ref from the local repository src into repoDir as dest,
+// replacing what dest pointed at before.
+func FetchRef(ctx context.Context, repoDir, src, ref, dest string) error {
+	if _, err := Run(ctx, Cmd{
+		Dir:      repoDir,
+		Sub:      "fetch",
+		Flags:    []string{"--no-tags", "--quiet"},
+		Operands: []string{src, "+" + ref + ":" + dest},
+	}); err != nil {
+		return fmt.Errorf("fetch %s: %w", ref, err)
+	}
+	return nil
+}
+
+// DiffCommits returns the unified diff from one commit to another, and the
+// paths that differ between them.
+func DiffCommits(ctx context.Context, repoDir, from, to string) (string, []string, error) {
+	fromOID, err := resolveCommit(ctx, repoDir, from)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve %q: %w", from, err)
+	}
+	toOID, err := resolveCommit(ctx, repoDir, to)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve %q: %w", to, err)
+	}
+	names, err := Run(ctx, Cmd{
+		Dir:   repoDir,
+		Sub:   "diff",
+		Flags: []string{"--name-only", "-z", "--no-renames", fromOID, toOID},
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("list changed paths: %w", err)
+	}
+	var paths []string
+	for _, p := range strings.Split(names, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	diff, err := Run(ctx, Cmd{
+		Dir:   repoDir,
+		Sub:   "diff",
+		Flags: []string{"--no-color", "--no-ext-diff", "--binary", fromOID, toOID},
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("diff: %w", err)
+	}
+	return diff, paths, nil
+}
