@@ -334,4 +334,46 @@ var _ = Describe("Chat budgets", func() {
 		settlesAs(id, session.StateAwaitingInput)
 		Expect(turns(id, session.TurnEnded)[2].Outcome).To(Equal(session.TurnOutcomeReply))
 	})
+
+	submitted := func(id string) func() string {
+		return func() string { return sessionOf(id).Message }
+	}
+
+	It("submits over budget without a summary or a fix turn", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(5), MaxTurnCostUSD: usd(10)}
+		env.commitFile("kvarn.yml", "version: 1\nvalidation:\n  required:\n    - name: Has hello\n      run: test -f hello.txt\n")
+		spendOn(6, 2)
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := spendPastTotal(svc)
+
+		_, err := svc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(submitted(id), "20s").Should(ContainSubstring("Submitted"))
+		settlesAs(id, session.StateAwaitingInput)
+
+		env.forgeInst.mu.Lock()
+		opts := env.forgeInst.lastPROpts
+		env.forgeInst.mu.Unlock()
+		Expect(opts.Title).To(Equal("Apply agent changes"))
+		Expect(opts.Body).To(ContainSubstring("No summary was written: the session's budget was spent."))
+		Expect(env.chat.summaries.Load()).To(BeZero())
+		Expect(turns(id, session.TurnStarted)).To(HaveLen(2))
+	})
+
+	It("stops an over-budget submit whose required step fails", func() {
+		env.limits = project.InteractiveLimits{MaxCostUSD: usd(5), MaxTurnCostUSD: usd(10)}
+		env.commitFile("kvarn.yml", "version: 1\nvalidation:\n  required:\n    - name: Never\n      run: exit 1\n")
+		spendOn(6, 2)
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := spendPastTotal(svc)
+
+		_, err := svc.SubmitSession(ctx, &v1.SubmitSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(submitted(id), "20s").Should(ContainSubstring("the agent cannot fix them"))
+		settlesAs(id, session.StateAwaitingInput)
+		Expect(turns(id, session.TurnStarted)).To(HaveLen(2), "no fix turn over budget")
+		env.forgeInst.mu.Lock()
+		defer env.forgeInst.mu.Unlock()
+		Expect(env.forgeInst.prCalls).To(BeZero())
+	})
 })

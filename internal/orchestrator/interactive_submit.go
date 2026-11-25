@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/aholstenson/kvarn/internal/agent"
+	"github.com/aholstenson/kvarn/internal/agent/cost"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
 )
@@ -17,10 +18,29 @@ import (
 // reply: the agent asked a question, was interrupted, or failed.
 var errSubmitStopped = errors.New("the agent did not finish fixing the validation failures")
 
+// errSubmitBudget is a submit whose validation fix turn the session budget
+// stopped.
+var errSubmitBudget = errors.New("the session's budget ran out while the agent fixed the validation failures; raise the budget and submit again")
+
+// Defaults for a submit that has no summary from the agent.
+const (
+	defaultSubmitTitle       = "Apply agent changes"
+	defaultSubmitDescription = "Automated changes by kvarn agent."
+	// budgetSummaryNote is added to the description when the summary was not
+	// written because the session's budget was spent.
+	budgetSummaryNote = "No summary was written: the session's budget was spent."
+)
+
 // submit validates the session's work, summarizes it and delivers it the way
 // a one-shot run delivers: a new pull request the first time, a follow-up
 // commit onto it after. The turns since the last submit become one commit;
 // the per-turn checkpoints stay internal to the host clone.
+//
+// A session whose budget is spent can still submit, because ending it would
+// otherwise throw away paid work. Nothing that costs model money runs then:
+// no fix turn after a failed validation, no prompt validation step, no
+// summary and no revision of the pull request text. The required command
+// steps still run, and a failure still stops the submit.
 //
 // The session stays open whatever happens: a submit that fails says why and
 // the session waits for input again. The VM stays up, because the user may
@@ -42,9 +62,9 @@ func (r *interactiveRun) submit() {
 		note("Submit failed: the session has no VM")
 		return
 	}
-	if r.tracker.OverBudget() {
-		note(fmt.Sprintf("Submit refused: the session's cost budget of $%.2f is spent", r.costLimits.MaxCostUSD))
-		return
+	overBudget := r.tracker.OverBudget()
+	if overBudget {
+		log.Info("submitting over budget: no fix turns, prompt checks or summary")
 	}
 
 	loop := &validationLoop{
@@ -52,20 +72,25 @@ func (r *interactiveRun) submit() {
 		mode:         r.mode,
 		sandbox:      sb,
 		cfg:          withRequestValidation(r.cfg, r.spec.validation),
-		judge:        agent.PromptJudge(conv, r.baseCommit),
 		maxRetries:   r.costLimits.MaxValidationRetries,
 		gateOnDiff:   r.mode.WritesChanges,
 		skipFirstFix: true,
 		tracker:      r.tracker,
 		log:          log,
+	}
+	if !overBudget {
+		loop.judge = agent.PromptJudge(conv, r.baseCommit)
 		// A failure goes back to the agent as a turn of its own, so the user
 		// sees the fix happen like any other turn.
-		fix: func(_ context.Context, _ int, followup string) error {
+		loop.fix = func(_ context.Context, _ int, followup string) error {
 			if outcome := r.runTurn(runCommand{kind: commandMessage, text: followup}); outcome != agent.OutcomeReply {
+				if r.tracker.OverBudget() {
+					return errSubmitBudget
+				}
 				return errSubmitStopped
 			}
 			return nil
-		},
+		}
 	}
 	outcome, err := loop.run(r.ctx, s)
 	if r.ctx.Err() != nil {
@@ -73,11 +98,14 @@ func (r *interactiveRun) submit() {
 	}
 	var runErr *validationRunError
 	switch {
-	case errors.Is(err, errSubmitStopped):
+	case errors.Is(err, errSubmitStopped), errors.Is(err, errSubmitBudget):
 		note("Submit stopped: " + err.Error())
 		return
 	case errors.As(err, &runErr):
 		note("Submit failed: " + runErr.Error())
+		return
+	case overBudget && errors.Is(err, errValidationExhausted):
+		note("Submit stopped: required validation steps failed, and the session's budget is spent, so the agent cannot fix them; raise the budget and submit again")
 		return
 	case err != nil:
 		note("Submit stopped: " + err.Error())
@@ -87,7 +115,12 @@ func (r *interactiveRun) submit() {
 		return
 	}
 
-	result := r.summarize(conv)
+	var result *agent.Result
+	if r.tracker.OverBudget() {
+		result = &agent.Result{Title: defaultSubmitTitle, Description: defaultSubmitDescription + "\n\n" + budgetSummaryNote}
+	} else {
+		result = r.summarize(conv)
+	}
 	if result != nil && result.Description != "" {
 		if err := s.sessionMgr.SetResult(r.termCtx, r.id, result.Description); err != nil {
 			log.Warn("failed to record the submit's result", "error", err)
@@ -100,8 +133,8 @@ func (r *interactiveRun) submit() {
 	}
 }
 
-// summarize writes the title and description of the submit. A mode that does
-// not commit delivers the agent's own last answer instead.
+// summarize writes the title and description of the submit. A summary that
+// fails gives the default text; one the budget stopped says so.
 func (r *interactiveRun) summarize(conv agent.InteractiveConversation) *agent.Result {
 	ctx, done := r.beginStep()
 	defer done()
@@ -111,10 +144,11 @@ func (r *interactiveRun) summarize(conv agent.InteractiveConversation) *agent.Re
 	s.sessionMgr.UpdateCost(r.termCtx, r.id, r.tracker.Snapshot())
 	if err != nil {
 		r.log.Warn("failed to summarize the session; using defaults", "error", err)
-		return &agent.Result{
-			Title:       "Apply agent changes",
-			Description: "Automated changes by kvarn agent.",
+		description := defaultSubmitDescription
+		if errors.Is(context.Cause(ctx), cost.ErrBudgetExceeded) {
+			description += "\n\n" + budgetSummaryNote
 		}
+		return &agent.Result{Title: defaultSubmitTitle, Description: description}
 	}
 	return result
 }
@@ -169,7 +203,12 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 		return fmt.Errorf("prepare the delivery: %w", err)
 	}
 
-	reviser, _ := conv.(agent.PullRequestReviser)
+	// A revision of the pull request text is a model call, which a spent
+	// budget does not allow.
+	var reviser agent.PullRequestReviser
+	if !r.tracker.OverBudget() {
+		reviser, _ = conv.(agent.PullRequestReviser)
+	}
 	plan, extras, err := s.prepareDelivery(r.ctx, deliveryRequest{
 		mode:        r.mode,
 		sessionID:   r.id,

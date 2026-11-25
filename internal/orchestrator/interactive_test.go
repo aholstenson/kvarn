@@ -57,6 +57,8 @@ type chatAgent struct {
 	// context's error, as the real agent does.
 	spend   func(turn int) int
 	running atomic.Bool
+	// summaries counts the calls to Summarize.
+	summaries atomic.Int32
 }
 
 // spendModel is the model a chatAgent's spend is recorded against. Its price
@@ -115,6 +117,7 @@ func (c *chatConversation) Run(ctx context.Context, followup string) (string, er
 }
 
 func (c *chatConversation) Summarize(context.Context) (*agent.Result, error) {
+	c.a.summaries.Add(1)
 	return &agent.Result{Title: "Add the chat changes", Description: "Changes made in a chat."}, nil
 }
 

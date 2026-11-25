@@ -135,8 +135,14 @@ kvarn chat budget <session-id> 40
 
 The new total applies to that session only and stays after a suspend or a
 restart. The orchestrator refuses a value above the ceiling, or a value that is
-not above what the session has spent. You can also submit the work that exists
-without a raise.
+not above what the session has spent. A lower value that is still above the
+spend is accepted, so the same call can also lower the budget.
+
+You can also submit the work that exists without a raise. Such a submit makes
+no model calls: the required validation commands run, and a failure stops the
+submit, but the agent does not get a turn to fix it, prompt checks are skipped,
+and the pull request gets a default title with a note that no summary was
+written.
 
 To give chats a cheaper or faster model, see the `interactive` agent in
 [`agents.toml`](../reference/agents-toml.md#per-agent-overrides).

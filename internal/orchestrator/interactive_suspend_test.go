@@ -296,6 +296,20 @@ func newSuspendEnv() *suspendEnv {
 	return e
 }
 
+// commitFile commits one file to the default branch of the repository.
+func (e *suspendEnv) commitFile(name, content string) {
+	GinkgoHelper()
+	dir, err := os.MkdirTemp(e.tmpDir, "edit-*")
+	Expect(err).NotTo(HaveOccurred())
+	gitIn(e.tmpDir, "clone", e.bareDir, dir)
+	gitIn(dir, "config", "user.email", "test@test.com")
+	gitIn(dir, "config", "user.name", "Test")
+	Expect(os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644)).To(Succeed())
+	gitIn(dir, "add", "-A")
+	gitIn(dir, "commit", "-m", "change "+name)
+	gitIn(dir, "push", "origin", "main")
+}
+
 // newSandbox makes a suspendable sandbox on a workspace.
 func (e *suspendEnv) newSandbox(id, wsDir string) (*snapSandbox, error) {
 	proxy := &localRunnerProxy{handler: runner.NewUnprivilegedHandler()}
