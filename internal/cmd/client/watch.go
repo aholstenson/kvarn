@@ -74,6 +74,12 @@ func NewPrinter() *Printer {
 	return newPrinter(os.Stdout, os.Stderr, time.Local)
 }
 
+// NewPrinterTo is NewPrinter with the output and error streams given, for a
+// command that draws other text between the events, such as a prompt.
+func NewPrinterTo(out, errOut io.Writer) *Printer {
+	return newPrinter(out, errOut, time.Local)
+}
+
 func newPrinter(out, errOut io.Writer, loc *time.Location) *Printer {
 	return &Printer{
 		out:       out,
