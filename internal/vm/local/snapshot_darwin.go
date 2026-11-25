@@ -205,7 +205,7 @@ func (p *Provider) Resume(_ context.Context, dir string, opts vm.ResumeOpts) (_ 
 
 	// The snapshot stays intact until the VM runs, so a failed resume can be
 	// tried again. On APFS the clones cost nothing.
-	files, err = newVMFiles()
+	files, err = p.newVMFiles()
 	if err != nil {
 		return nil, nil, err
 	}

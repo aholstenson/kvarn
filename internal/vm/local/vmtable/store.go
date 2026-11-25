@@ -1,7 +1,7 @@
-// Package vmtable persists the local VM provider's host-global VM table so
-// orphaned QEMU children left behind by an orchestrator crash can be reaped
-// on the next startup. The table is the source of truth for which temp files
-// belong to which PID; the in-memory map alone cannot survive a crash.
+// Package vmtable persists the VM table of one local VM provider: the QEMU
+// processes it started, with what tells each one apart from a later process
+// that has the same PID. A process that finds the table of a provider that
+// has exited can then stop the QEMU processes that it left running.
 package vmtable
 
 import (
@@ -15,9 +15,10 @@ import (
 	"github.com/aholstenson/kvarn/internal/config/atomicfile"
 )
 
-// Entry is one row in the on-disk VM table. PID + Comm together survive a
-// crash and a PID-recycle: a reaper that finds a live PID whose /proc/<pid>/comm
-// no longer matches the recorded Comm knows the original process is gone.
+// Entry is one row in the on-disk VM table. PID, Comm and CID together
+// survive a crash and a PID-recycle: a reaper that finds a live PID whose
+// /proc/<pid>/comm or guest CID no longer matches the entry knows the
+// original process is gone.
 type Entry struct {
 	ID        string `json:"id"`
 	PID       int    `json:"pid"`
@@ -41,9 +42,10 @@ type Store struct {
 	entries []Entry
 }
 
-// DefaultPath returns the standard VM table location under XDG_STATE_HOME,
-// falling back to ~/.config/kvarn/vms.json when no home directory is known.
-func DefaultPath() string {
+// LegacyPath returns the location of the host-wide VM table that kvarn
+// versions without run directories wrote, so that a newer version can stop
+// what such a version left running and remove the table.
+func LegacyPath() string {
 	if state := os.Getenv("XDG_STATE_HOME"); state != "" {
 		return filepath.Join(state, "kvarn", "vms.json")
 	}

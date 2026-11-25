@@ -10,7 +10,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/vm/local"
 )
 
-var _ = Describe("sweepStaleVMFiles", func() {
+var _ = Describe("SweepLegacyVMFiles", func() {
 	var dir string
 
 	write := func(name string) string {
@@ -28,7 +28,7 @@ var _ = Describe("sweepStaleVMFiles", func() {
 		dir = GinkgoT().TempDir()
 	})
 
-	It("removes every file a local VM leaves behind", func() {
+	It("removes every file an older version left in the temp directory", func() {
 		// The disk file carries the prefix and the rest are derived from its
 		// name, which is what lets two patterns cover all of them.
 		leftovers := []string{
@@ -40,7 +40,7 @@ var _ = Describe("sweepStaleVMFiles", func() {
 			write("kvarn-ovmf-vars-789.fd"),
 		}
 
-		local.SweepStaleVMFiles(dir)
+		local.SweepLegacyVMFiles(dir)
 
 		for _, path := range leftovers {
 			Expect(exists(path)).To(BeFalse(), "expected %s to be swept", path)
@@ -50,11 +50,12 @@ var _ = Describe("sweepStaleVMFiles", func() {
 	It("leaves files it does not own alone", func() {
 		keep := []string{
 			write("disk.qcow2"),
+			write("kvarn-run-1-aa"),
 			write("kvarn-sessions.db"),
 			write("some-other-tool.img"),
 		}
 
-		local.SweepStaleVMFiles(dir)
+		local.SweepLegacyVMFiles(dir)
 
 		for _, path := range keep {
 			Expect(exists(path)).To(BeTrue(), "expected %s to survive", path)
@@ -67,12 +68,12 @@ var _ = Describe("sweepStaleVMFiles", func() {
 		disk := filepath.Join(snap, "disk.img")
 		Expect(os.WriteFile(disk, []byte("x"), 0o600)).To(Succeed())
 
-		local.SweepStaleVMFiles(dir)
+		local.SweepLegacyVMFiles(dir)
 
 		Expect(exists(disk)).To(BeTrue())
 	})
 
 	It("is a no-op on a directory with nothing to sweep", func() {
-		Expect(func() { local.SweepStaleVMFiles(dir) }).NotTo(Panic())
+		Expect(func() { local.SweepLegacyVMFiles(dir) }).NotTo(Panic())
 	})
 })

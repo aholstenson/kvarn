@@ -114,7 +114,7 @@ var _ = Describe("Store", func() {
 		wg.Wait()
 	})
 
-	It("DefaultPath returns a stable absolute path", func() {
-		Expect(filepath.IsAbs(vmtable.DefaultPath())).To(BeTrue())
+	It("LegacyPath returns a stable absolute path", func() {
+		Expect(filepath.IsAbs(vmtable.LegacyPath())).To(BeTrue())
 	})
 })

@@ -244,7 +244,7 @@ func (p *Provider) Resume(ctx context.Context, dir string, opts vm.ResumeOpts) (
 	// The snapshot stays intact until the VM runs, so a failed resume can be
 	// tried again. QEMU writes to the disk and the OVMF variables, so those
 	// are copies; it only reads the state file, which it reads in place.
-	if err := inst.newResumeFiles(); err != nil {
+	if err := p.newResumeFiles(inst); err != nil {
 		return nil, nil, err
 	}
 	copies := []struct{ from, to string }{
@@ -316,33 +316,22 @@ func (p *Provider) Resume(ctx context.Context, dir string, opts vm.ResumeOpts) (
 	}, nil
 }
 
-// newResumeFiles names the temp files a resumed VM runs from. They use the
-// same prefixes as at create, so the startup sweep removes what a crash
-// leaves behind.
-func (inst *vmInstance) newResumeFiles() error {
-	f, err := os.CreateTemp("", "kvarn-disk-*.qcow2")
+// newResumeFiles names the files a resumed VM runs from in the run
+// directory, so the startup sweep of a later process removes what a crash
+// leaves behind. It creates none of them: the copies create them.
+func (p *Provider) newResumeFiles(inst *vmInstance) error {
+	run, err := p.run.get()
 	if err != nil {
-		return fmt.Errorf("create temp disk file: %w", err)
+		return err
 	}
-	name := f.Name()
-	f.Close()
-	// The copy creates the file, and refuses one that exists.
-	if err := os.Remove(name); err != nil {
-		return fmt.Errorf("clear temp disk file: %w", err)
+	base := run.newVMBase()
+	if err := checkSocketPath(base + ".qmp"); err != nil {
+		return err
 	}
-	inst.tmpDisk = name
-	inst.tmpSeed = name + ".cidata.iso"
-	inst.qmpSock = name + ".qmp"
-
-	v, err := os.CreateTemp("", "kvarn-ovmf-vars-*.fd")
-	if err != nil {
-		return fmt.Errorf("create temp OVMF vars file: %w", err)
-	}
-	inst.tmpVars = v.Name()
-	v.Close()
-	if err := os.Remove(inst.tmpVars); err != nil {
-		return fmt.Errorf("clear temp OVMF vars file: %w", err)
-	}
+	inst.tmpDisk = base + ".qcow2"
+	inst.tmpSeed = base + ".iso"
+	inst.tmpVars = base + ".vars"
+	inst.qmpSock = base + ".qmp"
 	return nil
 }
 

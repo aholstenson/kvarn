@@ -2,16 +2,12 @@
 
 package local
 
-import "github.com/aholstenson/kvarn/internal/vm/local/vmtable"
+import "golang.org/x/sys/unix"
 
 // ScanHighestQEMUCIDFromProc is exported for unit tests. It walks procRoot
 // (normally "/proc") to find the highest guest vsock CID held by running QEMU
 // processes.
 var ScanHighestQEMUCIDFromProc = scanHighestQEMUCIDFromProc
-
-// ReadCIDFromCmdline is exported for unit tests. It parses a single
-// /proc/<pid>/cmdline file and returns the vhost-vsock-pci guest-cid value.
-var ReadCIDFromCmdline = readCIDFromCmdline
 
 // ProcEntry mirrors the unexported procEntry so tests can construct fake
 // /proc snapshots without exporting the field-level details into production
@@ -42,14 +38,15 @@ func HighestCID(entries []ProcEntry) uint32 {
 	return highestCID(internal)
 }
 
-// ReapOrphans exposes the unexported reaper so tests can drive it against a
-// fake table and fake /proc snapshot.
-func ReapOrphans(table *vmtable.Store, entries []ProcEntry) {
-	internal := make([]procEntry, len(entries))
-	for i, e := range entries {
-		internal[i] = procEntry{pid: e.PID, cid: e.CID, comm: e.Comm}
-	}
-	reapOrphans(table, internal)
+// StartWithDeathSignal is exported for unit tests. It starts a command that
+// the kernel kills when this process exits.
+var StartWithDeathSignal = startWithDeathSignal
+
+// LockedThreadTID returns the ID of the OS thread that QEMU forks from.
+func LockedThreadTID() int {
+	var tid int
+	qemuThread.run(func() { tid = unix.Gettid() })
+	return tid
 }
 
 // NewProviderWithHighestCID creates a Provider pre-seeded as though highest is

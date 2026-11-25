@@ -153,10 +153,8 @@ func prepareSnapshotDir(dir string) error {
 	if tmp, err := filepath.Abs(os.TempDir()); err == nil && abs == tmp {
 		return errors.New("snapshot directory must not be the temp directory")
 	}
-	for _, pattern := range vmTempGlobs {
-		if ok, _ := filepath.Match(pattern, filepath.Base(abs)); ok {
-			return fmt.Errorf("snapshot directory name %q matches the stale VM file sweep", filepath.Base(abs))
-		}
+	if sweptName(filepath.Base(abs)) {
+		return fmt.Errorf("snapshot directory name %q matches the stale VM file sweep", filepath.Base(abs))
 	}
 
 	if err := os.MkdirAll(abs, 0o700); err != nil {

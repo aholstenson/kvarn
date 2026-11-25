@@ -43,8 +43,10 @@ var _ = Describe("snapshot directory", func() {
 		})
 
 		It("refuses a name the stale file sweep deletes", func() {
-			Expect(local.PrepareSnapshotDir(filepath.Join(root, "kvarn-disk-snap"))).
-				To(MatchError(ContainSubstring("sweep")))
+			for _, name := range []string{"kvarn-disk-snap", "kvarn-ovmf-vars-snap", "kvarn-run-snap", "kvarn-new-snap"} {
+				Expect(local.PrepareSnapshotDir(filepath.Join(root, name))).
+					To(MatchError(ContainSubstring("sweep")), name)
+			}
 		})
 	})
 

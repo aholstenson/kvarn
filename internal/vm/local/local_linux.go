@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/aholstenson/kvarn/internal/egress/link"
@@ -54,7 +55,9 @@ type Provider struct {
 	vms      map[string]*vmInstance
 	nextCID  atomic.Uint32
 	nextPort atomic.Uint32
-	table    *vmtable.Store
+	// run holds the temp files and the VM table of the VMs of this
+	// Provider.
+	run runHolder
 }
 
 var (
@@ -68,24 +71,24 @@ var (
 // reaches a rebuilt gateway.
 const gatewayMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
 
-// NewProvider creates a Provider, reaps any orphaned QEMU children left behind
-// by an earlier crash, and seeds the vsock CID counter above any CIDs still in
-// use so a fresh start can't collide with surviving guests.
+// NewProvider creates a Provider, cleans up after kvarn processes that have
+// exited, and seeds the vsock CID counter above any CIDs still in use so a
+// fresh start can't collide with surviving guests.
+//
+// The cleanup touches only the run directories that no live process holds,
+// so it is safe while other kvarn processes run VMs on this host. A QEMU
+// normally dies with the process that started it (see startQEMU); stopping
+// the ones that a dead run directory names covers what that misses.
 func NewProvider() *Provider {
 	p := &Provider{}
-
-	table, err := vmtable.Open(vmtable.DefaultPath())
-	if err != nil {
-		slog.Warn("vm table open failed; continuing without orphan reaping", "error", err)
-	} else {
-		p.table = table
-		reapOrphans(table, walkQEMUProcs("/proc"))
+	if _, err := p.run.get(); err != nil {
+		slog.Warn("could not create the VM run directory; the next VM tries again", "error", err)
 	}
 
-	// Reaping frees what the table knew about; this catches the rest — files
-	// from a VM whose table entry was never written, and files whose owning
-	// process died without cleaning up after itself.
-	sweepStaleVMFiles(os.TempDir())
+	tmp := os.TempDir()
+	sweepRunDirs(tmp, time.Now(), func(dir string) { reapRunDir(dir, "/proc", terminatePID) })
+	reapLegacyTable(vmtable.LegacyPath(), "/proc", terminatePID)
+	sweepLegacyVMFiles(tmp)
 
 	if highest := highestCID(walkQEMUProcs("/proc")); highest > 0 {
 		// allocateCID does nextCID.Add(1)+2, so storing (highest-2) makes the
@@ -203,6 +206,15 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 
 	log := slog.With("disk", base.DiskImagePath)
 
+	run, err := p.run.get()
+	if err != nil {
+		return nil, nil, err
+	}
+	vmBase := run.newVMBase()
+	if err := checkSocketPath(vmBase + ".qmp"); err != nil {
+		return nil, nil, err
+	}
+
 	// Track temp files for cleanup on failure.
 	var tmpDisk, tmpSeed, tmpVars, qmpSock string
 	var hostNet *qemuNetwork
@@ -230,12 +242,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	// own copy: the base image is read-only for the VM's whole life, and the
 	// disk is discarded on teardown, so there is nothing to gain from
 	// duplicating it. Boot no longer waits on a full-image copy.
-	tmpDiskFile, err := os.CreateTemp("", "kvarn-disk-*.qcow2")
-	if err != nil {
-		return nil, nil, fmt.Errorf("create temp disk file: %w", err)
-	}
-	tmpDisk = tmpDiskFile.Name()
-	tmpDiskFile.Close()
+	tmpDisk = vmBase + ".qcow2"
 
 	diskSize := opts.DiskSizeBytes
 	if diskSize == 0 {
@@ -302,7 +309,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	}
 
 	// Create cloud-init seed disk.
-	tmpSeed = tmpDisk + ".cidata.iso"
+	tmpSeed = vmBase + ".iso"
 	cloudInit := disk.CloudInitOpts{
 		Token:                     opts.Token,
 		VsockPort:                 vsockPort,
@@ -321,20 +328,13 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 		return nil, nil, fmt.Errorf("create cloud-init seed disk: %w", err)
 	}
 
-	// Copy OVMF_VARS to a writable per-VM temp file.
-	tmpVarsFile, err := os.CreateTemp("", "kvarn-ovmf-vars-*.fd")
-	if err != nil {
-		return nil, nil, fmt.Errorf("create temp OVMF vars file: %w", err)
-	}
-	tmpVars = tmpVarsFile.Name()
-	tmpVarsFile.Close()
-
+	// Copy OVMF_VARS to a writable per-VM file.
+	tmpVars = vmBase + ".vars"
 	if err := copyFile(ovmf.varsPath, tmpVars); err != nil {
 		return nil, nil, fmt.Errorf("copy OVMF vars: %w", err)
 	}
 
-	// Create QMP socket path.
-	qmpSock = tmpDisk + ".qmp"
+	qmpSock = vmBase + ".qmp"
 
 	// Bring up the netstack and proxy so they are ready before the VM
 	// starts emitting frames.
@@ -426,7 +426,7 @@ func (p *Provider) register(inst *vmInstance, maxLifetime time.Duration) {
 
 	// Persist before publishing so a crash between cmd.Start() and the table
 	// flush still leaves enough on disk for the next NewProvider to reap us.
-	if p.table != nil {
+	if table := p.run.table(); table != nil {
 		// /proc/<pid>/comm is truncated to 15 bytes; record exactly what /proc
 		// will report so the reaper's pid-recycle check is exact.
 		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", inst.cmd.Process.Pid))
@@ -445,7 +445,7 @@ func (p *Provider) register(inst *vmInstance, maxLifetime time.Duration) {
 		if !deadline.IsZero() {
 			entry.Deadline = deadline.UTC().Format(time.RFC3339Nano)
 		}
-		if err := p.table.Add(entry); err != nil {
+		if err := table.Add(entry); err != nil {
 			slog.Warn("failed to persist VM table entry; orphan reaping may miss this VM on crash", "vm", inst.id, "error", err)
 		}
 	}
@@ -469,7 +469,8 @@ func (p *Provider) register(inst *vmInstance, maxLifetime time.Duration) {
 
 // startQEMU starts QEMU with args and forwards its serial console. The
 // network device gets the VM end of hostNet as file descriptor 3. QEMU is
-// bound to ctx the way exec.CommandContext binds a process.
+// bound to ctx the way exec.CommandContext binds a process, and it dies with
+// this process (see startWithDeathSignal).
 func startQEMU(ctx context.Context, bin string, args []string, hostNet *qemuNetwork, onOutput func(string)) (*exec.Cmd, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.ExtraFiles = []*os.File{hostNet.vmFile}
@@ -481,7 +482,7 @@ func startQEMU(ctx context.Context, bin string, args []string, hostNet *qemuNetw
 	}
 	cmd.Stderr = cmd.Stdout // merge stderr into stdout
 
-	if err := cmd.Start(); err != nil {
+	if err := startWithDeathSignal(cmd); err != nil {
 		return nil, fmt.Errorf("start QEMU: %w", err)
 	}
 	// QEMU owns the VM end now; close our reference so the kernel can
@@ -501,6 +502,24 @@ func startQEMU(ctx context.Context, bin string, args []string, hostNet *qemuNetw
 		}
 	}()
 	return cmd, nil
+}
+
+// qemuThread is the thread every QEMU forks from.
+var qemuThread lockedThread
+
+// startWithDeathSignal starts cmd so that the kernel sends it SIGKILL when
+// this process exits, also on a crash. A QEMU that outlives the process is of
+// no use: its netstack and the vsock listener of its runner are in this
+// process. The signal goes out when the forking thread exits, so the fork
+// happens on qemuThread, which lives as long as the process.
+func startWithDeathSignal(cmd *exec.Cmd) error {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
+	var err error
+	qemuThread.run(func() { err = cmd.Start() })
+	return err
 }
 
 // qemuNetwork is the host side of one VM's network: the netstack the guest
@@ -628,10 +647,11 @@ func (p *Provider) put(inst *vmInstance) {
 
 // forget removes the VM table entry of id.
 func (p *Provider) forget(id string) {
-	if p.table == nil {
+	table := p.run.table()
+	if table == nil {
 		return
 	}
-	if err := p.table.Remove(id); err != nil {
+	if err := table.Remove(id); err != nil {
 		slog.Warn("failed to remove VM table entry", "vm", id, "error", err)
 	}
 }
@@ -770,74 +790,6 @@ func (p *Provider) inUse(match func(*vmInstance) bool) bool {
 	return false
 }
 
-// reapOrphans terminates QEMU children left behind by an earlier orchestrator
-// run. It is called from NewProvider before any new VMs are admitted so the
-// host is free of stale CIDs, temp files, and resource holders.
-//
-// The table is authoritative for what to clean up: every recorded entry whose
-// PID is gone has its temp files removed; every entry whose PID is alive and
-// whose /proc/<pid>/comm still matches is SIGTERMed (then SIGKILLed) and
-// likewise cleaned. A live PID with a mismatching comm has been recycled by
-// the kernel; we skip the kill but still drop temp files we own.
-//
-// A second pass over running QEMU processes catches the case where the
-// orchestrator crashed after starting a guest but before persisting its entry:
-// any qemu-system-* process with a managed guest-cid (> 2) that we don't know
-// about gets terminated. Its temp files are not named by any entry, so
-// sweepStaleVMFiles collects them by prefix once this returns.
-func reapOrphans(table *vmtable.Store, procs []procEntry) {
-	known := make(map[int]bool, len(table.List()))
-	for _, entry := range table.List() {
-		known[entry.PID] = true
-		alive, comm := procStatus(entry.PID)
-		if !alive {
-			cleanupOrphanFiles(entry)
-			_ = table.Remove(entry.ID)
-			slog.Info("reaped orphan VM (already dead)", "vm", entry.ID, "pid", entry.PID, "cid", entry.CID)
-			continue
-		}
-		if entry.Comm != "" && comm != "" && comm != entry.Comm {
-			// PID belongs to someone else now; do not signal it.
-			cleanupOrphanFiles(entry)
-			_ = table.Remove(entry.ID)
-			slog.Info("reaped orphan VM (pid recycled)", "vm", entry.ID, "pid", entry.PID, "recorded_comm", entry.Comm, "current_comm", comm)
-			continue
-		}
-		terminatePID(entry.PID)
-		cleanupOrphanFiles(entry)
-		_ = table.Remove(entry.ID)
-		slog.Warn("reaped orphan VM", "vm", entry.ID, "pid", entry.PID, "cid", entry.CID, "reason", "left over from previous orchestrator run")
-	}
-
-	// Second pass: any qemu-system process holding a managed CID that's not
-	// in the table is still ours by descent (no other tool on this host uses
-	// vhost-vsock-pci CIDs in our range), so reap it. Temp files are not
-	// known here and will be left behind.
-	for _, p := range procs {
-		if known[p.pid] {
-			continue
-		}
-		if !isQEMUComm(p.comm) {
-			continue
-		}
-		if p.cid <= 2 {
-			continue
-		}
-		terminatePID(p.pid)
-		slog.Warn("reaped orphan VM not in table", "pid", p.pid, "cid", p.cid, "comm", p.comm)
-	}
-}
-
-// procStatus reports whether pid currently exists and returns its comm.
-// A pid that cannot be read is treated as gone.
-func procStatus(pid int) (alive bool, comm string) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-	if err != nil {
-		return false, ""
-	}
-	return true, strings.TrimRight(string(data), "\n")
-}
-
 // terminatePID sends SIGTERM, waits up to 5s for the process to exit, then
 // escalates to SIGKILL. Bounded so reaping cannot stall the orchestrator
 // boot indefinitely on a stuck guest.
@@ -857,18 +809,7 @@ func terminatePID(pid int) {
 	_ = proc.Kill()
 }
 
-// cleanupOrphanFiles removes the on-disk artifacts recorded for a reaped VM.
-// Best-effort: a missing file is fine, errors are swallowed because the entry
-// is about to be dropped from the table either way.
-func cleanupOrphanFiles(e vmtable.Entry) {
-	for _, p := range []string{e.TmpDisk, e.TmpSeed, e.TmpVars, e.QMPSock} {
-		if p != "" {
-			_ = os.Remove(p)
-		}
-	}
-}
-
-// procEntry is one /proc/<pid> snapshot used by orphan reaping and CID seeding.
+// procEntry is one /proc/<pid> snapshot used by CID seeding.
 // cid is 0 when the process is not a vhost-vsock-pci guest.
 type procEntry struct {
 	pid  int
@@ -877,9 +818,8 @@ type procEntry struct {
 }
 
 // walkQEMUProcs scans procRoot for numeric PID directories and returns a
-// snapshot of each one with its guest-cid (if any) and comm. It is the shared
-// foundation for both CID seeding and orphan reaping; both consumers filter
-// the slice further. procRoot is a parameter so tests can supply a fake tree.
+// snapshot of each one with its guest-cid (if any) and comm, for CID
+// seeding. procRoot is a parameter so tests can supply a fake tree.
 func walkQEMUProcs(procRoot string) []procEntry {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
@@ -931,39 +871,6 @@ func readComm(path string) string {
 		return ""
 	}
 	return strings.TrimRight(string(data), "\n")
-}
-
-// isQEMUComm reports whether comm looks like a QEMU process. Linux truncates
-// /proc/<pid>/comm to 15 bytes so "qemu-system-x86_64" appears as
-// "qemu-system-x86"; matching by the stable "qemu-system" prefix is robust
-// across both x86_64 and aarch64 builds.
-func isQEMUComm(comm string) bool {
-	return strings.HasPrefix(comm, "qemu-system")
-}
-
-// readCIDFromCmdline reads a /proc/<pid>/cmdline file and returns the
-// vhost-vsock-pci guest-cid value if present, or 0 otherwise.
-func readCIDFromCmdline(cmdlinePath string) uint32 {
-	data, err := os.ReadFile(cmdlinePath)
-	if err != nil {
-		return 0
-	}
-	// /proc/<pid>/cmdline separates argv elements with NUL bytes.
-	args := strings.Split(string(data), "\x00")
-	for _, arg := range args {
-		if !strings.HasPrefix(arg, "vhost-vsock-pci,") {
-			continue
-		}
-		for _, part := range strings.Split(arg, ",") {
-			if strings.HasPrefix(part, "guest-cid=") {
-				val, err := strconv.ParseUint(strings.TrimPrefix(part, "guest-cid="), 10, 32)
-				if err == nil {
-					return uint32(val)
-				}
-			}
-		}
-	}
-	return 0
 }
 
 func findQEMU() (string, error) {

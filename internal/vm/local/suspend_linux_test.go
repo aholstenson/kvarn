@@ -42,8 +42,8 @@ var _ = Describe("linux suspend and resume", Ordered, func() {
 		if image == "" {
 			Skip("KVARN_VM_IMAGE is not set")
 		}
-		// The zero value, not NewProvider: the startup sweep and the orphan
-		// reaper would act on VMs that another process on this host runs.
+		// The zero value makes its run directory on first use and skips
+		// the startup cleanup, which these specs do not test.
 		provider = &local.Provider{}
 		ctx = context.Background()
 	})

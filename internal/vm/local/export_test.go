@@ -3,11 +3,38 @@ package local
 import (
 	"context"
 	"runtime"
+
+	"github.com/aholstenson/kvarn/internal/vm/local/vmtable"
 )
 
-// SweepStaleVMFiles is exported for unit tests. It removes VM temp files left
-// in a directory by a previous orchestrator.
-var SweepStaleVMFiles = sweepStaleVMFiles
+// SweepLegacyVMFiles is exported for unit tests. It removes the VM temp files
+// that an older kvarn version left directly in a directory.
+var SweepLegacyVMFiles = sweepLegacyVMFiles
+
+// ReadCIDFromCmdline is exported for unit tests. It parses a single
+// /proc/<pid>/cmdline file and returns the vhost-vsock-pci guest-cid value.
+var ReadCIDFromCmdline = readCIDFromCmdline
+
+// CheckSocketPath is exported for unit tests.
+var CheckSocketPath = checkSocketPath
+
+// ReapRunDir and ReapLegacyTable are exported for unit tests against a fake
+// /proc tree and a recording terminate function.
+var (
+	ReapRunDir      = reapRunDir
+	ReapLegacyTable = reapLegacyTable
+)
+
+// OrphanVerdict reads the state of the PID of e from procRoot and tells
+// whether the reaper would stop it.
+func OrphanVerdict(e vmtable.Entry, procRoot string) (bool, string) {
+	return orphanVerdict(e, readProcState(procRoot, e.PID))
+}
+
+// LockedThread runs functions on one locked OS thread, for unit tests.
+type LockedThread struct{ t lockedThread }
+
+func (l *LockedThread) Run(fn func()) { l.t.run(fn) }
 
 // PrepareSnapshotDir is exported for unit tests. It creates or accepts an
 // empty directory for a new snapshot.

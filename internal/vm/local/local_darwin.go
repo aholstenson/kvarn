@@ -36,16 +36,24 @@ const gatewayMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
 type Provider struct {
 	mu  sync.Mutex
 	vms map[string]*vmInstance
+	// run holds the temp files of the VMs of this Provider.
+	run runHolder
 }
 
 // NewProvider creates a Provider for macOS using Apple Virtualization
-// Framework, and clears VM temp files left by an earlier run. There are no
-// orphan processes to reap here: a Virtualization.framework VM lives in the
-// orchestrator's address space and dies with it. Its disk does not, so sweeping
-// is the whole cleanup story.
+// Framework, and removes the VM temp files of processes that have exited.
+// There are no orphan processes to stop here: a Virtualization.framework VM
+// lives in the address space of the process that started it and dies with
+// it. Its disk does not, so the sweep is all the cleanup there is.
 func NewProvider() *Provider {
-	sweepStaleVMFiles(os.TempDir())
-	return &Provider{}
+	p := &Provider{}
+	if _, err := p.run.get(); err != nil {
+		slog.Warn("could not create the VM run directory; the next VM tries again", "error", err)
+	}
+	tmp := os.TempDir()
+	sweepRunDirs(tmp, time.Now(), nil)
+	sweepLegacyVMFiles(tmp)
+	return p
 }
 
 var (
@@ -66,29 +74,24 @@ type vmInstance struct {
 	net     *hostNetwork
 }
 
-// vmFiles are the per-VM files a VM runs from. All of them are in the temp
-// directory under the kvarn-disk- prefix, so the startup sweep removes what a
-// crash leaves behind.
+// vmFiles are the per-VM files a VM runs from. All of them are in the run
+// directory of the Provider, so the startup sweep of a later process removes
+// what a crash leaves behind.
 type vmFiles struct {
 	disk  string
 	seed  string
 	nvram string
 }
 
-// newVMFiles reserves a unique disk name in the temp directory and derives
-// the other names from it. The disk file itself is not kept: the clone or
-// copy that fills it must create it.
-func newVMFiles() (vmFiles, error) {
-	f, err := os.CreateTemp("", "kvarn-disk-*.img")
+// newVMFiles names the files of a new VM in the run directory. It creates
+// none of them: the clone or copy that fills the disk must create it.
+func (p *Provider) newVMFiles() (vmFiles, error) {
+	run, err := p.run.get()
 	if err != nil {
-		return vmFiles{}, fmt.Errorf("create temp disk file: %w", err)
+		return vmFiles{}, err
 	}
-	name := f.Name()
-	f.Close()
-	if err := os.Remove(name); err != nil {
-		return vmFiles{}, fmt.Errorf("clear temp disk file: %w", err)
-	}
-	return vmFiles{disk: name, seed: name + ".cidata.iso", nvram: name + ".nvram"}, nil
+	base := run.newVMBase()
+	return vmFiles{disk: base + ".img", seed: base + ".iso", nvram: base + ".nvram"}, nil
 }
 
 func (f vmFiles) remove() {
@@ -148,7 +151,7 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	log.Info("image file", "file", "disk", "size", info.Size())
 
 	// Give this VM its own raw disk.
-	files, err = newVMFiles()
+	files, err = p.newVMFiles()
 	if err != nil {
 		return nil, nil, err
 	}
