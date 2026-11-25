@@ -515,6 +515,10 @@ type ServiceOpts struct {
 	// DeliveryRetryWindow is how long a delivery keeps retrying a transient
 	// failure. Zero uses DefaultDeliveryRetryWindow.
 	DeliveryRetryWindow time.Duration
+	// AbandonedBranchRetention is how long a branch that a delivery left on
+	// the forge without a pull request stays there before it is deleted.
+	// Zero turns the deletion off.
+	AbandonedBranchRetention time.Duration
 
 	Provider            vm.Provider
 	CreateOpts          vm.CreateOpts
@@ -654,6 +658,7 @@ func NewServiceWithOpts(opts ServiceOpts) *Service {
 	s.reattach = opts.SandboxReattacher
 	s.startDispatcher(opts.Dispatch)
 	s.startInteractivePolicy()
+	s.startBranchSweep(opts.AbandonedBranchRetention)
 	go s.answerPendingChats(s.shutdownCtx)
 	return s
 }

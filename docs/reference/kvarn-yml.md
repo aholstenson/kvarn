@@ -453,6 +453,12 @@ or the comment an earlier attempt may have created before it creates one. A
 refusal from the forge, such as a rejected push, fails the job at once. Cancel a
 job to stop a waiting delivery. A step that has already landed stays.
 
+A delivery can fail or be cancelled after its push and before its pull request
+is opened. The branch then stays on the forge for a week
+(`--abandoned-branch-retention`), so you can open the pull request yourself.
+After that, kvarn deletes the branch. It keeps the branch if somebody pushed to
+it or if an open pull request uses it.
+
 `new-pull-request` in a run started against an existing pull request commits
 onto that pull request instead. Naming one asks for the work to land there, and
 a second pull request would only target the first one's head branch.
