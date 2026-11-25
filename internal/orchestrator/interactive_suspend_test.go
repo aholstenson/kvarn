@@ -21,6 +21,7 @@ import (
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/agent"
+	"github.com/aholstenson/kvarn/internal/boottime"
 	"github.com/aholstenson/kvarn/internal/config/credential"
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
 	"github.com/aholstenson/kvarn/internal/config/project"
@@ -453,6 +454,24 @@ var _ = Describe("Suspending and resuming interactive sessions", func() {
 		}
 		return out
 	}
+	boots := func(id string) []session.BootTimingEvent {
+		list, err := env.sessionMgr.ListEvents(ctx, id, 0, 10000)
+		Expect(err).NotTo(HaveOccurred())
+		var out []session.BootTimingEvent
+		for _, we := range list {
+			if e, ok := we.Event.(session.BootTimingEvent); ok {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	phaseNames := func(e session.BootTimingEvent) []string {
+		var names []string
+		for _, p := range e.Phases {
+			names = append(names, p.Name)
+		}
+		return names
+	}
 	turnsEnded := func(id string) func() int {
 		return func() int {
 			list, err := env.sessionMgr.ListEvents(ctx, id, 0, 10000)
@@ -544,6 +563,39 @@ var _ = Describe("Suspending and resuming interactive sessions", func() {
 		Expect(env.agent.restores()).To(BeEmpty(), "the conversation stayed in memory")
 		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
 		Expect(suspendInfo(id).SnapshotDir).To(BeEmpty(), "the snapshot is used up")
+	})
+
+	It("reports the phases of the first boot and of a resume from the snapshot", func() {
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+		send(svc, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+
+		events := boots(id)
+		Expect(events).To(HaveLen(2))
+		Expect(events[0].Kind).To(Equal(boottime.KindStart))
+		Expect(phaseNames(events[0])).To(ContainElements(
+			boottime.Backlog, boottime.Clone, boottime.Config, boottime.Admission))
+		Expect(events[0].Total).To(BeNumerically(">", 0))
+		Expect(events[1].Kind).To(Equal(boottime.KindSnapshotResume))
+		Expect(phaseNames(events[1])).To(ContainElements(
+			boottime.Admission, boottime.SnapshotRestore, boottime.RunnerConnect))
+	})
+
+	It("reports a resume from the checkpoint as a cold resume", func() {
+		env.provider.unsupported = true
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(svc)
+		suspendNow(svc, id)
+		send(svc, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+
+		events := boots(id)
+		Expect(events).To(HaveLen(2))
+		Expect(events[1].Kind).To(Equal(boottime.KindColdResume))
+		Expect(phaseNames(events[1])).To(ContainElement(boottime.Admission))
+		Expect(phaseNames(events[1])).NotTo(ContainElement(boottime.Clone), "a cold resume ships the session's clone")
 	})
 
 	It("boots from the checkpoint when the provider cannot make a snapshot", func() {

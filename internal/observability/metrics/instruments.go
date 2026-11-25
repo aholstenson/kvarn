@@ -22,6 +22,7 @@ type Instruments struct {
 	AuthAttempts    metric.Int64Counter
 	AdmissionWait   metric.Float64Histogram
 	AdmissionDenies metric.Int64Counter
+	BootPhase       metric.Float64Histogram
 	sessionsActive  metric.Int64ObservableGauge
 	schedCPUUsed    metric.Int64ObservableGauge
 	schedCPUAvail   metric.Int64ObservableGauge
@@ -109,6 +110,15 @@ func NewInstruments(m metric.Meter, sessions SessionCounter, sched SchedulerSamp
 	if ins.AdmissionDenies, err = m.Int64Counter("kvarn.scheduler.admission_denied",
 		metric.WithDescription("Jobs refused admission, by reason")); err != nil {
 		return nil, fmt.Errorf("scheduler.admission_denied: %w", err)
+	}
+	// Boot phases run from tens of milliseconds (the guest configuration) to
+	// many minutes (a cold dependency install), so the buckets cover that
+	// range instead of the SDK's default buckets, which suit milliseconds.
+	if ins.BootPhase, err = m.Float64Histogram("kvarn.sandbox.boot_phase_seconds",
+		metric.WithDescription("Time each phase of a sandbox boot took; the phase \"total\" is the whole boot"),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600, 1200)); err != nil {
+		return nil, fmt.Errorf("sandbox.boot_phase: %w", err)
 	}
 
 	if sessions != nil {
@@ -257,6 +267,18 @@ func (i *Instruments) RecordAdmissionWait(ctx context.Context, project, mode str
 	}
 	i.AdmissionWait.Record(ctx, seconds, metric.WithAttributes(
 		attrStr("project", project), attrStr("mode", mode),
+	))
+}
+
+// RecordBootPhase records how long one phase of a sandbox boot took; nil-safe.
+// kind is "start", "snapshot_resume" or "cold_resume", so a resume does not
+// skew the times of a first boot.
+func (i *Instruments) RecordBootPhase(ctx context.Context, project, kind, phase string, seconds float64) {
+	if i == nil {
+		return
+	}
+	i.BootPhase.Record(ctx, seconds, metric.WithAttributes(
+		attrStr("project", project), attrStr("kind", kind), attrStr("phase", phase),
 	))
 }
 

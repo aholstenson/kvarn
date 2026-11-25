@@ -18,6 +18,7 @@ import (
 
 	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/agent/repocontext"
+	"github.com/aholstenson/kvarn/internal/boottime"
 	"github.com/aholstenson/kvarn/internal/config/atomicfile"
 	"github.com/aholstenson/kvarn/internal/config/limits"
 	"github.com/aholstenson/kvarn/internal/orchestrator/scheduler"
@@ -438,8 +439,11 @@ func (r *interactiveRun) resume(reason string) error {
 	log.Info("resuming interactive session")
 	s.sessionMgr.UpdateState(r.termCtx, r.id, session.StateResuming, "Resuming")
 
+	timing := boottime.New()
 	priority := jobPriority(r.spec.proj, r.mode.Name) + resumePriorityBoost
+	stopAdmission := timing.Measure(boottime.Admission)
 	lease, err := s.acquireRunLease(r.ctx, r.spec, r.cfg, r.mode.Name, priority, session.StateResuming, log)
+	stopAdmission()
 	if err != nil {
 		return r.resumeFailed(err)
 	}
@@ -447,7 +451,7 @@ func (r *interactiveRun) resume(reason string) error {
 	method := session.LifecycleCheckpoint
 	var snapErr error
 	if dir := r.snapshotToUse(); dir != "" {
-		if err := r.resumeSnapshot(dir, lease); err == nil {
+		if err := r.resumeSnapshot(dir, lease, timing); err == nil {
 			method = session.LifecycleMemorySnapshot
 			// The guest has moved on from the snapshot, so what is left of it
 			// is stale.
@@ -470,7 +474,7 @@ func (r *interactiveRun) resume(reason string) error {
 			lease.Release()
 			return r.ctx.Err()
 		}
-		if err := r.rehydrate(lease); err != nil {
+		if err := r.rehydrate(lease, timing); err != nil {
 			return r.resumeFailed(err)
 		}
 	}
@@ -488,6 +492,13 @@ func (r *interactiveRun) resume(reason string) error {
 	}
 	s.sessionMgr.EmitEvent(r.termCtx, r.id, event)
 	log.Info("interactive session resumed", "method", method, "duration", duration)
+	// A cold resume keeps the phases of a snapshot that did not resume, which
+	// is time the person waited too.
+	kind := boottime.KindColdResume
+	if method == session.LifecycleMemorySnapshot {
+		kind = boottime.KindSnapshotResume
+	}
+	s.reportBoot(r.termCtx, r.id, r.spec.proj.Name, kind, timing, log)
 	return nil
 }
 
@@ -519,8 +530,9 @@ func (r *interactiveRun) snapshotToUse() string {
 }
 
 // resumeSnapshot resumes the VM saved in dir and attaches it. On failure it
-// gives back everything it took except the lease.
-func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease) error {
+// gives back everything it took except the lease. timing receives the
+// phases.
+func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timing *boottime.Timeline) error {
 	s, log := r.s, r.log
 	ctx := r.ctx
 	suspender := s.provider.(vm.Suspender)
@@ -547,6 +559,7 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease) error
 		return err
 	}
 	tail := sandbox.NewConsoleTail()
+	stopRestore := timing.Measure(boottime.SnapshotRestore)
 	instance, conn, err := suspender.Resume(ctx, filepath.Join(dir, vmSnapshotDir), vm.ResumeOpts{
 		OnConsoleOutput: func(output string) {
 			tail.Add(output)
@@ -554,9 +567,13 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease) error
 		},
 		Network: network,
 	})
+	stopRestore()
 	if err != nil {
 		return fmt.Errorf("resume the VM: %w", err)
 	}
+	// The runner registers again after a restore, and this phase includes
+	// the restore of the conversation of a reattached session.
+	stopConnect := timing.Measure(boottime.RunnerConnect)
 
 	var sb Sandbox
 	var conv agent.InteractiveConversation
@@ -601,13 +618,17 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease) error
 		sb = reattached
 	}
 
+	stopConnect()
 	if bp, ok := sb.(interface{ BareProxy() *sandbox.BridgeProxy }); ok && bp.BareProxy() != nil {
 		bp.BareProxy().AttachConsole(tail)
 	}
 	// A provider replaces a CA that is close to its end, and the guest must
 	// trust the new one before its next TLS connection.
 	if len(instance.ProxyCAPEM) > 0 && !bytes.Equal(instance.ProxyCAPEM, prevCA) {
-		if err := sandbox.InstallProxyCA(ctx, bareRunner(sb), instance.ProxyCAPEM); err != nil {
+		stopCA := timing.Measure(boottime.GuestConfig)
+		err := sandbox.InstallProxyCA(ctx, bareRunner(sb), instance.ProxyCAPEM)
+		stopCA()
+		if err != nil {
 			_ = conv.Close()
 			sb.Close()
 			return fmt.Errorf("install the new proxy CA: %w", err)
@@ -634,8 +655,9 @@ func bareRunner(sb Sandbox) sandbox.RunnerProxy {
 
 // rehydrate boots a fresh VM from the checkpoint commit the stored
 // conversation names, runs the setup steps and restores the conversation on
-// it. It takes over lease, and gives it back when it fails.
-func (r *interactiveRun) rehydrate(lease scheduler.Lease) error {
+// it. It takes over lease, and gives it back when it fails. timing receives
+// the boot phases.
+func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timeline) error {
 	s, log := r.s, r.log
 	ia, ok := s.agent.(agent.InteractiveAgent)
 	if !ok {
@@ -688,6 +710,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease) error {
 			lease:       lease,
 			attachments: files,
 		},
+		timing: timing,
 	}, log)
 	if err != nil {
 		return err

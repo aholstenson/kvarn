@@ -10,6 +10,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/agent/coding"
 	"github.com/aholstenson/kvarn/internal/agent/repocontext"
 	"github.com/aholstenson/kvarn/internal/attachment"
+	"github.com/aholstenson/kvarn/internal/boottime"
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
 	modelcfg "github.com/aholstenson/kvarn/internal/config/model"
 	"github.com/aholstenson/kvarn/internal/config/project"
@@ -71,6 +72,11 @@ type prepareOpts struct {
 	// host clone instead of starting a run from the forge. Nil for a normal
 	// start.
 	rehydrate *rehydrateOpts
+
+	// timing receives the boot phases. The caller that sets it reports the
+	// boot. When it is nil, prepareRun measures a start itself and reports it
+	// once the sandbox is ready.
+	timing *boottime.Timeline
 }
 
 // rehydrateOpts are what a cold resume of an interactive session brings to
@@ -121,12 +127,18 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	if opts.rehydrate != nil {
 		return s.prepareRehydrate(ctx, spec, opts, fr, branch, log)
 	}
+	timing := opts.timing
+	if timing == nil {
+		timing = s.newStartTimeline(ctx, sessionID)
+	}
 	forgeCfg, forgeImpl, creds, cloneURL := fr.cfg, fr.impl, fr.creds, fr.cloneURL
 
 	// The clone and the kvarn.yml read that follows it are bounded separately
 	// from the capacity pool, which cannot account for them: the footprint
 	// they resolve is the very thing the pool admits against.
+	stopStaging := timing.Measure(boottime.Staging)
 	releaseStaging, err := s.enterStaging(ctx, sessionID, log)
+	stopStaging()
 	if err != nil {
 		log.Error("staging failed", "error", err)
 		return nil, err
@@ -136,6 +148,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	log.Info("cloning repository", "url", gitscm.RedactURL(cloneURL), "branch", branch, "destination", cloneDir)
 	s.sessionMgr.UpdateState(ctx, sessionID, session.StateCloning, "Cloning repository")
 	cloneStart := time.Now()
+	stopClone := timing.Measure(boottime.Clone)
 
 	// Pick the SCM to use for cloning.
 	var scmImpl scm.SCM
@@ -166,7 +179,9 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 			return nil, fmt.Errorf("clone repository: %w", err)
 		}
 	}
+	stopClone()
 	log.Info("clone complete", "duration", logging.Elapsed(cloneStart))
+	stopConfig := timing.Measure(boottime.Config)
 
 	// Load project config from cloned repo.
 	cfg, err := projconfig.Load(cloneDir)
@@ -204,6 +219,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// the agent and the delivery read it, so it is resolved once, here, as soon
 	// as the repository's own block and the chosen mode are both known.
 	prBehavior := s.resolvePRBehavior(ctx, proj, forgeCfg, cfg, opts.userDefaults, mode.Name, log)
+	stopConfig()
 
 	// A run on a pull request that may commit is the one that can be asked to
 	// merge, so its base branch is fetched into the clone before the transfer
@@ -215,7 +231,9 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// request from one is refused when the job is submitted.
 	mergeBaseSHA := ""
 	if spec.pr != nil && mode.WritesChanges() && !opts.noMerge {
+		stopMergeBase := timing.Measure(boottime.MergeBase)
 		mergeBaseSHA = s.prepareMergeBase(ctx, proj, cloneURL, cloneDir, branch, spec.baseBranch, creds, log)
+		stopMergeBase()
 	}
 
 	// The footprint is known, so the clone permit has done its job. Handing it
@@ -224,7 +242,9 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// instead of the clones.
 	releaseStaging()
 
+	stopAdmission := timing.Measure(boottime.Admission)
 	lease, err := s.acquireRunLease(ctx, spec, cfg, modeName, jobPriority(proj, modeName), "", log)
+	stopAdmission()
 	if err != nil {
 		return nil, err
 	}
@@ -242,9 +262,13 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		prBehavior:  prBehavior,
 		attachments: spec.attachments,
 		lease:       lease,
+		timing:      timing,
 	}, log)
 	if err != nil {
 		return nil, err
+	}
+	if opts.timing == nil {
+		s.reportBoot(ctx, sessionID, proj.Name, boottime.KindStart, timing, log)
 	}
 
 	return &preparedRun{
@@ -281,7 +305,9 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 
 	lease := rh.lease
 	if lease == nil {
+		stopAdmission := opts.timing.Measure(boottime.Admission)
 		lease, err = s.acquireRunLease(ctx, spec, cfg, opts.modeName, rh.priority, session.StateResuming, log)
+		stopAdmission()
 		if err != nil {
 			return nil, err
 		}
@@ -298,6 +324,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		attachments: rh.attachments,
 		lease:       lease,
 		holdState:   session.StateResuming,
+		timing:      opts.timing,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -326,6 +353,8 @@ type bootOpts struct {
 	// holdState, when set, is the state shown during the boot in place of the
 	// states a fresh run goes through.
 	holdState session.State
+	// timing receives the boot phases, or is nil.
+	timing *boottime.Timeline
 }
 
 // bootSandbox boots the run's VM from the clone and runs the setup steps.
@@ -386,6 +415,7 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 		Secrets:       secretEnv,
 		Attachments:   vmAttachments,
 		OnEvent:       s.makeEventAdapterHolding(ctx, sessionID, opts.holdState),
+		Timing:        opts.timing,
 	})
 	if err != nil {
 		log.Error("sandbox start failed", "error", err)
@@ -403,7 +433,10 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 
 		onStepDone := s.makeStepCallback(ctx, sessionID)
 		onOutput := s.makeOutputCallback(ctx, sessionID)
-		if _, err := sess.RunSetup(ctx, cfg, onStepDone, onOutput); err != nil {
+		stopSetup := opts.timing.Measure(boottime.Setup)
+		_, err := sess.RunSetup(ctx, cfg, onStepDone, onOutput)
+		stopSetup()
+		if err != nil {
 			log.Error("setup failed", "error", err)
 			sess.Close()
 			return nil, fmt.Errorf("setup: %w", err)
