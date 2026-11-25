@@ -121,8 +121,10 @@ func (s *Service) cancelSession(ctx context.Context, sess *session.Session, caus
 	// A job still in the backlog has no context to cancel, so it is stopped
 	// where it lives: the same conditional move out of pending that the
 	// dispatcher uses to claim it. Whoever's move lands first wins, and a lost
-	// race falls through to the running path below — by then the dispatcher has
-	// registered the run, so the cancel finds it there.
+	// race falls through to the running path below. The dispatcher claims and
+	// registers the run under claimMu, so the cancel finds the run there.
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
 	if sess.State == session.StatePending {
 		cancelled, err := s.sessionMgr.TransitionPending(ctx, sess.ID, session.PendingTransition{
 			State:   session.StateCancelled,

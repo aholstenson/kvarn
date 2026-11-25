@@ -48,3 +48,11 @@ func SetCARotateMarginForTest(d time.Duration) func() {
 	caRotateMargin = d
 	return func() { caRotateMargin = prev }
 }
+
+// SetClaimHookForTest makes the dispatcher call hook after it claims a
+// backlog entry and before it registers the entry's run.
+func (s *Service) SetClaimHookForTest(hook func(sessionID string)) {
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	s.claimHook = hook
+}

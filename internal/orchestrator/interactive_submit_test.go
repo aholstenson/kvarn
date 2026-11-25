@@ -2,6 +2,7 @@ package orchestrator_test
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -236,5 +237,34 @@ var _ = Describe("Chat deliveries across a restart", func() {
 		h.send(second, id, "keep going")
 		Eventually(h.turnsEnded(id), "20s").Should(Equal(2))
 		h.settlesAs(id, session.StateAwaitingInput)
+	})
+})
+
+var _ = Describe("Closing a chat while it is dispatched", func() {
+	It("finds the run that the dispatcher has just claimed", func() {
+		h := newChatHarness()
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		claimed := make(chan string, 1)
+		release := make(chan struct{})
+		svc.SetClaimHookForTest(func(id string) {
+			claimed <- id
+			<-release
+		})
+		id := h.start(svc)
+		Eventually(claimed, "10s").Should(Receive(Equal(id)))
+
+		ended := make(chan error, 1)
+		go func() {
+			_, err := svc.EndSession(h.ctx, &v1.EndSessionRequest{SessionId: id})
+			ended <- err
+		}()
+		Consistently(ended, "200ms").ShouldNot(Receive(), "the close waits for the claim to register its run")
+		close(release)
+		Eventually(ended, "10s").Should(Receive(BeNil()))
+
+		h.settlesAs(id, session.StateCompleted)
+		Consistently(h.state(id), "500ms").Should(Equal(session.StateCompleted))
+		Expect(h.env.chat.received()).To(BeEmpty(), "no turn runs in a closed session")
+		Expect(filepath.Join(h.env.jobsDir, "interactive", id)).NotTo(BeAnExistingFile())
 	})
 })

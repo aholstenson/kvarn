@@ -331,6 +331,25 @@ func (s *Service) closeInteractive(ctx context.Context, sess *session.Session, c
 		message = endMessage(cause)
 	}
 
+	// A run can come into being while the session is closed: the dispatcher
+	// claims a pending session, or a message restores a suspended one. Both
+	// are held off until the close has decided, and the session is read
+	// again under the locks, so the close either finds the run or knows that
+	// none will start.
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	fresh, err := s.sessionMgr.Get(ctx, sess.ID)
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+	}
+	if fresh.State.IsTerminal() {
+		return connect.Errorf(connect.CodeFailedPrecondition,
+			"session %s has already finished (%s)", fresh.ID, fresh.State)
+	}
+	sess = fresh
+
 	if sess.State == session.StatePending {
 		moved, err := s.sessionMgr.TransitionPending(ctx, sess.ID, session.PendingTransition{State: final, Message: message})
 		if err != nil {

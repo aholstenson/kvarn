@@ -268,7 +268,11 @@ func (d *dispatcher) perProjectCap(candidates []*session.Session) int {
 func (d *dispatcher) dispatch(ctx context.Context, sess *session.Session) bool {
 	// Claiming before anything else is what settles the race with CancelJob:
 	// both sides attempt the same conditional move out of pending and exactly
-	// one wins. Everything after this point owns the session.
+	// one wins. Everything after this point owns the session. The claim and
+	// the registration of the run happen under claimMu, so a cancel that lost
+	// the claim finds the run to cancel.
+	d.svc.claimMu.Lock()
+	defer d.svc.claimMu.Unlock()
 	claimed, err := d.svc.sessionMgr.TransitionPending(ctx, sess.ID, session.PendingTransition{
 		State:   session.StateQueued,
 		Message: "Dispatched; preparing to clone",
@@ -279,6 +283,9 @@ func (d *dispatcher) dispatch(ctx context.Context, sess *session.Session) bool {
 	}
 	if !claimed {
 		return false
+	}
+	if hook := d.svc.claimHook; hook != nil {
+		hook(sess.ID)
 	}
 
 	log := slog.With("session_id", sess.ID, "project", sess.ProjectName, "mode", sess.Mode)

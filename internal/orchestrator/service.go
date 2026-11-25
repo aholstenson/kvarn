@@ -482,6 +482,14 @@ type Service struct {
 	// budgetMu orders the budget raises of interactive sessions with each
 	// other and with a run that reads the raised total as it starts.
 	budgetMu sync.Mutex
+	// claimMu makes the dispatcher's claim of a backlog entry and the
+	// registration of its run one step for a cancel or a close: the cancel
+	// sees the entry still pending, or the run registered, never the gap
+	// between the two.
+	claimMu sync.Mutex
+	// claimHook, when set, runs between a claim and the registration of its
+	// run. Tests use it to hold the dispatcher in that gap.
+	claimHook func(sessionID string)
 	// pressure is what waits for capacity an idle session could give back.
 	pressure pressureState
 }
