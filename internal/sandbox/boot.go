@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aholstenson/kvarn/internal/boottime"
 	"github.com/aholstenson/kvarn/internal/dispatch"
 	"github.com/aholstenson/kvarn/internal/vm"
 )
@@ -141,7 +142,9 @@ func bootVMOnce(
 		emit(opts, ConsoleOutputEvent{Output: output})
 	}
 
+	stopCreate := opts.Timing.Measure(boottime.VMCreate)
 	instance, runnerConn, err := opts.Provider.Create(ctx, createOpts)
+	stopCreate()
 	if err != nil {
 		return nil, fmt.Errorf("create VM: %w", err)
 	}
@@ -161,6 +164,8 @@ func bootVMOnce(
 	b.link.replace(instance, bridgeListener)
 	b.closers = append(b.closers, b.link.closeListener)
 
+	stopConnect := opts.Timing.Measure(boottime.RunnerConnect)
+	defer stopConnect()
 	timer := time.NewTimer(runnerRegisterTimeout)
 	defer timer.Stop()
 	select {

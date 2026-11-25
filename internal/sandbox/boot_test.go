@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aholstenson/kvarn/internal/boottime"
 	"github.com/aholstenson/kvarn/internal/dispatch"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	"github.com/aholstenson/kvarn/internal/vm"
@@ -191,6 +192,24 @@ var _ = Describe("VM boot", func() {
 
 		Expect(consoleOutput()).To(ContainElement(
 			And(ContainSubstring("VM boot failed"), ContainSubstring("attempt 2 of 3"))))
+	})
+
+	It("records the VM create and the runner connect of every attempt as one phase each", func() {
+		provider.outcomes = []bootOutcome{bootSilent, bootRegisters}
+		timing := boottime.New()
+		opts.Timing = timing
+
+		_, release, err := sandbox.BootVMForTest(context.Background(), opts, registry)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(release)
+
+		phases := timing.Phases()
+		Expect(phases).To(HaveLen(2))
+		Expect(phases[0].Name).To(Equal(boottime.VMCreate))
+		Expect(phases[1].Name).To(Equal(boottime.RunnerConnect))
+		// The first runner never registers, so its wait runs the whole
+		// registration timeout and is part of the phase.
+		Expect(phases[1].Duration).To(BeNumerically(">=", 100*time.Millisecond))
 	})
 
 	It("boots a new VM when Create fails", func() {

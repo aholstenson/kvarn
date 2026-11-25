@@ -15,6 +15,7 @@ import (
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/attachment"
+	"github.com/aholstenson/kvarn/internal/boottime"
 	"github.com/aholstenson/kvarn/internal/dispatch"
 	egressproxy "github.com/aholstenson/kvarn/internal/egress/proxy"
 	"github.com/aholstenson/kvarn/internal/project"
@@ -207,6 +208,9 @@ type Opts struct {
 	// over the network before it can download anything. Nil leaves every flake
 	// reference as the config resolved it.
 	NixpkgsRev NixpkgsRevFunc
+
+	// Timing receives how long each boot phase takes. Nil measures nothing.
+	Timing *boottime.Timeline
 
 	OnEvent func(Event)
 }
@@ -564,6 +568,7 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	proxy.AttachConsole(booted.console)
 	sess.bareProxy = proxy
 
+	stopGuestConfig := opts.Timing.Measure(boottime.GuestConfig)
 	// Establish trust in the egress proxy before anything below it opens a
 	// TLS connection from inside the VM. Everything that follows — the file
 	// transfer's git operations, the cache restore, `nix profile add`, and every
@@ -589,10 +594,12 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	if err := ConfigureIdentity(ctx, proxy, opts.CommitIdentity); err != nil {
 		return nil, fmt.Errorf("configure git identity: %w", err)
 	}
+	stopGuestConfig()
 
 	// Transfer files.
 	if opts.Transferer != nil && opts.SourceDir != "" {
 		emit(opts, TransferringEvent{})
+		stopTransfer := opts.Timing.Measure(boottime.Transfer)
 		uploadOpts := transfer.Options{
 			SkipFile: opts.SkipFile,
 			OnProgress: func(sent, total int64) {
@@ -614,6 +621,7 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 				return nil, fmt.Errorf("check out worktree in guest: %w", err)
 			}
 		}
+		stopTransfer()
 	}
 
 	// Pin the base commit while the workspace is still exactly what was
@@ -631,10 +639,12 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	// state and corrupt the install.
 	if len(cacheLayers) > 0 && opts.CacheProvider != nil {
 		emit(opts, CacheRestoringEvent{})
+		stopCache := opts.Timing.Measure(boottime.CacheRestore)
 		emitFn := func(e Event) { emit(opts, e) }
 		if err := RestoreCache(ctx, proxy, opts.CacheProvider, cacheLayers, emitFn); err != nil {
 			return nil, fmt.Errorf("restore cache: %w", err)
 		}
+		stopCache()
 		sess.cacheProvider = opts.CacheProvider
 		sess.projectID = opts.ProjectID
 		sess.cacheLayers = cacheLayers
@@ -644,14 +654,17 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	// Install dependencies if configured.
 	if len(deps) > 0 {
 		emit(opts, DependenciesInstallingEvent{})
+		stopDeps := opts.Timing.Measure(boottime.Dependencies)
 		if err := InstallDependencies(ctx, proxy, deps, func(stdout, stderr string) {
 			emit(opts, DependencyOutputEvent{Stdout: stdout, Stderr: stderr})
 		}); err != nil {
 			return nil, sess.annotateEgress(fmt.Errorf("install dependencies: %w", err))
 		}
+		stopDeps()
 		emit(opts, DependenciesInstalledEvent{})
 	}
 
+	stopTools := opts.Timing.Measure(boottime.Tools)
 	// Write curated, user, and secret environment to /etc/profile.d so
 	// privileged `su -l` execs pick them up. This happens with or without a
 	// project config, because the run directories are named there too.
@@ -693,6 +706,7 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 		}
 		emit(opts, ToolProvisionedEvent{Tool: step.Tool})
 	}
+	stopTools()
 
 	return sess, nil
 }
