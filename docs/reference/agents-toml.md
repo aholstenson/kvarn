@@ -82,7 +82,8 @@ max_steps = 80
 `class` picks the tier; the model keys from the table above are then applied on
 top of whichever class was selected. Setting `model` bypasses the class's model
 without bypassing the rest of its settings. Agent names are `explore`, `plan`,
-`general-purpose`, `worker` and `validator`; any other name is an error.
+`general-purpose`, `worker`, `validator` and `interactive`; any other name is
+an error.
 
 `worker` changes files, so a read-only mode does not offer it. It shares
 `coding-agent-fast` with `explore`; give it an `[agents.worker]` block to move
@@ -105,6 +106,20 @@ prompt step does.
 [agents.validator]
 class = "coding-agent"
 max_steps = 40
+```
+
+`interactive` is the main agent of an
+[interactive session](#interactive-sessions) (a chat started with
+`kvarn chat start`). A person waits for each reply, so you can give the chat a
+faster or a stronger model than unattended jobs use. Without an
+`[agents.interactive]` block the chat runs on `coding-agent`, exactly like the
+main loop of a job, and `--model` moves it too. With a block, `--model` does
+not apply to it.
+
+```toml
+# Reply faster in chats.
+[agents.interactive]
+class = "coding-agent-fast"
 ```
 
 Provider API keys are never read from this file. They live in the `[llm]`
@@ -142,6 +157,36 @@ one agent mode: a built-in (`auto`, `implement`, `fix`, `feedback`,
 `resolve-conflicts`, `review`, `research`) or one a repository defines under `modes:` in its
 [`kvarn.yml`](kvarn-yml.md#modes).
 
+### Interactive sessions
+
+An interactive session (a chat) has a budget of its own. It does not use
+`max_cost_usd` or a `[defaults.jobs.<mode>]` block, whichever mode the chat runs
+in, because a chat of many turns spends on a different scale than one job run.
+
+```toml
+[defaults.interactive]
+max_cost_usd = 20.0
+max_turn_cost_usd = 5.0
+max_cost_ceiling_usd = 80.0
+```
+
+| Key | Type | Built-in | Notes |
+| --- | --- | --- | --- |
+| `max_cost_usd` | float | `20.00` | Session total: the most all turns together may spend, across suspends and restarts. When the session reaches it, the running turn stops and no new turn starts until a client raises the total. Submitting the work that exists stays possible. |
+| `max_turn_cost_usd` | float | `5.00` | The most one turn may spend. When a turn reaches it, that turn stops and the session waits; the next message starts a turn with a fresh turn budget. |
+| `max_cost_ceiling_usd` | float | 4 × `max_cost_usd` | The highest value a client may raise the session total to, with `kvarn chat budget`, `/budget` in the chat, or the `RaiseSessionBudget` RPC. |
+| `max_validation_retries` | int | as for a job | Additional agent passes when a submit fails a required validation step. Without a value it resolves as for a job in the session's mode. |
+
+All values must be positive (`max_validation_retries` may be `0`). In one block,
+`max_turn_cost_usd` must not be greater than `max_cost_usd`, and
+`max_cost_ceiling_usd` must not be less than `max_cost_usd`. A block that breaks
+these rules is an error, and the error names the block and the key.
+
+The agent gets the soft warning at `warn_threshold` of the session total, as in
+a job. A raise replaces the session total for that session only, and the
+session keeps it across suspends and restarts. After a raise, the warning can
+come again at `warn_threshold` of the new total.
+
 ## Resolution order
 
 `max_cost_usd` and `max_validation_retries` resolve in five steps, highest
@@ -154,6 +199,19 @@ precedence first:
 5. the built-in fallback
 
 `warn_threshold` resolves `defaults` → built-in.
+
+The budget of an interactive session resolves in three steps, per key:
+
+1. `projects.<name>.interactive` in [`projects.toml`](projects-toml.md#interactive-sessions)
+2. `defaults.interactive` in this file
+3. the built-in interactive default
+
+It never falls back to the job caps. Without a configured
+`max_cost_ceiling_usd`, the ceiling is 4 × the resolved `max_cost_usd`. A
+ceiling from one layer that is less than a `max_cost_usd` from another is raised
+to `max_cost_usd`. `max_validation_retries` has one more step: without a value
+in an interactive block, it resolves with the five steps above, for the mode the
+session runs in.
 
 `report_cost_on_pr` and `report_worklog_on_pr` used to live in this file's
 `[defaults]` block. They now resolve with the pull-request content they gate;

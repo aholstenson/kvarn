@@ -51,6 +51,31 @@ Omitting these keys does **not** mean unlimited — the built-in fallbacks are
 The full cascade, including the user-level defaults in `agents.toml`, is in
 [`agents.toml`](agents-toml.md#resolution-order).
 
+### Interactive sessions
+
+`[projects.<name>.interactive]` sets the budget of an interactive session (a
+chat) in this project. It takes the same keys as `[defaults.interactive]` in
+[`agents.toml`](agents-toml.md#interactive-sessions) and overrides that block
+key by key:
+
+```toml
+[projects.my-project.interactive]
+max_cost_usd = 50.0
+max_turn_cost_usd = 10.0
+```
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `max_cost_usd` | float | Session total over all turns. |
+| `max_turn_cost_usd` | float | The most one turn may spend. |
+| `max_cost_ceiling_usd` | float | The highest value a client may raise the session total to. |
+| `max_validation_retries` | int | Additional agent passes when a submit fails a required validation step. |
+
+A chat never takes `max_cost_usd` or a `jobs.<mode>` block of the project: those
+are for one job run. The same rules as in `agents.toml` apply to the values, and
+a block that breaks them makes the project fail to load with an error that names
+`[projects.<name>.interactive]`.
+
 `report_cost_on_pr` and `report_worklog_on_pr` used to sit here too. They now
 live in the `pull_request` table below, with the content they gate. The old
 top-level spelling is still read, and kvarn logs a warning naming the file when

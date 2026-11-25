@@ -87,6 +87,60 @@ budget. To make it cheaper, move the `validator` agent to a cheaper class in
 For local jobs, `kvarn local job --max-validation-retries N` does the same; it
 defaults to `0` there, since you are watching.
 
+## Budget an interactive session
+
+A chat started with `kvarn chat start` has a budget of its own. The per-job caps
+above do not apply to it. It has two caps and a ceiling:
+
+- **Session total** (`max_cost_usd`, built-in **$20**): the most all turns
+  together may spend. The total counts across suspends and orchestrator
+  restarts.
+- **Turn cap** (`max_turn_cost_usd`, built-in **$5**): the most one turn may
+  spend. It stops one runaway turn before it takes the whole total.
+- **Ceiling** (`max_cost_ceiling_usd`, built-in 4 × the session total): the
+  highest value the session total may be raised to.
+
+Set a house default in [`agents.toml`](../reference/agents-toml.md#interactive-sessions)
+and override it per project in
+[`projects.toml`](../reference/projects-toml.md#interactive-sessions):
+
+```toml
+# agents.toml
+[defaults.interactive]
+max_cost_usd = 30.0
+max_turn_cost_usd = 5.0
+
+# projects.toml
+[projects.my-project.interactive]
+max_cost_usd = 50.0
+max_cost_ceiling_usd = 150.0
+```
+
+When a turn reaches the turn cap, the turn stops with the outcome
+`budget_reached` and the session waits. The next message starts a new turn with
+a fresh turn budget.
+
+When the session reaches its total, the running turn stops and the session does
+not start a new turn. The chat shows how far you can raise it:
+
+```
+[budget] reached: $20.00 of $20.00 spent; raise it with /budget or 'kvarn chat budget', up to $80.00
+```
+
+Raise it in the chat with `/budget 40`, or from a script:
+
+```sh
+kvarn chat budget <session-id> 40
+```
+
+The new total applies to that session only and stays after a suspend or a
+restart. The orchestrator refuses a value above the ceiling, or a value that is
+not above what the session has spent. You can also submit the work that exists
+without a raise.
+
+To give chats a cheaper or faster model, see the `interactive` agent in
+[`agents.toml`](../reference/agents-toml.md#per-agent-overrides).
+
 ## Choose what the pull-request comment carries
 
 ```toml
