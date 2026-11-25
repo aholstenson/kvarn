@@ -259,6 +259,12 @@ type Session struct {
 	// StateAwaitingInput and StateSuspended, and is suspended rather than
 	// failed or requeued when the orchestrator restarts.
 	Interactive bool
+	// BudgetMaxUSD is the session total a client raised an interactive
+	// session's budget to, or 0 when nobody raised it and the session runs on
+	// the budget its configuration resolves. It replaces only the session
+	// total; the turn cap and the ceiling still come from configuration. Only
+	// Manager.RaiseBudget changes it, so UpdateSession never writes it.
+	BudgetMaxUSD float64
 }
 
 // PullRequestText is the text kvarn last wrote to a pull request, one field at
@@ -602,6 +608,11 @@ const (
 	// TurnOutcomeFailed is a turn the agent could not finish because of an
 	// error. The session survives it.
 	TurnOutcomeFailed TurnOutcome = 4
+	// TurnOutcomeBudget is a turn stopped because it reached a budget: the
+	// cap on one turn, or the session total. A BudgetEvent before the end of
+	// the turn says which. The session survives it; after the session total,
+	// the next turn waits for a raise.
+	TurnOutcomeBudget TurnOutcome = 5
 )
 
 // TurnEvent brackets one turn of an interactive session: the work the agent
@@ -678,6 +689,70 @@ type CheckpointEvent struct {
 }
 
 func (CheckpointEvent) isSessionEvent() {}
+
+// BudgetEventKind is what a BudgetEvent reports.
+type BudgetEventKind int
+
+const (
+	// BudgetReached is the session total spent. The turn in progress stops,
+	// and no new turn starts until a client raises the budget. Submitting the
+	// work that exists stays possible.
+	BudgetReached BudgetEventKind = 1
+	// BudgetRaised is a client that set a new session total.
+	BudgetRaised BudgetEventKind = 2
+	// BudgetTurnCapReached is one turn that reached the cap on a single turn.
+	// That turn stops; the next message starts a new turn with a fresh turn
+	// budget.
+	BudgetTurnCapReached BudgetEventKind = 3
+)
+
+// BudgetEvent records a change in the budget of an interactive session. The
+// CostEvent of a job run reports the same spend; this event adds what only a
+// chat has: a turn cap, a ceiling, and who raised the total.
+type BudgetEvent struct {
+	SessionID string
+	Kind      BudgetEventKind
+	// SpentUSD is what the session has spent in all, at the moment of the
+	// event.
+	SpentUSD float64
+	// LimitUSD is the session total in force after the event. For
+	// BudgetRaised it is the new total.
+	LimitUSD float64
+	// PreviousLimitUSD is the session total before a raise. Set only for
+	// BudgetRaised.
+	PreviousLimitUSD float64
+	// CeilingUSD is the highest value the session total may be raised to.
+	CeilingUSD float64
+	// TurnSpentUSD and TurnLimitUSD are what the turn spent and the turn cap.
+	// Set only for BudgetTurnCapReached.
+	TurnSpentUSD float64
+	TurnLimitUSD float64
+	// Turn is the turn the event happened in, or 0 for a raise between turns.
+	Turn int
+	// KeyID is the API key that raised the budget. Set only for BudgetRaised,
+	// and empty when auth is disabled.
+	KeyID string
+}
+
+func (BudgetEvent) isSessionEvent() {}
+
+// BudgetRaise is a client's request to set the session total of an
+// interactive session, after the caller checked it with
+// limits.ValidateRaise.
+type BudgetRaise struct {
+	// MaxUSD is the new session total.
+	MaxUSD float64
+	// PreviousUSD is the session total before the raise.
+	PreviousUSD float64
+	// SpentUSD is what the session has spent.
+	SpentUSD float64
+	// CeilingUSD is the session's ceiling, recorded on the event.
+	CeilingUSD float64
+	// Turn is the turn in progress, or 0 between turns.
+	Turn int
+	// KeyID is the API key that asked. Empty when auth is disabled.
+	KeyID string
+}
 
 // WatchEvent pairs an Event with the durable sequence number assigned when it
 // was persisted. Seq is 0 for ephemeral events (broadcast live-only, never
@@ -818,6 +893,12 @@ type Manager interface {
 	GetSuspendInfo(ctx context.Context, id string) (*SuspendInfo, error)
 	// DeleteSuspendInfo removes the record, if there is one.
 	DeleteSuspendInfo(ctx context.Context, id string) error
+	// RaiseBudget stores raise.MaxUSD as the session's BudgetMaxUSD and
+	// then records and broadcasts a BudgetEvent of kind BudgetRaised. It does
+	// not check the value: limits.ValidateRaise does that first. The new
+	// total is stored before the event, so a reader that sees the event also
+	// sees the total.
+	RaiseBudget(ctx context.Context, id string, raise BudgetRaise) error
 }
 
 // UserMessage is a message a user sends to an interactive session.

@@ -255,6 +255,17 @@ var _ = Describe("interactive session payload codecs", func() {
 		Entry("checkpoint", CheckpointEvent{
 			SessionID: "s1", Turn: 4, Commit: "0123abcd", ChangedFiles: 7,
 		}, kindCheckpoint),
+		Entry("budget reached", BudgetEvent{
+			SessionID: "s1", Kind: BudgetReached, SpentUSD: 20.01, LimitUSD: 20, CeilingUSD: 80, Turn: 6,
+		}, kindBudget),
+		Entry("budget raised", BudgetEvent{
+			SessionID: "s1", Kind: BudgetRaised, SpentUSD: 20.01, LimitUSD: 40, PreviousLimitUSD: 20,
+			CeilingUSD: 80, KeyID: "key-1",
+		}, kindBudget),
+		Entry("turn cap reached", BudgetEvent{
+			SessionID: "s1", Kind: BudgetTurnCapReached, SpentUSD: 12, LimitUSD: 20, CeilingUSD: 80,
+			TurnSpentUSD: 5.2, TurnLimitUSD: 5, Turn: 3,
+		}, kindBudget),
 	)
 
 	It("keeps attachment content out of a user message payload", func() {

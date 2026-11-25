@@ -119,15 +119,15 @@ func (s *Store) CreateSession(ctx context.Context, sess *session.Session) (retEr
 		    pull_request_url, pr_ref, head_branch, base_branch, parent_session_id, cost_json,
 		    created_at, updated_at,
 		    key_id, priority, attempts, queued_at, idempotency_key, continuation, metadata_json,
-		    validation_json, attachments_json, pr_written_json, interactive)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    validation_json, attachments_json, pr_written_json, interactive, budget_max_usd)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		row.ID, row.ProjectName, row.Prompt, row.Mode, row.ModeSpecJSON, row.Result,
 		row.State, row.Message,
 		row.Error, row.PullRequestURL, row.PRRef, row.HeadBranch, row.BaseBranch,
 		row.ParentSessionID, row.CostJSON, row.CreatedAt, row.UpdatedAt,
 		row.KeyID, row.Priority, row.Attempts, row.QueuedAt, row.IdempotencyKey,
 		row.Continuation, row.MetadataJSON, row.ValidationJSON, row.AttachmentsJSON,
-		row.PRWrittenJSON, row.Interactive,
+		row.PRWrittenJSON, row.Interactive, row.BudgetMaxUSD,
 	)
 	if isUniqueViolation(err) {
 		return session.ErrIdempotencyConflict
@@ -177,7 +177,7 @@ const sessionColumns = `id, project_name, prompt, mode, mode_spec_json, result_t
 	`message, error, pull_request_url, ` +
 	`pr_ref, head_branch, base_branch, parent_session_id, cost_json, created_at, updated_at, ` +
 	`key_id, priority, attempts, queued_at, idempotency_key, continuation, metadata_json, ` +
-	`validation_json, attachments_json, pr_written_json, interactive`
+	`validation_json, attachments_json, pr_written_json, interactive, budget_max_usd`
 
 func scanSession(scan func(dest ...any) error) (*session.Session, error) {
 	var r session.Row
@@ -187,7 +187,7 @@ func scanSession(scan func(dest ...any) error) (*session.Session, error) {
 		&r.ParentSessionID, &r.CostJSON, &r.CreatedAt, &r.UpdatedAt,
 		&r.KeyID, &r.Priority, &r.Attempts, &r.QueuedAt, &r.IdempotencyKey,
 		&r.Continuation, &r.MetadataJSON, &r.ValidationJSON, &r.AttachmentsJSON,
-		&r.PRWrittenJSON, &r.Interactive); err != nil {
+		&r.PRWrittenJSON, &r.Interactive, &r.BudgetMaxUSD); err != nil {
 		return nil, err
 	}
 	return session.RowToSession(r)
@@ -994,6 +994,28 @@ func (s *Store) AppendUserMessage(ctx context.Context, msg session.MessageAppend
 
 // PutTranscript stores the transcript of a session, replacing the one stored
 // before.
+// SetBudget records the session total a client raised the session's budget
+// to. It is the only write of the column: UpdateSession leaves it alone, so a
+// caller that holds an older copy of the session cannot undo a raise.
+func (s *Store) SetBudget(ctx context.Context, id string, maxUSD float64) error {
+	var res sql.Result
+	err := retryBusy(func() error {
+		var err error
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE sessions SET budget_max_usd = ? WHERE id = ?`, maxUSD, id)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("set budget: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("set budget: %w", err)
+	} else if n == 0 {
+		return fmt.Errorf("session %q not found", id)
+	}
+	return nil
+}
+
 func (s *Store) PutTranscript(ctx context.Context, sessionID string, data []byte) error {
 	if data == nil {
 		// The column is NOT NULL, and an empty transcript is still one.

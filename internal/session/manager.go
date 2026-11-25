@@ -276,6 +276,22 @@ func (m *manager) AddUserMessage(ctx context.Context, id string, msg UserMessage
 	return pe.Seq, false, nil
 }
 
+func (m *manager) RaiseBudget(ctx context.Context, id string, raise BudgetRaise) error {
+	if err := m.store.SetBudget(ctx, id, raise.MaxUSD); err != nil {
+		return err
+	}
+	return m.persistAndBroadcast(ctx, id, BudgetEvent{
+		SessionID:        id,
+		Kind:             BudgetRaised,
+		SpentUSD:         raise.SpentUSD,
+		LimitUSD:         raise.MaxUSD,
+		PreviousLimitUSD: raise.PreviousUSD,
+		CeilingUSD:       raise.CeilingUSD,
+		Turn:             raise.Turn,
+		KeyID:            raise.KeyID,
+	})
+}
+
 func (m *manager) PutTranscript(ctx context.Context, id string, data []byte) error {
 	return m.store.PutTranscript(ctx, id, data)
 }

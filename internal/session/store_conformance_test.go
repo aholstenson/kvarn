@@ -1410,6 +1410,40 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 				})
 			})
 
+			Describe("budget override", func() {
+				It("stores a raised session total that UpdateSession does not undo", func() {
+					Expect(store.CreateSession(ctx, interactive("chat", session.StateAwaitingInput))).To(Succeed())
+					got, err := store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.BudgetMaxUSD).To(BeZero(), "a new session runs on its configured budget")
+
+					// A copy read before the raise, written back after it.
+					stale, err := store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+
+					Expect(store.SetBudget(ctx, "chat", 42.5)).To(Succeed())
+					got, err = store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.BudgetMaxUSD).To(Equal(42.5))
+
+					stale.Message = "turn ended"
+					Expect(store.UpdateSession(ctx, stale)).To(Succeed())
+					got, err = store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.Message).To(Equal("turn ended"))
+					Expect(got.BudgetMaxUSD).To(Equal(42.5))
+
+					listed, err := store.ListSessions(ctx, session.SessionFilter{})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(listed).To(HaveLen(1))
+					Expect(listed[0].BudgetMaxUSD).To(Equal(42.5))
+				})
+
+				It("refuses a budget for a session that does not exist", func() {
+					Expect(store.SetBudget(ctx, "ghost", 10)).To(HaveOccurred())
+				})
+			})
+
 			Describe("suspend info", func() {
 				It("saves, replaces, reads and deletes the record", func() {
 					Expect(store.CreateSession(ctx, interactive("chat", session.StateSuspended))).To(Succeed())

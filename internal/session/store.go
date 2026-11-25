@@ -289,6 +289,13 @@ type Store interface {
 	// does not exist is not an error.
 	DeleteSuspendInfo(ctx context.Context, sessionID string) error
 
+	// SetBudget stores the session total a client raised an interactive
+	// session's budget to, as the session's BudgetMaxUSD. It is the only
+	// write of that field after creation: UpdateSession leaves it alone, so a
+	// caller that holds an older copy of the session cannot undo a raise. It
+	// returns an error when the session does not exist.
+	SetBudget(ctx context.Context, id string, maxUSD float64) error
+
 	// PruneTerminalBefore deletes terminal sessions whose created_at is before
 	// cutoff; their events, transcript, SuspendInfo and message keys cascade.
 	// Attachment content that no remaining session or message refers to is

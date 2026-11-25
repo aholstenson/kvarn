@@ -506,6 +506,39 @@ var _ = Describe("Manager", func() {
 		Expect(err).To(MatchError(session.ErrSuspendInfoNotFound))
 	})
 
+	It("raises the budget: stores the new total, then records and broadcasts the event", func() {
+		sess, err := mgr.Create(ctx, session.CreateParams{ProjectName: "proj", Prompt: "p", Mode: "auto", Interactive: true})
+		Expect(err).NotTo(HaveOccurred())
+		ch, err := mgr.Watch(ctx, sess.ID, 0)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(mgr.RaiseBudget(ctx, sess.ID, session.BudgetRaise{
+			MaxUSD: 40, PreviousUSD: 20, SpentUSD: 20.5, CeilingUSD: 80, KeyID: "key-1",
+		})).To(Succeed())
+
+		got, err := mgr.Get(ctx, sess.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.BudgetMaxUSD).To(Equal(40.0))
+
+		want := session.BudgetEvent{
+			SessionID: sess.ID, Kind: session.BudgetRaised, SpentUSD: 20.5,
+			LimitUSD: 40, PreviousLimitUSD: 20, CeilingUSD: 80, KeyID: "key-1",
+		}
+		var live session.WatchEvent
+		Eventually(ch).Should(Receive(&live))
+		Expect(live.Event).To(Equal(want))
+		Expect(live.Seq).To(BeNumerically(">", 0))
+
+		history, err := mgr.ListEvents(ctx, sess.ID, 0, 0)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(history).To(HaveLen(1))
+		Expect(history[0].Event).To(Equal(want))
+	})
+
+	It("records nothing when the session to raise does not exist", func() {
+		Expect(mgr.RaiseBudget(ctx, "ghost", session.BudgetRaise{MaxUSD: 10})).To(HaveOccurred())
+	})
+
 	It("knows the interactive states and keeps them out of the terminal and restartable sets", func() {
 		for _, st := range []session.State{
 			session.StateAwaitingInput, session.StateSuspending,

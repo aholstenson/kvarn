@@ -323,6 +323,18 @@ func (m *memStore) AppendUserMessage(_ context.Context, msg MessageAppend) (Pers
 	return ev, false, nil
 }
 
+func (m *memStore) SetBudget(_ context.Context, id string, maxUSD float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.sessions[id]
+	if !ok {
+		return fmt.Errorf("session %q not found", id)
+	}
+	row.BudgetMaxUSD = maxUSD
+	m.sessions[id] = row
+	return nil
+}
+
 func (m *memStore) PutTranscript(_ context.Context, sessionID string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

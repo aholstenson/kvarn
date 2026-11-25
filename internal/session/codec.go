@@ -34,6 +34,7 @@ const (
 	kindTurn            = "turn"
 	kindLifecycle       = "lifecycle"
 	kindCheckpoint      = "checkpoint"
+	kindBudget          = "budget"
 )
 
 // TurnEventKind is the durable kind of a TurnEvent. Exported for stores that
@@ -98,6 +99,9 @@ type Row struct {
 	// object, or "" when it wrote none.
 	PRWrittenJSON string
 	Interactive   bool
+	// BudgetMaxUSD is the raised session total, 0 when none. Only
+	// Store.SetBudget writes it after creation.
+	BudgetMaxUSD float64
 }
 
 // SessionToRow converts a Session into its persisted Row form, marshalling the
@@ -162,6 +166,7 @@ func SessionToRow(s *Session) (Row, error) {
 		AttachmentsJSON: attachmentsJSON,
 		PRWrittenJSON:   prWrittenJSON,
 		Interactive:     s.Interactive,
+		BudgetMaxUSD:    s.BudgetMaxUSD,
 	}, nil
 }
 
@@ -223,6 +228,7 @@ func RowToSession(r Row) (*Session, error) {
 
 		PullRequestWritten: prWritten,
 		Interactive:        r.Interactive,
+		BudgetMaxUSD:       r.BudgetMaxUSD,
 	}, nil
 }
 
@@ -439,6 +445,19 @@ type checkpointPayload struct {
 	ChangedFiles int    `json:"changed_files"`
 }
 
+type budgetPayload struct {
+	SessionID        string  `json:"session_id"`
+	Kind             int     `json:"kind"`
+	SpentUSD         float64 `json:"spent_usd"`
+	LimitUSD         float64 `json:"limit_usd"`
+	PreviousLimitUSD float64 `json:"previous_limit_usd,omitempty"`
+	CeilingUSD       float64 `json:"ceiling_usd"`
+	TurnSpentUSD     float64 `json:"turn_spent_usd,omitempty"`
+	TurnLimitUSD     float64 `json:"turn_limit_usd,omitempty"`
+	Turn             int     `json:"turn,omitempty"`
+	KeyID            string  `json:"key_id,omitempty"`
+}
+
 // encodeEvent maps a session Event to its durable (kind, payload). The boolean
 // return is false for events that are broadcast live-only (ephemeral) — the
 // caller must not persist those. Payloads are capped at payloadCap.
@@ -646,6 +665,20 @@ func encodeEvent(e Event) (kind string, payload []byte, durable bool, err error)
 		}
 		b, err := json.Marshal(p)
 		return kindCheckpoint, b, true, err
+	case BudgetEvent:
+		b, err := json.Marshal(budgetPayload{
+			SessionID:        ev.SessionID,
+			Kind:             int(ev.Kind),
+			SpentUSD:         ev.SpentUSD,
+			LimitUSD:         ev.LimitUSD,
+			PreviousLimitUSD: ev.PreviousLimitUSD,
+			CeilingUSD:       ev.CeilingUSD,
+			TurnSpentUSD:     ev.TurnSpentUSD,
+			TurnLimitUSD:     ev.TurnLimitUSD,
+			Turn:             ev.Turn,
+			KeyID:            ev.KeyID,
+		})
+		return kindBudget, b, true, err
 	default:
 		return "", nil, false, nil
 	}
@@ -830,6 +863,23 @@ func decodeEvent(kind string, payload []byte) (Event, error) {
 			Turn:         p.Turn,
 			Commit:       p.Commit,
 			ChangedFiles: p.ChangedFiles,
+		}, nil
+	case kindBudget:
+		var p budgetPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return nil, err
+		}
+		return BudgetEvent{
+			SessionID:        p.SessionID,
+			Kind:             BudgetEventKind(p.Kind),
+			SpentUSD:         p.SpentUSD,
+			LimitUSD:         p.LimitUSD,
+			PreviousLimitUSD: p.PreviousLimitUSD,
+			CeilingUSD:       p.CeilingUSD,
+			TurnSpentUSD:     p.TurnSpentUSD,
+			TurnLimitUSD:     p.TurnLimitUSD,
+			Turn:             p.Turn,
+			KeyID:            p.KeyID,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", kind)
