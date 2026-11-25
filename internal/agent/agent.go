@@ -210,6 +210,15 @@ type PromptAttachmentPlanner interface {
 	PlanPromptAttachments(ctx context.Context, candidates []attachment.File) ([]attachment.File, error)
 }
 
+// InteractivePromptAttachmentPlanner is implemented by an agent whose
+// interactive sessions can run on another model than its jobs. It answers the
+// same question as PromptAttachmentPlanner for the model of an interactive
+// session, so a check made when a chat message or a chat job is submitted
+// agrees with the turn that reads the files.
+type InteractivePromptAttachmentPlanner interface {
+	PlanInteractivePromptAttachments(ctx context.Context, candidates []attachment.File) ([]attachment.File, error)
+}
+
 // MergeTarget is the branch a run may merge, and the exact commit of it that was
 // shipped into the guest.
 //

@@ -161,13 +161,29 @@ func attachmentRefs(stored []session.Attachment, inPrompt []attachment.File) []c
 	return out
 }
 
+// promptPlanner returns how the agent plans the files of the first message,
+// for the model a job runs on or, when interactive is set, the model an
+// interactive session runs on. It returns nil when the agent cannot plan.
+func (s *Service) promptPlanner(interactive bool) func(context.Context, []attachment.File) ([]attachment.File, error) {
+	if interactive {
+		if p, ok := s.agent.(agent.InteractivePromptAttachmentPlanner); ok {
+			return p.PlanInteractivePromptAttachments
+		}
+	}
+	if p, ok := s.agent.(agent.PromptAttachmentPlanner); ok {
+		return p.PlanPromptAttachments
+	}
+	return nil
+}
+
 // checkPromptAttachments refuses, at submission, a file the submitter asked
 // into the prompt that the agent's model does not accept. Files with
 // automatic delivery are not checked: the run leaves out what the model
-// refuses, so they cannot fail it.
-func (s *Service) checkPromptAttachments(ctx context.Context, files []attachment.File) error {
-	planner, ok := s.agent.(agent.PromptAttachmentPlanner)
-	if !ok {
+// refuses, so they cannot fail it. interactive checks against the model of
+// an interactive session, which can differ from the model of a job.
+func (s *Service) checkPromptAttachments(ctx context.Context, files []attachment.File, interactive bool) error {
+	plan := s.promptPlanner(interactive)
+	if plan == nil {
 		return nil
 	}
 	var asked []attachment.File
@@ -179,7 +195,7 @@ func (s *Service) checkPromptAttachments(ctx context.Context, files []attachment
 	if len(asked) == 0 {
 		return nil
 	}
-	_, err := planner.PlanPromptAttachments(ctx, asked)
+	_, err := plan(ctx, asked)
 	if err == nil {
 		return nil
 	}
@@ -201,13 +217,14 @@ func (s *Service) checkPromptAttachments(ctx context.Context, files []attachment
 //
 // An agent that cannot plan gets the files the submitter asked for and none
 // of the automatic ones, since nothing can tell whether its model reads them.
-func (s *Service) planPromptAttachments(ctx context.Context, stored []session.Attachment) ([]attachment.File, error) {
+// interactive plans for the model of an interactive session.
+func (s *Service) planPromptAttachments(ctx context.Context, stored []session.Attachment, interactive bool) ([]attachment.File, error) {
 	candidates, err := loadAttachments(ctx, s.sessionMgr, stored, attachment.File.PromptCandidate)
 	if err != nil || len(candidates) == 0 {
 		return nil, err
 	}
-	planner, ok := s.agent.(agent.PromptAttachmentPlanner)
-	if !ok {
+	plan := s.promptPlanner(interactive)
+	if plan == nil {
 		var asked []attachment.File
 		for _, f := range candidates {
 			if f.Delivery.InPrompt() {
@@ -216,5 +233,5 @@ func (s *Service) planPromptAttachments(ctx context.Context, stored []session.At
 		}
 		return asked, nil
 	}
-	return planner.PlanPromptAttachments(ctx, candidates)
+	return plan(ctx, candidates)
 }

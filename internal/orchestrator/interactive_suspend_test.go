@@ -263,6 +263,8 @@ type suspendEnv struct {
 	// are priced with. Both are read when a process boots.
 	limits  project.InteractiveLimits
 	pricing *llms.PricingManager
+	// serviceAgent, when set, is the agent a process runs instead of agent.
+	serviceAgent agent.Agent
 
 	mu         sync.Mutex
 	sandboxes  []*snapSandbox
@@ -294,6 +296,13 @@ func newSuspendEnv() *suspendEnv {
 	gitIn(seed, "commit", "-m", "initial")
 	gitIn(seed, "push", "origin", "main")
 	return e
+}
+
+func (e *suspendEnv) serviceAgentOrDefault() agent.Agent {
+	if e.serviceAgent != nil {
+		return e.serviceAgent
+	}
+	return e.agent
 }
 
 // commitFile commits one file to the default branch of the repository.
@@ -370,7 +379,7 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		}},
 		ForgeTypes:        map[string]forge.Forge{"mock": e.forgeInst},
 		SessionMgr:        e.sessionMgr,
-		Agent:             e.agent,
+		Agent:             e.serviceAgentOrDefault(),
 		SandboxFactory:    factory,
 		SandboxReattacher: reattach,
 		Scheduler:         sched,

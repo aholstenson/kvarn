@@ -951,7 +951,7 @@ func (s *Service) startJob(ctx context.Context, p startJobParams) (*submissionRe
 		return nil, invalidArgument(err)
 	}
 	p.attachments = attachments
-	if err := s.checkPromptAttachments(ctx, attachments); err != nil {
+	if err := s.checkPromptAttachments(ctx, attachments, p.interactive); err != nil {
 		return nil, err
 	}
 

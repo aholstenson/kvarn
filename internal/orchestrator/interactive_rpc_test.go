@@ -2,11 +2,14 @@ package orchestrator_test
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	llms "github.com/aholstenson/llms-go"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/gen/kvarn/v1/kvarnv1connect"
@@ -186,5 +189,50 @@ var _ = Describe("Interactive session events on the wire", func() {
 		Expect(resumed.Phase).To(Equal(v1.SessionLifecyclePhase_SESSION_LIFECYCLE_PHASE_RESUMED))
 		Expect(resumed.Method).To(Equal(v1.SessionLifecycleMethod_SESSION_LIFECYCLE_METHOD_CHECKPOINT))
 		Expect(resumed.Error).To(Equal("snapshot missing"))
+	})
+})
+
+// slotPlanningAgent plans prompt files like an agent whose job model reads
+// no images and whose interactive model does.
+type slotPlanningAgent struct {
+	*restoringAgent
+}
+
+func (a *slotPlanningAgent) PlanPromptAttachments(_ context.Context, candidates []attachment.File) ([]attachment.File, error) {
+	return nil, fmt.Errorf("attachment %q cannot go into the prompt: %w", candidates[0].Name,
+		&llms.InputError{Model: "test/text-only", Name: candidates[0].Name, Err: llms.ErrUnsupportedModality})
+}
+
+func (a *slotPlanningAgent) PlanInteractivePromptAttachments(_ context.Context, candidates []attachment.File) ([]attachment.File, error) {
+	return candidates, nil
+}
+
+var _ = Describe("Prompt files of a chat", func() {
+	It("are checked against the model of the chat, not the model of a job", func() {
+		ctx := context.Background()
+		env := newSuspendEnv()
+		env.serviceAgent = &slotPlanningAgent{restoringAgent: env.agent}
+		svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+		files := func() []*v1.Attachment {
+			return []*v1.Attachment{{
+				Name: "shot.png", MediaType: "image/png", Data: pngBytes(),
+				Delivery: v1.AttachmentDelivery_ATTACHMENT_DELIVERY_PROMPT,
+			}}
+		}
+
+		_, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "fix it", Attachments: files()})
+		Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument), "a job runs on the job model")
+
+		resp, err := svc.StartJob(ctx, &v1.StartJobRequest{
+			Project: "test-project", Prompt: "fix it", Interactive: true, Attachments: files(),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() session.State {
+			sess, _ := env.sessionMgr.Get(ctx, resp.SessionId)
+			return sess.State
+		}, "20s").Should(Equal(session.StateAwaitingInput))
+
+		_, err = svc.SendMessage(ctx, &v1.SendMessageRequest{SessionId: resp.SessionId, Text: "and this", Attachments: files()})
+		Expect(err).NotTo(HaveOccurred())
 	})
 })

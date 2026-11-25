@@ -119,7 +119,7 @@ func (s *Service) SendMessage(ctx context.Context, req *v1.SendMessageRequest) (
 		return nil, runErr
 	}
 	if runErr == nil {
-		if err := s.checkPromptAttachments(ctx, files); err != nil {
+		if err := s.checkPromptAttachments(ctx, files, true); err != nil {
 			return nil, err
 		}
 	}

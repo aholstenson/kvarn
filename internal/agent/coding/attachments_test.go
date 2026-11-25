@@ -250,3 +250,38 @@ var _ = Describe("view_file", func() {
 		Expect(err).To(MatchError(ContainSubstring("path is required")))
 	})
 })
+
+var _ = Describe("CodingAgent.PlanInteractivePromptAttachments", func() {
+	ctx := context.Background()
+	shot := attachment.File{Name: "shot.png", MediaType: "image/png", Delivery: attachment.DeliveryPrompt, Data: testPNG(2, 2)}
+
+	agentWith := func(extra string) *coding.CodingAgent {
+		path := filepath.Join(GinkgoT().TempDir(), "agents.toml")
+		Expect(os.WriteFile(path, []byte(`
+[models.coding-agent-fast]
+model = "test/fast"
+
+[models.coding-agent-reasoning]
+model = "test/reasoning"
+
+[models.coding-agent]
+model = "`+textOnlyModel+`"
+`+extra), 0o600)).To(Succeed())
+		return coding.NewCodingAgent(coding.NewResolver(newManager(), modeltoml.New(path), ""))
+	}
+
+	It("checks against the model of the interactive agent", func() {
+		a := agentWith("\n[agents.interactive]\nmodel = \"" + visionModel + "\"\n")
+		got, err := a.PlanInteractivePromptAttachments(ctx, []attachment.File{shot})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(HaveLen(1))
+
+		_, err = a.PlanPromptAttachments(ctx, []attachment.File{shot})
+		Expect(err).To(HaveOccurred(), "a job still runs on the main class")
+	})
+
+	It("checks against the main class when the interactive agent is not set", func() {
+		_, err := agentWith("").PlanInteractivePromptAttachments(ctx, []attachment.File{shot})
+		Expect(errors.Is(err, llms.ErrUnsupportedModality)).To(BeTrue())
+	})
+})

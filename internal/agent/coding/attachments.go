@@ -11,7 +11,10 @@ import (
 	"github.com/aholstenson/kvarn/internal/attachment"
 )
 
-var _ agent.PromptAttachmentPlanner = (*CodingAgent)(nil)
+var (
+	_ agent.PromptAttachmentPlanner            = (*CodingAgent)(nil)
+	_ agent.InteractivePromptAttachmentPlanner = (*CodingAgent)(nil)
+)
 
 // PlanPromptAttachments decides which files go into the first message, by the
 // same input check llms-go runs before it sends a request. The model is the
@@ -27,6 +30,21 @@ func (a *CodingAgent) PlanPromptAttachments(ctx context.Context, candidates []at
 		return nil, fmt.Errorf("resolve agent models: %w", err)
 	}
 	return planPromptAttachments(models.Classes[ModelMain], candidates)
+}
+
+// PlanInteractivePromptAttachments is PlanPromptAttachments for the model an
+// interactive session runs on: the interactive agent slot, which falls back
+// to the main class when agents.toml does not set it.
+func (a *CodingAgent) PlanInteractivePromptAttachments(ctx context.Context, candidates []attachment.File) ([]attachment.File, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	models, err := a.resolver.Resolve(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve agent models: %w", err)
+	}
+	model, _ := models.parentModel(true)
+	return planPromptAttachments(model, candidates)
 }
 
 // planPromptAttachments checks each candidate alone, so that a file with

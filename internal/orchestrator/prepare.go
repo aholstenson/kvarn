@@ -192,7 +192,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// boots, so a file the model refuses fails the run while that is cheap,
 	// and the task message can say where each file is. A continuation lists
 	// only its own request's files, which are the only ones its session holds.
-	promptAttachments, err := s.planPromptAttachments(ctx, spec.attachments)
+	promptAttachments, err := s.planPromptAttachments(ctx, spec.attachments, spec.interactive)
 	if err != nil {
 		log.Error("attachments cannot go into the prompt", "error", err)
 		return nil, err
