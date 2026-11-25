@@ -83,6 +83,11 @@ type Cmd struct {
 	SchedMaxClones      int     `help:"Max jobs cloning at once before admission. -1 = unbounded. 0 = file / built-in default." env:"KVARN_SCHED_MAX_CLONES" default:"0"`
 	SchedMaxVMLifetime  string  `help:"Host-wide per-VM wall-time failsafe (e.g. 4h). Empty = file / built-in default." env:"KVARN_SCHED_MAX_VM_LIFETIME" default:""`
 
+	InteractiveIdleSuspend       string `help:"Suspend an interactive session that has waited for input this long (e.g. 10m). 0 never suspends on idle. Empty = file / built-in default." env:"KVARN_INTERACTIVE_IDLE_SUSPEND" default:""`
+	InteractiveSnapshotDir       string `help:"Directory for the memory snapshots of suspended interactive sessions. It must survive a restart. Empty = file / <jobs dir>/snapshots." env:"KVARN_INTERACTIVE_SNAPSHOT_DIR" default:""`
+	InteractiveSnapshotRetention string `help:"Delete a session snapshot this long after it was made (e.g. 168h); the session then resumes from its checkpoint. 0 keeps snapshots. Empty = file / built-in default." env:"KVARN_INTERACTIVE_SNAPSHOT_RETENTION" default:""`
+	InteractiveMaxSnapshotSize   string `help:"Cap on the disk all session snapshots use together (e.g. 100G); the oldest go first. Empty = file / no cap." env:"KVARN_INTERACTIVE_MAX_SNAPSHOT_SIZE" default:""`
+
 	OtelMetricsEnabled   bool   `help:"Enable OpenTelemetry metrics export." env:"KVARN_OTEL_METRICS_ENABLED"`
 	OtelExporterEndpoint string `help:"OTLP metrics endpoint (host:port). Empty = honor OTEL_EXPORTER_OTLP_ENDPOINT." env:"KVARN_OTEL_EXPORTER_OTLP_ENDPOINT"`
 	OtelServiceName      string `help:"service.name resource attribute." env:"KVARN_OTEL_SERVICE_NAME" default:"kvarn-orchestrator"`
@@ -151,6 +156,66 @@ const defaultMaxConcurrentClones = 4
 // override is configured. 24h is well above any expected job runtime but
 // guarantees a hung VM is reaped within a day.
 const defaultMaxVMLifetime = 24 * time.Hour
+
+// defaultInteractiveIdleSuspend is how long an interactive session may wait
+// for input before it is suspended. A person who steps away for longer than
+// this is gone for a while, and a resume from a memory snapshot takes about a
+// second.
+const defaultInteractiveIdleSuspend = 10 * time.Minute
+
+// defaultInteractiveSnapshotRetention is how long a session snapshot is kept.
+// A week covers a person who comes back after a weekend. After that the
+// session still resumes, from its checkpoint, so the snapshot is only an
+// optimization worth its disk for so long.
+const defaultInteractiveSnapshotRetention = 7 * 24 * time.Hour
+
+// resolveInteractivePolicy applies CLI > file > built-in precedence to the
+// [interactive] settings.
+func (c *Cmd) resolveInteractivePolicy(fileCfg orchcfg.Interactive) (InteractivePolicy, error) {
+	idle, err := resolveDuration(c.InteractiveIdleSuspend, fileCfg.IdleSuspend,
+		"--interactive-idle-suspend", "interactive.idle_suspend", defaultInteractiveIdleSuspend)
+	if err != nil {
+		return InteractivePolicy{}, err
+	}
+	retention, err := resolveDuration(c.InteractiveSnapshotRetention, fileCfg.SnapshotRetention,
+		"--interactive-snapshot-retention", "interactive.snapshot_retention", defaultInteractiveSnapshotRetention)
+	if err != nil {
+		return InteractivePolicy{}, err
+	}
+	if idle < 0 || retention < 0 {
+		return InteractivePolicy{}, errors.New("interactive durations must be non-negative")
+	}
+	var maxBytes int64
+	size, source := c.InteractiveMaxSnapshotSize, "--interactive-max-snapshot-size"
+	if size == "" {
+		size, source = fileCfg.MaxSnapshotSize, "interactive.max_snapshot_size"
+	}
+	if size != "" {
+		n, err := projconfig.ParseSize(size)
+		if err != nil {
+			return InteractivePolicy{}, fmt.Errorf("%s: %w", source, err)
+		}
+		maxBytes = n
+	}
+	dir := c.InteractiveSnapshotDir
+	if dir == "" {
+		dir = fileCfg.SnapshotDir
+	}
+	if dir != "" {
+		if dir, err = filepath.Abs(dir); err != nil {
+			return InteractivePolicy{}, fmt.Errorf("interactive snapshot dir: %w", err)
+		}
+		if tmp, err := filepath.Abs(os.TempDir()); err == nil && dir == tmp {
+			return InteractivePolicy{}, errors.New("interactive snapshot dir must not be the temp directory, which is swept at startup")
+		}
+	}
+	return InteractivePolicy{
+		IdleSuspend:       idle,
+		SnapshotDir:       dir,
+		SnapshotRetention: retention,
+		MaxSnapshotBytes:  maxBytes,
+	}, nil
+}
 
 // localSocketPath resolves where the host-local control socket should live, or
 // "" when the operator has turned it off. It is on by default because the
@@ -533,6 +598,17 @@ func (c *Cmd) Run() error {
 	}
 	slog.Info("jobs directory", "dir", jobsDir, "delivery_retry_window", c.DeliveryRetryWindow)
 
+	interactivePolicy, err := c.resolveInteractivePolicy(orchFile.Interactive)
+	if err != nil {
+		return fmt.Errorf("interactive: %w", err)
+	}
+	slog.Info("interactive sessions",
+		"idle_suspend", interactivePolicy.IdleSuspend,
+		"snapshot_dir", interactivePolicy.SnapshotDir,
+		"snapshot_retention", interactivePolicy.SnapshotRetention,
+		"max_snapshot_bytes", interactivePolicy.MaxSnapshotBytes,
+	)
+
 	return run(ctx, serveOpts{
 		Addr:           c.Addr,
 		LocalSocket:    c.localSocketPath(),
@@ -571,6 +647,7 @@ func (c *Cmd) Run() error {
 		PreviewSnapshots:    previewSnapshots,
 		JobsDir:             jobsDir,
 		DeliveryRetryWindow: c.DeliveryRetryWindow,
+		Interactive:         interactivePolicy,
 	})
 }
 

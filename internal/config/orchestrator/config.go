@@ -23,6 +23,29 @@ type Config struct {
 	Sessions   Sessions   `toml:"sessions"`
 	Repos      Repos      `toml:"repos"`
 	Preview    Preview    `toml:"preview"`
+	// Interactive is the [interactive] table.
+	Interactive Interactive `toml:"interactive"`
+}
+
+// Interactive mirrors the [interactive] table: how the orchestrator treats
+// interactive sessions that wait for their user. Empty fields fall through to
+// the built-in defaults applied by the CLI layer.
+type Interactive struct {
+	// IdleSuspend suspends a session that has waited for input this long
+	// (e.g. "10m"), which gives its VM's capacity back. "0" never suspends on
+	// idle.
+	IdleSuspend string `toml:"idle_suspend,omitempty"`
+	// SnapshotDir holds the memory snapshots of suspended sessions. It must
+	// survive a restart and must not be the temp directory. Empty uses
+	// <jobs dir>/snapshots.
+	SnapshotDir string `toml:"snapshot_dir,omitempty"`
+	// SnapshotRetention deletes a snapshot this long after it was made (e.g.
+	// "168h"); the session then resumes from its last checkpoint. "0" keeps
+	// snapshots until their session resumes or ends.
+	SnapshotRetention string `toml:"snapshot_retention,omitempty"`
+	// MaxSnapshotSize caps the disk all snapshots use together (e.g. "100G").
+	// The oldest are deleted first. Empty means no cap.
+	MaxSnapshotSize string `toml:"max_snapshot_size,omitempty"`
 }
 
 // Preview mirrors the [preview] table: the operator half of preview
