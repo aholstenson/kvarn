@@ -463,6 +463,9 @@ type Service struct {
 	// boot into, and the policy around both. Never nil; a service without a
 	// preview store reports previews as disabled. See preview.go.
 	previews *previewManager
+	// visits guards the resumes that visits to chat previews ask for. See
+	// previewvisit.go.
+	visits *chatVisitResumer
 	// previewSandboxFactory creates the sandbox a preview runs in; nil uses
 	// defaultPreviewSandboxFactory.
 	previewSandboxFactory PreviewSandboxFactory
@@ -589,6 +592,7 @@ func NewService(p vm.Provider, createOpts vm.CreateOpts) *Service {
 	s.previews.auto = newAutoStarter(s.resolvePreviewHost, s.previews.now)
 	s.previews.prState = s.previewPRState
 	s.previews.snapshotIDs = s.previewSnapshotID
+	s.visits = newChatVisitResumer(time.Now)
 	s.startDeliveries("", 0)
 	s.interactive.SnapshotDir = filepath.Join(s.deliveries.dir, "snapshots")
 	s.startDispatcher(DispatchPolicy{})
@@ -652,6 +656,7 @@ func NewServiceWithOpts(opts ServiceOpts) *Service {
 	s.previews.prState = s.previewPRState
 	s.previews.snapshots = opts.PreviewSnapshots
 	s.previews.snapshotIDs = s.previewSnapshotID
+	s.visits = newChatVisitResumer(time.Now)
 	s.startDeliveries(opts.JobsDir, opts.DeliveryRetryWindow)
 	s.interactive = opts.Interactive
 	if s.interactive.SnapshotDir == "" {

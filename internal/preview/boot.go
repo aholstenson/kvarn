@@ -254,6 +254,23 @@ func WaitReady(
 	steps []project.Step,
 	onPassed func(name string),
 ) error {
+	return CheckReady(ctx, runner, shellSessionID, steps, ReadyAttempts, ReadyInterval, onPassed)
+}
+
+// CheckReady is WaitReady with its own retry budget: each check is tried at
+// most attempts times, interval apart. A caller that asks whether servers
+// that already ran still answer uses a small budget, because a server that
+// does not answer at once is more quickly started again than waited for.
+func CheckReady(
+	ctx context.Context,
+	runner sandbox.RunnerProxy,
+	shellSessionID string,
+	steps []project.Step,
+	attempts int,
+	interval time.Duration,
+	onPassed func(name string),
+) error {
+	attempts = max(attempts, 1)
 	for _, step := range steps {
 		command := step.Run
 		if step.WorkingDir != "" {
@@ -262,7 +279,7 @@ func WaitReady(
 
 		var lastErr error
 		passed := false
-		for attempt := range ReadyAttempts {
+		for attempt := range attempts {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -270,7 +287,7 @@ func WaitReady(
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(ReadyInterval):
+				case <-time.After(interval):
 				}
 			}
 
@@ -298,7 +315,7 @@ func WaitReady(
 		}
 		if !passed {
 			return fmt.Errorf("ready check %q never passed after %s: %w",
-				step.Name, time.Duration(ReadyAttempts)*ReadyInterval, lastErr)
+				step.Name, time.Duration(attempts)*interval, lastErr)
 		}
 		if onPassed != nil {
 			onPassed(step.Name)

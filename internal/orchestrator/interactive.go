@@ -188,10 +188,19 @@ type interactiveRun struct {
 	// previewSites are the addresses of the chat's preview, or nil when the
 	// chat serves none. Set once with the config.
 	previewSites []projconfig.ResolvedSite
-	// previewCancel stops the preview bring-up in progress, and previewDone
-	// is closed when it has returned. Both nil when none runs.
+	// previewCancel stops the newest preview bring-up, and previewOp is that
+	// bring-up. Both nil when none was started on the current VM.
 	previewCancel context.CancelFunc
-	previewDone   chan struct{}
+	previewOp     *previewBringUp
+	// previewKept is the serving half of the preview that a suspend took out
+	// of routing. A resume from a memory snapshot in this process finds its
+	// serve steps still running and routes to it again. Nil otherwise.
+	previewKept *previewInstance
+	// previewMu orders the start and the stop of bring-ups, so that only one
+	// runs at a time. It is held while a stop waits for a bring-up to return,
+	// and a bring-up never takes it, so it is never held across a guest
+	// command of its own.
+	previewMu sync.Mutex
 
 	// held are the commands that need a VM while the session is suspended
 	// and the host drains. They wait, in order, until the drain ends. A
@@ -436,7 +445,7 @@ func (r *interactiveRun) start() bool {
 	r.queue[0].files = prep.promptAttachments
 	r.started = true
 	r.mu.Unlock()
-	r.startPreview(prep.sandbox)
+	r.startPreview(prep.sandbox, previewFresh)
 	return true
 }
 
@@ -503,6 +512,7 @@ func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []a
 		PullRequest:       r.prBehavior.PullRequest,
 		Cost:              r.tracker,
 		PromptAttachments: promptFiles,
+		Preview:           r.agentPreview(),
 		OnProgress: func(event agent.ProgressEvent) {
 			if e, ok := event.(agent.ProgressTextMessage); ok && e.AgentID == "" && e.Final {
 				r.sawFinal.Store(true)

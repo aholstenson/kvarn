@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/config/project"
 	"github.com/aholstenson/kvarn/internal/preview"
 	projconfig "github.com/aholstenson/kvarn/internal/project"
@@ -278,42 +280,93 @@ func (r *interactiveRun) servesPreview() bool {
 	return r.spec.preview.on && len(r.previewSites) > 0
 }
 
-// startPreview brings the chat's preview up on sb in the background: the
-// export of the site URLs, the preview setup steps, the serve steps and the
-// ready checks. It does not hold up the first turn, and a failure is reported
-// as a PreviewEvent while the chat goes on.
-//
-// A boot calls it after attach. A resume that boots a new VM calls it the
-// same way; a resume from a memory snapshot finds the serve steps still
-// running in the guest.
-func (r *interactiveRun) startPreview(sb Sandbox) {
-	if !r.servesPreview() {
-		return
-	}
-	r.stopPreviewBringUp()
-	ctx, cancel := context.WithCancel(r.ctx)
-	done := make(chan struct{})
-	r.mu.Lock()
-	r.previewCancel, r.previewDone = cancel, done
-	r.mu.Unlock()
-	go func() {
-		defer close(done)
-		r.bringUpPreview(ctx, sb)
-	}()
+// Retry budget of the ready checks that ask whether the serve steps of a VM
+// resumed from a snapshot still answer. Servers that ran before the suspend
+// answer at once, so a short budget is enough, and a server that does not
+// answer is started again sooner.
+var (
+	previewRecheckAttempts = 3
+	previewRecheckInterval = time.Second
+)
+
+// previewMode says how much of a bring-up a chat preview needs.
+type previewMode int
+
+const (
+	// previewFresh is for a VM on which nothing of the preview runs yet: the
+	// preview setup steps, the serve steps and the ready checks.
+	previewFresh previewMode = iota
+	// previewRecheck is for a VM that this process resumed from a memory
+	// snapshot. Its serve steps still run, so only the ready checks run; when
+	// they fail, the serve steps start again.
+	previewRecheck
+	// previewRestart stops the serve steps and starts them again, then runs
+	// the ready checks. The preview setup steps do not run again: what they
+	// made is still in the VM.
+	previewRestart
+)
+
+// previewBringUp is one bring-up of a chat preview. done is closed when it
+// has returned, and err is then its outcome.
+type previewBringUp struct {
+	done chan struct{}
+	err  error
 }
 
-// stopPreviewBringUp stops a bring-up in progress and waits until it has
-// returned, so nothing runs in the guest for the preview after this.
-func (r *interactiveRun) stopPreviewBringUp() {
+// startPreview brings the chat's preview up on sb in the background. It does
+// not hold up the turn or the resume that calls it, and a failure is reported
+// as a PreviewEvent while the chat goes on. A bring-up that runs already is
+// stopped first. It returns nil when the chat serves no preview.
+//
+// A first boot and a cold resume use previewFresh, a resume from a memory
+// snapshot of this process previewRecheck, and a resume from a snapshot of
+// another process previewRestart: the serve steps run in that guest, but
+// their output and exits went to a process that is gone.
+func (r *interactiveRun) startPreview(sb Sandbox, mode previewMode) *previewBringUp {
+	if !r.servesPreview() {
+		return nil
+	}
+	r.previewMu.Lock()
+	defer r.previewMu.Unlock()
+	r.stopPreviewBringUpLocked()
+	if r.ctx.Err() != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(r.ctx)
+	op := &previewBringUp{done: make(chan struct{})}
 	r.mu.Lock()
-	cancel, done := r.previewCancel, r.previewDone
-	r.previewCancel, r.previewDone = nil, nil
+	r.previewCancel, r.previewOp = cancel, op
+	r.mu.Unlock()
+	go func() {
+		defer close(op.done)
+		defer cancel()
+		op.err = r.bringUpPreview(ctx, sb, mode)
+	}()
+	return op
+}
+
+// stopPreviewBringUpLocked stops the bring-up in progress and waits until it
+// has returned, so nothing runs in the guest for the preview after this. The
+// caller holds r.previewMu.
+func (r *interactiveRun) stopPreviewBringUpLocked() {
+	r.mu.Lock()
+	cancel, op := r.previewCancel, r.previewOp
+	r.previewCancel, r.previewOp = nil, nil
 	r.mu.Unlock()
 	if cancel == nil {
 		return
 	}
 	cancel()
-	<-done
+	<-op.done
+}
+
+// takeKeptPreview returns the serving half a suspend kept, and forgets it.
+func (r *interactiveRun) takeKeptPreview() *previewInstance {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := r.previewKept
+	r.previewKept = nil
+	return kept
 }
 
 // bringUpPreview is the work of startPreview. It runs in a shell of its own,
@@ -321,39 +374,85 @@ func (r *interactiveRun) stopPreviewBringUp() {
 // the agent's working directory or wait behind its commands. The serve steps
 // run as the guest's unprivileged user through the VM's process supervisor,
 // the same way a ref preview runs them.
-func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox) {
+func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode previewMode) error {
 	s, mgr, id := r.s, r.s.previews, r.previewID()
 	logs := mgr.logBuffer(id)
-	logs.Reset()
+	kept := r.takeKeptPreview()
+	switch mode {
+	case previewFresh:
+		// The kept half belongs to a VM that is gone.
+		kept = nil
+		logs.Reset()
+	case previewRecheck:
+		logs.Append("==> the chat resumed; checking that the preview still answers\n")
+	case previewRestart:
+		logs.Append("==> starting the serve steps again\n")
+	}
 
 	r.emitPreview(session.PreviewStarting, "")
 	mgr.markSession(r.termCtx, id, preview.StateBooting, "")
 
-	fail := func(err error) {
+	fail := func(err error) error {
 		if ctx.Err() != nil {
-			// The chat's VM is going away; whoever stopped the bring-up
-			// records what happens to the preview.
-			return
+			// The chat's VM is going away, or a newer bring-up took over;
+			// whoever stopped this one records what happens to the preview.
+			return err
 		}
 		r.log.Warn("the chat's preview did not start", "error", err)
 		logs.Append(fmt.Sprintf("==> the preview did not start: %v\n", err))
 		mgr.markSession(r.termCtx, id, preview.StateFailed, err.Error())
 		r.emitPreview(session.PreviewFailed, err.Error())
+		return err
 	}
 
 	if !mgr.enabled() {
-		fail(ErrPreviewsDisabled)
-		return
+		return fail(ErrPreviewsDisabled)
 	}
 	vm, ok := sb.(borrowedVM)
 	if !ok || !vm.CanDialGuest() {
-		fail(fmt.Errorf("the %s VM provider cannot serve preview traffic: %w", s.providerName(), errors.ErrUnsupported))
-		return
+		return fail(fmt.Errorf("the %s VM provider cannot serve preview traffic: %w", s.providerName(), errors.ErrUnsupported))
 	}
+
+	onPhase := func(msg string) { r.log.Debug("chat preview", "phase", msg) }
+	if mode == previewRecheck && kept != nil {
+		// The kept half has the shell the serve steps were started from,
+		// with the site URLs still exported into it.
+		shell := kept.sandbox.GetShellSessionID()
+		err := preview.CheckReady(ctx, vm.GetRunner(), shell, r.cfg.Preview.Ready,
+			previewRecheckAttempts, previewRecheckInterval, nil)
+		if err == nil && ctx.Err() == nil {
+			if err := mgr.attachSession(r.termCtx, kept); err != nil {
+				return fail(err)
+			}
+			r.log.Info("the chat's preview answers after the resume", "hosts", hostsOf(kept.sites))
+			r.emitPreview(session.PreviewReady, "")
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		logs.Append(fmt.Sprintf("==> the preview does not answer after the resume (%v); starting the serve steps again\n", err))
+	}
+	if mode != previewFresh {
+		// Only one set of serve steps may run: they share the process IDs
+		// and the ports.
+		if old := mgr.takeSession(id); old != nil {
+			old.close()
+		} else if kept != nil {
+			kept.close()
+		} else {
+			stopCtx, cancel := context.WithTimeout(ctx, borrowedStopTimeout)
+			err := preview.StopServices(stopCtx, vm.Processes(), r.cfg, id, preview.DefaultStopGrace)
+			cancel()
+			if err != nil {
+				r.log.Warn("could not stop the chat preview's serve steps before a restart", "error", err)
+			}
+		}
+	}
+
 	shell, err := vm.GetRunner().CreateSession(ctx, &v1.CreateSessionRequest{WorkingDir: sb.GetWorkingDir()})
 	if err != nil {
-		fail(fmt.Errorf("open the preview's shell: %w", err))
-		return
+		return fail(fmt.Errorf("open the preview's shell: %w", err))
 	}
 	bs := &borrowedSandbox{vm: vm, shellSessionID: shell.SessionId}
 	instance := &previewInstance{
@@ -364,16 +463,19 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox) {
 		previewID: id,
 	}
 
-	onPhase := func(msg string) { r.log.Debug("chat preview", "phase", msg) }
 	err = func() error {
-		// $KVARN_PREVIEW_STATE_DIR must name a directory that exists. A chat
-		// keeps nothing in it between VMs.
-		if proxy := vm.BareRunner(); proxy != nil {
-			if err := preview.PrepareStateDir(ctx, proxy); err != nil {
+		if mode == previewFresh {
+			// $KVARN_PREVIEW_STATE_DIR must name a directory that exists. A
+			// chat keeps nothing in it between VMs.
+			if proxy := vm.BareRunner(); proxy != nil {
+				if err := preview.PrepareStateDir(ctx, proxy); err != nil {
+					return err
+				}
+			}
+			if err := s.runPreviewSetup(ctx, bs, r.cfg, r.previewSites, logs, onPhase); err != nil {
 				return err
 			}
-		}
-		if err := s.runPreviewSetup(ctx, bs, r.cfg, r.previewSites, logs, onPhase); err != nil {
+		} else if err := preview.ExportEnv(ctx, bs.GetRunner(), bs.GetShellSessionID(), preview.Env(previewURLs(r.previewSites))); err != nil {
 			return err
 		}
 		if err := s.startPreviewServices(ctx, bs.Processes(), sb.GetWorkingDir(), r.cfg, r.previewSites, id, logs); err != nil {
@@ -392,22 +494,28 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox) {
 		// Serve steps that started stop again, so a failed preview does not
 		// leave a server running beside the agent's work.
 		instance.close()
-		fail(err)
-		return
+		return fail(err)
 	}
 	r.log.Info("the chat's preview is ready", "hosts", hostsOf(instance.sites))
 	r.emitPreview(session.PreviewReady, "")
+	return nil
 }
 
 // detachPreview stops routing to the chat's preview because its VM goes
 // away or is suspended. The record stays, so the chat's hostnames still show
-// the holding page.
+// the holding page. The serving half is kept for a resume from a memory
+// snapshot, which finds its serve steps still running.
 func (r *interactiveRun) detachPreview() {
 	if !r.spec.preview.on {
 		return
 	}
-	r.stopPreviewBringUp()
-	r.s.previews.detachSession(r.termCtx, r.previewID())
+	r.previewMu.Lock()
+	r.stopPreviewBringUpLocked()
+	kept := r.s.previews.detachSession(r.termCtx, r.previewID())
+	r.mu.Lock()
+	r.previewKept = kept
+	r.mu.Unlock()
+	r.previewMu.Unlock()
 	if len(r.previewSites) > 0 {
 		r.emitPreview(session.PreviewStopped, "")
 	}
@@ -420,8 +528,11 @@ func (r *interactiveRun) endPreview() {
 	if !r.spec.preview.on {
 		return
 	}
-	r.stopPreviewBringUp()
+	r.previewMu.Lock()
+	r.stopPreviewBringUpLocked()
+	r.takeKeptPreview()
 	r.s.previews.removeSession(r.termCtx, r.previewID())
+	r.previewMu.Unlock()
 	if len(r.previewSites) > 0 {
 		r.emitPreview(session.PreviewStopped, "")
 	}
@@ -436,4 +547,117 @@ func (r *interactiveRun) emitPreview(state session.PreviewEventState, errText st
 	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.PreviewEvent{
 		SessionID: r.id, State: state, Sites: sites, Error: errText,
 	})
+}
+
+// agentPreview describes the chat's preview to the agent, or is nil when the
+// chat serves none.
+func (r *interactiveRun) agentPreview() *agent.ChatPreview {
+	if !r.servesPreview() {
+		return nil
+	}
+	return &agent.ChatPreview{Sites: r.agentPreviewSites(), Control: chatPreviewControl{r: r}}
+}
+
+// agentPreviewSites are the chat's preview addresses in the agent's form.
+func (r *interactiveRun) agentPreviewSites() []agent.PreviewSite {
+	out := make([]agent.PreviewSite, 0, len(r.previewSites))
+	for _, site := range r.previewSites {
+		out = append(out, agent.PreviewSite{Name: site.Name, URL: site.URL(), Port: site.Port})
+	}
+	return out
+}
+
+// previewProcessTimeout bounds the guest call that lists the serve steps for
+// the agent's preview tool.
+const previewProcessTimeout = 30 * time.Second
+
+// chatPreviewControl is the agent's preview tool on the host. Its calls run
+// inside a turn, on the tool call's goroutine: they never wait for the run's
+// loop, and they hold r.mu only to read the current VM.
+type chatPreviewControl struct {
+	r *interactiveRun
+}
+
+var _ agent.PreviewControl = chatPreviewControl{}
+
+// Status reports the preview's record and the serve steps the guest runs.
+func (c chatPreviewControl) Status(ctx context.Context) (agent.PreviewStatus, error) {
+	r := c.r
+	st := agent.PreviewStatus{State: string(session.PreviewStopped), Sites: r.agentPreviewSites()}
+	p, err := r.s.previews.Get(ctx, r.previewID())
+	if err != nil {
+		return st, fmt.Errorf("read the preview's record: %w", err)
+	}
+	switch {
+	case p.State == preview.StateRunning && r.s.previews.IsLive(p.ID):
+		st.State = string(session.PreviewReady)
+	case p.State == preview.StateBooting:
+		st.State = string(session.PreviewStarting)
+	case p.State == preview.StateFailed:
+		st.State = string(session.PreviewFailed)
+		st.Error = p.Error
+	}
+
+	r.mu.Lock()
+	sb := r.sandbox
+	r.mu.Unlock()
+	vm, ok := sb.(borrowedVM)
+	if !ok || vm.Processes() == nil {
+		return st, nil
+	}
+	listCtx, cancel := context.WithTimeout(ctx, previewProcessTimeout)
+	defer cancel()
+	resp, err := vm.Processes().ListProcesses(listCtx, &v1.ListProcessesRequest{})
+	if err != nil {
+		// The state is still worth having; the processes are what is unknown.
+		r.log.Warn("could not list the chat preview's serve steps", "error", err)
+		return st, nil
+	}
+	prefix := r.previewID() + "/serve-"
+	for _, proc := range resp.Processes {
+		if !strings.HasPrefix(proc.ProcessId, prefix) {
+			continue
+		}
+		name := proc.Name
+		if name == "" {
+			name = proc.ProcessId
+		}
+		st.Processes = append(st.Processes, agent.PreviewProcess{Name: name, Running: proc.Running, ExitCode: proc.ExitCode})
+	}
+	return st, nil
+}
+
+// Logs returns the tail of the preview's log buffer.
+func (c chatPreviewControl) Logs(_ context.Context, lines int) (string, error) {
+	return c.r.s.previews.Logs(c.r.previewID(), lines), nil
+}
+
+// Restart starts the serve steps again on the chat's VM and waits for the
+// outcome. The restart runs as a bring-up of its own and reports the same
+// events. When ctx ends first, the restart goes on and reports itself.
+func (c chatPreviewControl) Restart(ctx context.Context) (agent.PreviewStatus, error) {
+	r := c.r
+	r.mu.Lock()
+	sb := r.sandbox
+	r.mu.Unlock()
+	if sb == nil {
+		return agent.PreviewStatus{}, errors.New("the chat has no VM now")
+	}
+	if r.closing() {
+		return agent.PreviewStatus{}, errRunClosing
+	}
+	op := r.startPreview(sb, previewRestart)
+	if op == nil {
+		return agent.PreviewStatus{}, errors.New("the chat serves no preview")
+	}
+	select {
+	case <-op.done:
+	case <-ctx.Done():
+		return agent.PreviewStatus{}, fmt.Errorf("the restart goes on in the background: %w", ctx.Err())
+	}
+	st, err := c.Status(ctx)
+	if op.err != nil && st.Error == "" {
+		st.Error = op.err.Error()
+	}
+	return st, err
 }

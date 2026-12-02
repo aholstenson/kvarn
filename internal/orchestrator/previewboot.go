@@ -606,7 +606,15 @@ func (s *Service) startPreviewServices(
 // waitPreviewReady runs the ready checks until they pass, reporting each one
 // that goes green to onPhase.
 func (s *Service) waitPreviewReady(ctx context.Context, sh previewShell, cfg *projconfig.Config, onPhase func(msg string)) error {
-	return preview.WaitReady(ctx, sh.GetRunner(), sh.GetShellSessionID(), cfg.Preview.Ready, func(name string) {
-		onPhase(fmt.Sprintf("Ready check %q passed", name))
-	})
+	return preview.CheckReady(ctx, sh.GetRunner(), sh.GetShellSessionID(), cfg.Preview.Ready,
+		previewReadyAttempts, previewReadyInterval, func(name string) {
+			onPhase(fmt.Sprintf("Ready check %q passed", name))
+		})
 }
+
+// The retry budget of the ready checks of a preview's boot. They are
+// variables so that specs can fail a check without waiting minutes.
+var (
+	previewReadyAttempts = preview.ReadyAttempts
+	previewReadyInterval = preview.ReadyInterval
+)

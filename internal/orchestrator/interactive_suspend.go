@@ -263,6 +263,13 @@ func (r *interactiveRun) suspend(reason string) {
 		r.mu.Unlock()
 		return
 	}
+	if minIdle := s.suspendMinIdle(reason); minIdle > 0 && time.Since(r.idleSince) < minIdle {
+		// A person looked at the chat's preview after the policy asked for
+		// the suspend, which moved the idle clock on.
+		r.suspendPending = false
+		r.mu.Unlock()
+		return
+	}
 	sb, conv, lease := r.sandbox, r.conv, r.lease
 	extractBase := r.extractBase
 	r.mu.Unlock()
@@ -643,6 +650,14 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 	r.extractBase = extractBase
 	r.mu.Unlock()
 	r.attach(sb, lease, conv)
+	// The serve steps ran in the guest across the snapshot. A VM of this
+	// process only needs its ready checks; a VM another process suspended
+	// sends their output and exits to nobody here, so they start again.
+	if parked != nil {
+		r.startPreview(sb, previewRecheck)
+	} else {
+		r.startPreview(sb, previewRestart)
+	}
 	return nil
 }
 
@@ -740,6 +755,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 		log.Warn("failed to record the checkpoint", "error", err)
 	}
 	r.attach(prep.sandbox, prep.lease, conv)
+	r.startPreview(prep.sandbox, previewFresh)
 	return nil
 }
 

@@ -123,9 +123,8 @@ type autoStarter struct {
 	// resolved remembers hostnames that named an open pull request, for the same
 	// reason and over a shorter horizon.
 	resolved map[string]autoStartResolution
-	// windowStart and count are the rate limit over first-time resolutions.
-	windowStart time.Time
-	count       int
+	// limit is the rate limit over first-time resolutions.
+	limit windowLimiter
 }
 
 // autoStartCall is one in-flight resolution others can wait on.
@@ -155,6 +154,7 @@ func newAutoStarter(resolve previewHostResolver, now func() time.Time) *autoStar
 		inflight: make(map[string]*autoStartCall),
 		denied:   make(map[string]autoStartDenial),
 		resolved: make(map[string]autoStartResolution),
+		limit:    windowLimiter{window: previewAutoStartWindow, burst: previewAutoStartBurst},
 	}
 }
 
@@ -211,18 +211,34 @@ func (a *autoStarter) Resolve(ctx context.Context, host string) (previewTarget, 
 	return call.target, call.err
 }
 
-// allowLocked takes one token from the current window, starting a new one when
-// the old has passed.
+// allowLocked takes one token from the current window.
 func (a *autoStarter) allowLocked() bool {
-	now := a.now()
-	if now.Sub(a.windowStart) >= previewAutoStartWindow {
-		a.windowStart = now
-		a.count = 0
+	return a.limit.allow(a.now())
+}
+
+// windowLimiter allows at most burst events in each window. It is a fixed
+// window rather than a token bucket: what it bounds is the expensive step a
+// stranger's request can start, and a fixed window is enough to say "this
+// many per minute". The caller serializes calls.
+type windowLimiter struct {
+	window time.Duration
+	burst  int
+
+	windowStart time.Time
+	count       int
+}
+
+// allow takes one event from the current window, starting a new window when
+// the old one has passed.
+func (l *windowLimiter) allow(now time.Time) bool {
+	if now.Sub(l.windowStart) >= l.window {
+		l.windowStart = now
+		l.count = 0
 	}
-	if a.count >= previewAutoStartBurst {
+	if l.count >= l.burst {
 		return false
 	}
-	a.count++
+	l.count++
 	return true
 }
 

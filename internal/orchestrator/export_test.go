@@ -65,3 +65,26 @@ func SetDiffDebounceForTest(debounce, maxDelay time.Duration) func() {
 	diffDebounce, diffMaxDelay = debounce, maxDelay
 	return func() { diffDebounce, diffMaxDelay = prevDebounce, prevMax }
 }
+
+// SetPreviewRecheckForTest replaces the retry budget of the ready checks a
+// resume from a memory snapshot runs. It returns a function that restores the
+// previous budget.
+func SetPreviewRecheckForTest(attempts int, interval time.Duration) func() {
+	prevAttempts, prevInterval := previewRecheckAttempts, previewRecheckInterval
+	previewRecheckAttempts, previewRecheckInterval = attempts, interval
+	return func() { previewRecheckAttempts, previewRecheckInterval = prevAttempts, prevInterval }
+}
+
+// ReconcilePreviewsForTest corrects the preview records a stopped process
+// left, as the orchestrator does at startup.
+func (s *Service) ReconcilePreviewsForTest(ctx context.Context) error {
+	return s.previews.Reconcile(ctx)
+}
+
+// SetPreviewReadyForTest replaces the retry budget of the ready checks of a
+// preview's boot. It returns a function that restores the previous budget.
+func SetPreviewReadyForTest(attempts int, interval time.Duration) func() {
+	prevAttempts, prevInterval := previewReadyAttempts, previewReadyInterval
+	previewReadyAttempts, previewReadyInterval = attempts, interval
+	return func() { previewReadyAttempts, previewReadyInterval = prevAttempts, prevInterval }
+}

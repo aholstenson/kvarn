@@ -17,6 +17,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/preview"
 	projconfig "github.com/aholstenson/kvarn/internal/project"
 	"github.com/aholstenson/kvarn/internal/sandbox"
+	"github.com/aholstenson/kvarn/internal/session"
 )
 
 // fakeChatVM stands in for the VM of a chat that serves a preview. Its guest
@@ -189,19 +190,20 @@ var _ = Describe("Chat previews in ingress", func() {
 	const chatHost = "build-ab12cd34.preview.example.com"
 
 	var (
-		ctx      context.Context
-		svc      *Service
-		store    preview.Store
-		upstream *httptest.Server
-		ingress  *httptest.Server
-		booted   int
-		resolved int
-		mu       sync.Mutex
+		ctx        context.Context
+		svc        *Service
+		store      preview.Store
+		sessionMgr session.Manager
+		upstream   *httptest.Server
+		ingress    *httptest.Server
+		booted     int
+		resolved   int
+		mu         sync.Mutex
 	)
 
-	get := func(accept string) *http.Response {
+	getPath := func(path, accept string) *http.Response {
 		GinkgoHelper()
-		req, err := http.NewRequest(http.MethodGet, ingress.URL+"/", nil)
+		req, err := http.NewRequest(http.MethodGet, ingress.URL+path, nil)
 		Expect(err).NotTo(HaveOccurred())
 		req.Host = chatHost
 		req.Header.Set("Accept", accept)
@@ -209,6 +211,20 @@ var _ = Describe("Chat previews in ingress", func() {
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { resp.Body.Close() })
 		return resp
+	}
+	get := func(accept string) *http.Response {
+		GinkgoHelper()
+		return getPath("/", accept)
+	}
+	// chat records an interactive session in state, and returns its ID.
+	chat := func(state session.State) string {
+		GinkgoHelper()
+		sess, err := sessionMgr.Create(ctx, session.CreateParams{
+			ProjectName: "proj", Prompt: "p", Mode: "interactive", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		sessionMgr.UpdateState(ctx, sess.ID, state, "")
+		return sess.ID
 	}
 	bodyOf := func(resp *http.Response) string {
 		GinkgoHelper()
@@ -226,9 +242,16 @@ var _ = Describe("Chat previews in ingress", func() {
 		DeferCleanup(upstream.Close)
 
 		store = preview.NewMemStore()
+		sessionMgr = session.NewManager(session.NewMemStore())
 		svc = NewServiceWithOpts(ServiceOpts{
 			PreviewStore:  store,
 			PreviewPolicy: PreviewPolicy{Domain: "preview.example.com"},
+			SessionMgr:    sessionMgr,
+		})
+		DeferCleanup(func() {
+			c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			svc.Shutdown(c)
 		})
 		svc.previews.boot = func(context.Context, *preview.Preview, *preview.LogBuffer) (*previewBoot, error) {
 			mu.Lock()
@@ -249,15 +272,16 @@ var _ = Describe("Chat previews in ingress", func() {
 		DeferCleanup(ingress.Close)
 	})
 
-	It("shows the holding page for a chat that is not running, and starts nothing", func() {
-		putChatPreview(ctx, store, "chat-1", chatHost)
+	It("shows the holding page for a suspended chat to a request nobody made, and starts nothing", func() {
+		putChatPreview(ctx, store, chat(session.StateSuspended), chatHost)
 
-		resp := get("text/html")
+		resp := get("application/json")
 		Expect(resp.StatusCode).To(Equal(http.StatusServiceUnavailable))
 		Expect(bodyOf(resp)).To(ContainSubstring("Preview not running"))
 
-		resp = get("application/json")
-		Expect(resp.StatusCode).To(Equal(http.StatusServiceUnavailable))
+		status := getPath(previewStatusPath, "application/json")
+		Expect(status.StatusCode).To(Equal(http.StatusOK))
+		Expect(bodyOf(status)).To(ContainSubstring(`"phase":"Chat suspended"`))
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -267,8 +291,25 @@ var _ = Describe("Chat previews in ingress", func() {
 		Expect(err).To(MatchError(preview.ErrNotFound))
 	})
 
+	It("answers not found for a chat that has ended or does not exist", func() {
+		putChatPreview(ctx, store, chat(session.StateCompleted), chatHost)
+		resp := get("text/html")
+		Expect(resp.StatusCode).To(Equal(http.StatusNotFound))
+		Expect(bodyOf(resp)).To(ContainSubstring("No preview here"))
+
+		putChatPreview(ctx, store, "chat-gone", "build-gone0000.preview.example.com")
+		req, err := http.NewRequest(http.MethodGet, ingress.URL+"/", nil)
+		Expect(err).NotTo(HaveOccurred())
+		req.Host = "build-gone0000.preview.example.com"
+		req.Header.Set("Accept", "text/html")
+		gone, err := ingress.Client().Do(req)
+		Expect(err).NotTo(HaveOccurred())
+		defer gone.Body.Close()
+		Expect(gone.StatusCode).To(Equal(http.StatusNotFound))
+	})
+
 	It("says so when the chat's preview did not start", func() {
-		p := putChatPreview(ctx, store, "chat-1", chatHost)
+		p := putChatPreview(ctx, store, chat(session.StateAwaitingInput), chatHost)
 		p.State = preview.StateFailed
 		p.Error = "ready check \"web\" never passed"
 		Expect(store.Put(ctx, p)).To(Succeed())

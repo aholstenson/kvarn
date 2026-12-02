@@ -29,6 +29,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/forge"
 	"github.com/aholstenson/kvarn/internal/orchestrator"
 	"github.com/aholstenson/kvarn/internal/orchestrator/scheduler"
+	"github.com/aholstenson/kvarn/internal/preview"
 	projconfig "github.com/aholstenson/kvarn/internal/project"
 	"github.com/aholstenson/kvarn/internal/runner"
 	"github.com/aholstenson/kvarn/internal/sandbox"
@@ -279,8 +280,20 @@ type suspendEnv struct {
 	// retryWindow is how long a delivery retries; zero is the default.
 	retryWindow time.Duration
 
+	// previewStore and previewPolicy turn previews on for each process, and
+	// previewVMs makes every VM one that can serve preview traffic.
+	previewStore  preview.Store
+	previewPolicy orchestrator.PreviewPolicy
+	previewVMs    bool
+	// guestAddr is where a preview VM's guest connections go.
+	guestAddr string
+	// failBoots makes the sandbox factory fail, as a VM that cannot boot.
+	failBoots atomic.Bool
+	boots     atomic.Int32
+
 	mu         sync.Mutex
 	sandboxes  []*snapSandbox
+	previewVMS []*previewSnapSandbox
 	reattached int
 }
 
@@ -346,6 +359,31 @@ func (e *suspendEnv) newSandbox(id, wsDir string) (*snapSandbox, error) {
 	return sb, nil
 }
 
+// wrap gives sb what a chat preview needs when the env serves previews.
+func (e *suspendEnv) wrap(sb *snapSandbox) orchestrator.Sandbox {
+	if !e.previewVMs {
+		return sb
+	}
+	psb := &previewSnapSandbox{snapSandbox: sb, procs: newServeProcesses(e.servingMarker()), guestAddr: e.guestAddr}
+	e.mu.Lock()
+	e.previewVMS = append(e.previewVMS, psb)
+	e.mu.Unlock()
+	return psb
+}
+
+// servingMarker is the file that exists while a VM's serve steps run. The
+// ready check of previewYML tests for it.
+func (e *suspendEnv) servingMarker() string {
+	return filepath.Join(e.tmpDir, "serving")
+}
+
+// previewSandboxes are the preview VMs the env made, oldest first.
+func (e *suspendEnv) previewSandboxes() []*previewSnapSandbox {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]*previewSnapSandbox(nil), e.previewVMS...)
+}
+
 func (e *suspendEnv) allSandboxes() []*snapSandbox {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -362,6 +400,10 @@ func (e *suspendEnv) reattachCount() int {
 func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *scheduler.Scheduler) *orchestrator.Service {
 	var n atomic.Int32
 	factory := func(_ context.Context, opts sandbox.Opts) (orchestrator.Sandbox, error) {
+		e.boots.Add(1)
+		if e.failBoots.Load() {
+			return nil, errors.New("the VM does not boot in this spec")
+		}
 		wsDir, err := os.MkdirTemp(e.tmpDir, "ws-*")
 		if err != nil {
 			return nil, err
@@ -370,13 +412,21 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		if out, err := cp.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("copy source: %s: %w", out, err)
 		}
-		return e.newSandbox(fmt.Sprintf("vm-%d-%s", n.Add(1), filepath.Base(wsDir)), wsDir)
+		sb, err := e.newSandbox(fmt.Sprintf("vm-%d-%s", n.Add(1), filepath.Base(wsDir)), wsDir)
+		if err != nil {
+			return nil, err
+		}
+		return e.wrap(sb), nil
 	}
 	reattach := func(_ context.Context, opts sandbox.ReattachOpts) (orchestrator.Sandbox, error) {
 		e.mu.Lock()
 		e.reattached++
 		e.mu.Unlock()
-		return e.newSandbox(opts.Instance.ID, opts.State.WorkingDir)
+		sb, err := e.newSandbox(opts.Instance.ID, opts.State.WorkingDir)
+		if err != nil {
+			return nil, err
+		}
+		return e.wrap(sb), nil
 	}
 	svc := orchestrator.NewServiceWithOpts(orchestrator.ServiceOpts{
 		JobsDir:  e.jobsDir,
@@ -399,6 +449,8 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		Interactive:         policy,
 		PricingManager:      e.pricing,
 		DeliveryRetryWindow: e.retryWindow,
+		PreviewStore:        e.previewStore,
+		PreviewPolicy:       e.previewPolicy,
 	})
 	DeferCleanup(stop, svc)
 	return svc

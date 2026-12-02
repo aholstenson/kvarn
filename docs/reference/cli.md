@@ -394,7 +394,8 @@ Previews are only available when the host has a
 subcommand reports the feature as unimplemented.
 
 The preview of a chat belongs to the chat: `up`, `down` and `reset` name a
-branch, so they cannot reach it. End the chat to stop it.
+branch, so they cannot reach it. End the chat to stop it. A person who opens
+the hostname of a suspended chat in a browser resumes the chat.
 
 ## `kvarn local`
 

@@ -53,6 +53,9 @@ type chatAgent struct {
 	question *agent.Question
 	// onTurn, when set, runs in the workspace at the start of every turn.
 	onTurn func(workDir string, msg agent.UserMessage)
+	// inTurn, when set, runs with the agent's context at the start of every
+	// turn, as a tool call of the turn would.
+	inTurn func(ctx context.Context, actx *agent.Context)
 	// marksFinal makes the agent report its reply as a final message itself.
 	marksFinal bool
 	// spend, when set, gives the input tokens of a priced model that turn n
@@ -134,9 +137,12 @@ func (c *chatConversation) RunTurn(ctx context.Context, msg agent.UserMessage) (
 	a := c.a
 	a.mu.Lock()
 	a.messages = append(a.messages, msg)
-	hold, question, onTurn, spend := a.hold, a.question, a.onTurn, a.spend
+	hold, question, onTurn, spend, inTurn := a.hold, a.question, a.onTurn, a.spend, a.inTurn
 	a.question = nil
 	a.mu.Unlock()
+	if inTurn != nil {
+		inTurn(ctx, c.actx)
+	}
 
 	c.mu.Lock()
 	c.turns++

@@ -163,20 +163,30 @@ func (m *previewManager) attachSession(ctx context.Context, instance *previewIns
 // without touching the guest. It is for a chat whose VM goes away or is
 // suspended: a snapshot keeps the serve steps, and a destroyed VM takes them
 // with it. The record and its hostnames stay, so a request still finds the
-// chat's name and gets the holding page.
-func (m *previewManager) detachSession(ctx context.Context, id string) {
+// chat's name and gets the holding page. It returns the serving half it took
+// out of routing, or nil.
+func (m *previewManager) detachSession(ctx context.Context, id string) *previewInstance {
 	if !m.enabled() {
-		return
+		return nil
 	}
+	instance := m.takeSession(id)
+	m.markSession(ctx, id, preview.StateStopped, "")
+	return instance
+}
+
+// takeSession takes a chat preview out of routing and returns its serving
+// half, or nil. The record and the guest are left as they are; the caller
+// decides what happens to both.
+func (m *previewManager) takeSession(id string) *previewInstance {
 	m.mu.Lock()
-	_, had := m.borrowed[id]
+	instance := m.borrowed[id]
 	delete(m.borrowed, id)
 	gone := m.onInstanceGone
 	m.mu.Unlock()
-	if had && gone != nil {
+	if instance != nil && gone != nil {
 		gone()
 	}
-	m.markSession(ctx, id, preview.StateStopped, "")
+	return instance
 }
 
 // removeSession ends a chat preview: it stops the serve steps while the VM is

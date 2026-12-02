@@ -138,7 +138,13 @@ func (h *previewIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Stamp before anything else: idle reaping measures this, and a request
 	// that is about to sit on a slow upstream is still a request.
-	mgr.Touch(r.Context(), p.ID, requestActivity(r))
+	act := requestActivity(r)
+	mgr.Touch(r.Context(), p.ID, act)
+	if p.IsSession() && act == preview.ActivityAttention {
+		// A person who looks at a chat's preview is using the chat, so the
+		// chat's idle suspend waits for them as it waits for a message.
+		h.svc.noteChatAttention(p.InteractiveSessionID)
+	}
 
 	if r.URL.Path == previewStatusPath && !mgr.IsLive(p.ID) {
 		h.writeStatus(w, r, p)
@@ -151,7 +157,7 @@ func (h *previewIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// cannot boot. The record is found by its hostname before any
 			// auto-start route is tried, so the name never starts a lookup
 			// of a pull request, whatever state the chat is in.
-			h.sessionHold(w, r, p)
+			h.sessionHold(w, r, p, host, act)
 			return
 		}
 		h.startAndHold(w, r, p)
@@ -338,9 +344,10 @@ func (h *previewIngress) startAndHold(w http.ResponseWriter, r *http.Request, p 
 }
 
 // sessionHold answers a request for a chat's preview that does not serve now:
-// the chat is suspended, its VM is still starting, or the bring-up failed.
-// Nothing is started from here.
-func (h *previewIngress) sessionHold(w http.ResponseWriter, r *http.Request, p *preview.Preview) {
+// the chat is suspended, it resumes, its VM is still starting, or the
+// bring-up failed. A request a person made resumes a suspended chat through
+// visitChat; any other request only gets the holding page.
+func (h *previewIngress) sessionHold(w http.ResponseWriter, r *http.Request, p *preview.Preview, host string, act preview.Activity) {
 	if p.State == preview.StateFailed {
 		// The reason names guest output, so it is kept for `kvarn preview
 		// logs` and the chat's own events, as for a ref preview.
@@ -363,8 +370,44 @@ func (h *previewIngress) sessionHold(w http.ResponseWriter, r *http.Request, p *
 			"The chat that serves this preview is starting it.")
 		return
 	}
-	h.unavailable(w, r, "Preview not running",
-		"The chat that serves this preview is not running right now. The preview comes back when the chat continues.")
+
+	visit, sess := h.svc.visitChat(r.Context(), p.InteractiveSessionID, act)
+	switch visit {
+	case visitGone:
+		h.notFound(w, r, host)
+	case visitFailed:
+		// Why the resume failed names the chat's work, so it stays with the
+		// chat's own state and events.
+		w.Header().Set("X-Robots-Tag", "noindex")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(previewStatusHeader, "1")
+		if !wantsHTML(r) {
+			http.Error(w, "the chat that serves this preview could not resume", http.StatusServiceUnavailable)
+			return
+		}
+		writeHTML(w, http.StatusServiceUnavailable, previewErrorPage(
+			"The chat did not resume",
+			"The chat that serves this preview could not resume. A visit does not try again for a few minutes.",
+			"Resume it with kvarn chat resume <session> to see why."))
+	case visitRefused:
+		h.unavailable(w, r, "Not resuming chats right now",
+			"This host does not resume chats at the moment. Try again shortly.")
+	case visitResuming:
+		h.unavailable(w, r, "Resuming the chat",
+			"The chat that serves this preview was suspended. It resumes now, and the preview comes back when it is ready.")
+	default:
+		switch {
+		case sess != nil && sess.State == session.StateSuspended:
+			h.unavailable(w, r, "Preview not running",
+				"The chat that serves this preview is suspended. Open this address in a browser to resume it.")
+		case sess != nil && (sess.State == session.StateAwaitingInput || sess.State == session.StateRunning):
+			h.unavailable(w, r, "Preview not running",
+				"The chat that serves this preview runs, but the preview does not serve now.")
+		default:
+			h.unavailable(w, r, "Preparing environment",
+				"The chat that serves this preview resumes. The preview comes back when it is ready.")
+		}
+	}
 }
 
 // unavailable writes the holding page or a 503, depending on what the client
@@ -407,6 +450,10 @@ func (h *previewIngress) writeStatus(w http.ResponseWriter, r *http.Request, p *
 		h.log.Warn("reporting a failed preview boot", "preview", p.ID, "error", p.Error)
 		status.Error = "check kvarn preview logs for what went wrong"
 	}
+	if p.IsSession() && p.State != preview.StateFailed && h.svc.visits.failedRecently(p.InteractiveSessionID) {
+		status.State = string(preview.StateFailed)
+		status.Error = "the chat that serves this preview could not resume"
+	}
 	status.Phase = h.bootPhase(r.Context(), p)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -419,6 +466,9 @@ func (h *previewIngress) writeStatus(w http.ResponseWriter, r *http.Request, p *
 // bootPhase reads the human-readable phase off the boot's session, falling back
 // to the preview's own state when there is no session to read.
 func (h *previewIngress) bootPhase(ctx context.Context, p *preview.Preview) string {
+	if p.IsSession() {
+		return h.chatPhase(ctx, p)
+	}
 	// A preview writing its state out still carries the session of the boot that
 	// brought it up, and that session's last word was "ready". Reading it here
 	// would tell somebody watching the holding page that the preview is running.
@@ -433,6 +483,39 @@ func (h *previewIngress) bootPhase(ctx context.Context, p *preview.Preview) stri
 		return sess.Message
 	}
 	return previewPhaseLabel(sess.State)
+}
+
+// chatPhase describes where the chat that serves a preview is. It is made
+// from the chat's state and not from its message, because a message such as
+// a failed resume can name the chat's work, and the status endpoint answers
+// anybody who can reach the listener.
+func (h *previewIngress) chatPhase(ctx context.Context, p *preview.Preview) string {
+	if p.State == preview.StateBooting {
+		return "Starting the preview"
+	}
+	if h.svc.sessionMgr == nil {
+		return previewPhaseFallback(p.State)
+	}
+	sess, err := h.svc.sessionMgr.Get(ctx, p.InteractiveSessionID)
+	if err != nil || sess == nil {
+		return previewPhaseFallback(p.State)
+	}
+	switch sess.State {
+	case session.StateSuspended:
+		if h.svc.visits.resuming(sess.ID) {
+			return "Resuming the chat"
+		}
+		return "Chat suspended"
+	case session.StateSuspending:
+		return "Chat suspending"
+	case session.StateResuming:
+		return "Resuming the chat"
+	case session.StateCloning, session.StateProvisioning, session.StateTransferring,
+		session.StateInstallingDependencies, session.StateSetup:
+		return previewPhaseLabel(sess.State)
+	default:
+		return "Waiting for the preview"
+	}
 }
 
 // previewPhaseFallback describes a preview with no boot session to report from.

@@ -301,3 +301,25 @@ var _ = Describe("WaitReady", func() {
 		Eventually(done, 2*time.Second).Should(Receive(MatchError(context.Canceled)))
 	})
 })
+
+var _ = Describe("CheckReady", func() {
+	It("gives up after its own number of attempts", func() {
+		runner := &stubRunner{responses: []*v1.SessionExecResponse{
+			{ExitCode: 7, Stderr: "connection refused"},
+			{ExitCode: 7, Stderr: "connection refused"},
+			{ExitCode: 0},
+		}}
+		err := preview.CheckReady(context.Background(), runner, "shell",
+			[]project.Step{{Name: "http", Run: "curl -fsS localhost:3000"}}, 2, time.Millisecond, nil)
+		Expect(err).To(MatchError(ContainSubstring(`ready check "http" never passed`)))
+		Expect(runner.calls()).To(HaveLen(2))
+	})
+
+	It("tries each check at least once", func() {
+		runner := &stubRunner{}
+		err := preview.CheckReady(context.Background(), runner, "shell",
+			[]project.Step{{Name: "http", Run: "true"}}, 0, time.Millisecond, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(runner.calls()).To(HaveLen(1))
+	})
+})

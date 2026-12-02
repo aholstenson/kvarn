@@ -404,15 +404,53 @@ Things to know:
 - **Egress.** The chat VM gets the `preview.network` rules, and so does the
   agent. Do not turn chat previews on for a repository whose `preview.network`
   you would not give to the agent.
+- **The agent knows about the preview.** Its instructions give the site URLs
+  and the guest port of each site. They tell it not to start its own server on
+  those ports, and to check the app with `curl http://localhost:<port>/` in the
+  VM. The agent also has `$KVARN_PREVIEW_URL_<SITE>` in its environment, and a
+  `preview` tool:
+  - `status`: the state, the URLs, and each serve process (running, or exited
+    with its exit code);
+  - `logs`: the last lines of the preview log (100 by default, at most 1000);
+  - `restart`: stop the serve processes, start them again and run the ready
+    checks. Use it after a change that made a server stop. The chat shows
+    `[preview] starting` and then `[preview] ready` or `[preview] failed`.
 - **The agent can see the servers.** The serve steps run as the same user as
   the agent's commands. The agent can read their output, and it can stop them.
-  It also has `$KVARN_PREVIEW_URL_<SITE>` in its environment.
 - **Failure.** If the preview does not start, the chat continues without it.
   The chat shows `[preview] failed` with the reason, and
   `kvarn preview logs my-project --session <session-id>` shows the output.
-- **Suspend and end.** While the chat is suspended, its hostnames show a holding
-  page. When the chat ends or is cancelled, the servers stop and the hostnames
-  are free again.
+- **Suspend and resume.** While the chat is suspended, its hostnames show a
+  holding page. When the chat resumes, the preview comes back:
+  - after a resume from a memory snapshot, the servers still run. kvarn runs
+    the ready checks, and starts the serve steps again only if the checks
+    fail;
+  - after a cold resume (a new VM from the last checkpoint), kvarn runs the
+    preview setup, the serve steps and the ready checks again;
+  - after a restart of the orchestrator, the serve steps start again, so that
+    their output reaches `kvarn preview logs` again.
+
+  The chat shows `[preview] starting` and `[preview] ready` again each time.
+- **A visit resumes a suspended chat.** When a person opens a hostname of a
+  suspended chat in a browser, the chat resumes, the same as with
+  `kvarn chat resume`, and the holding page shows the progress. Requests that
+  a page makes by itself, monitors and `curl` do not resume a chat: they get
+  the holding page or a 503. At most one resume runs for each chat, and all
+  visits together resume at most 10 chats a minute. If the resume fails, the
+  hostnames show "The chat did not resume" and visits do not try again for 2
+  minutes; `kvarn chat resume <session>` shows why. This also applies after a
+  restart of the orchestrator, which suspends every chat. Because a visit can
+  start a VM, keep access control in front of the ingress.
+- **Idle.** A person who looks at the preview keeps the chat from its idle
+  suspend (`--interactive-idle-suspend`), the same as a message does. Only
+  requests that ingress grades as attention count (see
+  [Traffic is not attention](#traffic-is-not-attention)). A page polling in a
+  background tab does not keep the chat live. A chat whose preview is in use is
+  also the last that capacity pressure suspends.
+- **Submit.** A submit does not stop the preview. Its validation keeps the
+  serve steps and the processes that they start.
+- **End.** When the chat ends or is cancelled, the servers stop and the
+  hostnames are free again.
 - **No state.** `preview.state` is not saved or restored for a chat preview.
 
 ## What stops a preview

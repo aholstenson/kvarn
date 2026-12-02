@@ -113,6 +113,34 @@ func (r *interactiveRun) waitsIdleLocked() (time.Time, bool) {
 	return r.idleSince, true
 }
 
+// noteAttention moves the idle clock of the run on to at, because a person
+// looked at the chat's preview then. The idle suspend and capacity pressure
+// both measure from the idle clock, so a chat whose preview is in use is the
+// last one either suspends. The clock only moves forward, and it is read
+// again when the suspend runs, so a look that comes after the policy asked
+// for a suspend still keeps the chat.
+func (r *interactiveRun) noteAttention(at time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if at.After(r.idleSince) {
+		r.idleSince = at
+	}
+}
+
+// suspendMinIdle is how long a run must have been idle for a suspend with
+// reason to go ahead, or zero when a suspend for reason does not depend on
+// the idle clock.
+func (s *Service) suspendMinIdle(reason string) time.Duration {
+	switch reason {
+	case suspendReasonIdle:
+		return s.interactive.IdleSuspend
+	case suspendReasonPressure:
+		return pressureMinIdle
+	default:
+		return 0
+	}
+}
+
 // requestSuspend puts a suspend in the mailbox and returns where the loop
 // signals that it handled it, or nil when the mailbox is closed.
 func (r *interactiveRun) requestSuspend(reason string) chan struct{} {
