@@ -35,6 +35,7 @@ type Cmd struct {
 	Diff      DiffCmd      `cmd:"" help:"Print the changes an interactive session has made so far."`
 	File      FileCmd      `cmd:"" help:"Print one file of the work of an interactive session."`
 	Budget    BudgetCmd    `cmd:"" help:"Set the total an interactive session may spend, up to its ceiling."`
+	Preview   PreviewCmd   `cmd:"" help:"Show or restart the preview an interactive session serves."`
 }
 
 // connectFlags are what every subcommand needs to reach the orchestrator.

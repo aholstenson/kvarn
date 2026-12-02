@@ -430,6 +430,85 @@ var _ = Describe("Chat previews across the life of a chat", func() {
 			vms := env.previewSandboxes()
 			starts, _ := vms[len(vms)-1].procs.counts()
 			Expect(starts).To(Equal(1), "the serve steps start again under this process")
+
+		})
+	})
+
+	Describe("the preview RPCs", func() {
+		It("reports the preview of a live chat and restarts it", func() {
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startWithPreview(svc)
+			url := "https://" + hostOf(id)
+
+			got, err := svc.GetSessionPreview(h.ctx, &v1.GetSessionPreviewRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Preview.State).To(Equal(v1.SessionPreviewState_SESSION_PREVIEW_STATE_READY))
+			Expect(got.Preview.Sites).To(HaveLen(1))
+			Expect(got.Preview.Sites[0].Name).To(Equal("web"))
+			Expect(got.Preview.Sites[0].Url).To(Equal(url))
+			Expect(got.Preview.Processes).To(HaveLen(1))
+			Expect(got.Preview.Processes[0].Name).To(Equal("web"))
+			Expect(got.Preview.Processes[0].Running).To(BeTrue())
+
+			restarted, err := svc.RestartSessionPreview(h.ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(restarted.Preview.State).To(Equal(v1.SessionPreviewState_SESSION_PREVIEW_STATE_READY))
+			Expect(restarted.Preview.Error).To(BeEmpty())
+			Expect(previewStates(id)()).To(Equal([]session.PreviewEventState{
+				session.PreviewStarting, session.PreviewReady,
+				session.PreviewStarting, session.PreviewReady,
+			}))
+			starts, stops := env.previewSandboxes()[0].procs.counts()
+			Expect(starts).To(Equal(2))
+			Expect(stops).To(Equal(1))
+		})
+
+		It("reports a restart whose ready checks fail in the status", func() {
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startWithPreview(svc)
+			DeferCleanup(orchestrator.SetPreviewReadyForTest(1, 10*time.Millisecond))
+			vm := env.previewSandboxes()[0]
+			vm.procs.mu.Lock()
+			vm.procs.marker = env.servingMarker() + ".elsewhere"
+			vm.procs.mu.Unlock()
+			Expect(os.Remove(env.servingMarker())).To(Succeed())
+
+			resp, err := svc.RestartSessionPreview(h.ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.Preview.State).To(Equal(v1.SessionPreviewState_SESSION_PREVIEW_STATE_FAILED))
+			Expect(resp.Preview.Error).To(ContainSubstring(`ready check "up" never passed`))
+		})
+
+		It("does not resume a suspended chat to restart its preview", func() {
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startWithPreview(svc)
+			suspend(svc, id)
+
+			_, err := svc.RestartSessionPreview(h.ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+			Expect(err.Error()).To(ContainSubstring("does not resume"))
+			Consistently(h.state(id), "300ms").Should(Equal(session.StateSuspended))
+			Expect(resumes(id)).To(BeEmpty())
+
+			got, err := svc.GetSessionPreview(h.ctx, &v1.GetSessionPreviewRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Preview.State).To(Equal(v1.SessionPreviewState_SESSION_PREVIEW_STATE_STOPPED))
+			Expect(got.Preview.Processes).To(BeEmpty())
+			Expect(got.Preview.Sites).To(HaveLen(1))
+			Expect(got.Preview.Sites[0].Url).To(Equal("https://" + hostOf(id)))
+		})
+
+		It("refuses both calls for a chat that serves no preview", func() {
+			env.commitFile("kvarn.yml", "version: 1\n")
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+
+			_, err := svc.GetSessionPreview(h.ctx, &v1.GetSessionPreviewRequest{SessionId: id})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+			Expect(err.Error()).To(ContainSubstring("serves no preview"))
+			_, err = svc.RestartSessionPreview(h.ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+			Expect(err.Error()).To(ContainSubstring("serves no preview"))
 		})
 	})
 

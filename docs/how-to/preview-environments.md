@@ -415,6 +415,12 @@ Things to know:
   - `restart`: stop the serve processes, start them again and run the ready
     checks. Use it after a change that made a server stop. The chat shows
     `[preview] starting` and then `[preview] ready` or `[preview] failed`.
+- **You can check and restart it too.** `kvarn chat preview status <session-id>`
+  prints what the agent's `status` gives. `kvarn chat preview restart
+  <session-id>` does what the agent's `restart` does, waits for the ready
+  checks and exits non-zero when they fail. A restart needs a live chat: it
+  does not resume a suspended chat, because a resume brings the preview back
+  by itself.
 - **The agent can see the servers.** The serve steps run as the same user as
   the agent's commands. The agent can read their output, and it can stop them.
 - **Failure.** If the preview does not start, the chat continues without it.

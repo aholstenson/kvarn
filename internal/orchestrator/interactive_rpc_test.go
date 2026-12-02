@@ -66,6 +66,8 @@ var _ = Describe("Interactive session RPCs", func() {
 		_, out["EndSession"] = oc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
 		_, out["GetSessionDiff"] = oc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id})
 		_, out["GetSessionFile"] = oc.GetSessionFile(ctx, &v1.GetSessionFileRequest{SessionId: id, Path: "a.txt"})
+		_, out["GetSessionPreview"] = oc.GetSessionPreview(ctx, &v1.GetSessionPreviewRequest{SessionId: id})
+		_, out["RestartSessionPreview"] = oc.RestartSessionPreview(ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
 		return out
 	}
 
@@ -104,7 +106,10 @@ var _ = Describe("Interactive session RPCs", func() {
 
 	It("answers an authorized call on a session that has not started", func() {
 		out := calls(client.NewOrchestrator(addr, scopedToken), allowedSession)
-		for _, name := range []string{"SendMessage", "InterruptSession", "SubmitSession", "SuspendSession", "ResumeSession", "GetSessionDiff", "GetSessionFile"} {
+		for _, name := range []string{
+			"SendMessage", "InterruptSession", "SubmitSession", "SuspendSession", "ResumeSession",
+			"GetSessionDiff", "GetSessionFile", "GetSessionPreview", "RestartSessionPreview",
+		} {
 			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeFailedPrecondition), name)
 		}
 		Expect(out["EndSession"]).NotTo(HaveOccurred(), "a queued session can be ended")

@@ -1295,6 +1295,60 @@ message RaiseSessionBudgetResponse {
   double spent_usd = 3;
 }
 
+// GetSessionPreviewRequest reads where the preview of an interactive session
+// is. The call is refused with FAILED_PRECONDITION when the session serves no
+// preview. A session without a live VM, such as a suspended one, reports
+// STOPPED and no processes; the call never resumes it.
+message GetSessionPreviewRequest {
+  string session_id = 1;
+}
+
+message GetSessionPreviewResponse {
+  SessionPreviewStatus preview = 1;
+}
+
+// RestartSessionPreviewRequest stops the serve steps of an interactive
+// session's preview, starts them again and runs the ready checks, the same
+// way the agent's preview tool does. The restart reports SessionPreview
+// events like any other bring-up.
+//
+// The call returns when the ready checks have passed or failed. A restart
+// that failed is in the returned status, not in the error. When the call ends
+// first, the restart goes on and reports its outcome on WatchSession.
+//
+// It is refused with FAILED_PRECONDITION when the session serves no preview
+// or has no live VM. A suspended session is not resumed for a restart: a
+// resume brings the preview back by itself.
+message RestartSessionPreviewRequest {
+  string session_id = 1;
+}
+
+message RestartSessionPreviewResponse {
+  // The preview after the restart.
+  SessionPreviewStatus preview = 1;
+}
+
+// SessionPreviewStatus is where the preview of an interactive session is now.
+message SessionPreviewStatus {
+  SessionPreviewState state = 1;
+  // The addresses of the preview, sorted by site name.
+  repeated SessionPreviewSite sites = 2;
+  // Why the last bring-up or restart failed, when state is FAILED.
+  string error = 3;
+  // The serve steps as the guest reports them. Empty when the session has no
+  // live VM or the guest cannot be asked.
+  repeated SessionPreviewProcess processes = 4;
+}
+
+// SessionPreviewProcess is one serve step of an interactive session's
+// preview.
+message SessionPreviewProcess {
+  string name = 1;
+  bool running = 2;
+  // How the process ended. It has a meaning only when running is false.
+  int32 exit_code = 3;
+}
+
 // A preview environment is a long-lived VM pinned to a git ref, reachable over
 // HTTP at a stable hostname, booted on demand and stopped when it goes idle.
 // Unlike a job it has no end state: stopping one leaves the record and its
@@ -1473,6 +1527,8 @@ service OrchestratorService {
   rpc WatchSessionDiff(WatchSessionDiffRequest) returns (stream GetSessionDiffResponse);
   rpc GetSessionFile(GetSessionFileRequest) returns (GetSessionFileResponse);
   rpc RaiseSessionBudget(RaiseSessionBudgetRequest) returns (RaiseSessionBudgetResponse);
+  rpc GetSessionPreview(GetSessionPreviewRequest) returns (GetSessionPreviewResponse);
+  rpc RestartSessionPreview(RestartSessionPreviewRequest) returns (RestartSessionPreviewResponse);
   rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
   rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);
   rpc SetDrain(SetDrainRequest) returns (SetDrainResponse);

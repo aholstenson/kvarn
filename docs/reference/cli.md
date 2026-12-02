@@ -226,6 +226,8 @@ script. Every subcommand takes `--addr` and `--api-key`.
 | `diff <session-id>` | Print the changes against the starting commit. `--live` reads the VM's workspace as it is now, `--follow` prints the diff again each time the work changes. Also `--name-only`, `--max-bytes`, `--json`. See [Changes of a session](#changes-of-a-session). |
 | `file <session-id> <path>` | Print one file of the session's work. `--live` reads the VM's workspace, `--base` prints the file as it is in the starting commit. Also `--max-bytes`, `--json`. |
 | `budget <session-id> <usd>` | Set the total the session may spend. See [Control job costs](../how-to/control-job-costs.md#budget-an-interactive-session). |
+| `preview status <session-id>` | Print where the session's [preview](../how-to/preview-environments.md#preview-a-chat-while-it-works) is: its state, URLs and serve steps. A session without a live VM shows `stopped` and is not resumed. `--json` prints the response. |
+| `preview restart <session-id>` | Stop the serve steps of the preview, start them again and wait for the ready checks, the same way the agent's `preview` tool does. It exits non-zero when the preview does not start again. A suspended session is refused, not resumed: a resume brings the preview back by itself. `--json` prints the response. |
 
 ### Messages in the chat
 
