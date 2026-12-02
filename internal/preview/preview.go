@@ -154,7 +154,16 @@ type Preview struct {
 	// without push access, and whatever their code puts on disk should not sit
 	// on the operator's host for weeks after the preview stopped.
 	Fork bool
+	// InteractiveSessionID is the chat that serves this preview from its own
+	// VM, or empty for a preview of a ref. A chat's preview borrows the chat's
+	// VM: the chat boots it, suspends it and destroys it, so nothing that
+	// manages the VMs of ref previews may touch it. Ref is then the branch the
+	// chat started from, for display only.
+	InteractiveSessionID string
 }
+
+// IsSession reports whether a chat serves this preview from its own VM.
+func (p *Preview) IsSession() bool { return p.InteractiveSessionID != "" }
 
 // AutoStarted reports whether this preview exists because somebody asked for a
 // hostname, rather than because an operator registered it.
@@ -225,6 +234,17 @@ func NormalizeHost(host string) string {
 // and log buffer, across restarts.
 func ID(project, ref string) string {
 	return fmt.Sprintf("%s/%s", project, ref)
+}
+
+// sessionIDPrefix starts the ID of every chat preview. An ID from ID always
+// contains a slash and this one never does, so the two cannot collide.
+const sessionIDPrefix = "session:"
+
+// SessionPreviewID builds the identity of the preview a chat serves. It is
+// derived from the session, so the chat finds its own record again after a
+// restart.
+func SessionPreviewID(sessionID string) string {
+	return sessionIDPrefix + sessionID
 }
 
 // Store is the durable half of the preview manager: which previews exist, what

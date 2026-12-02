@@ -265,6 +265,16 @@ type Session struct {
 	// total; the turn cap and the ceiling still come from configuration. Only
 	// Manager.RaiseBudget changes it, so UpdateSession never writes it.
 	BudgetMaxUSD float64
+	// PreviewRequest is what the submission of an interactive session asked
+	// for its preview. It is written at creation and never updated.
+	PreviewRequest PreviewChoice
+	// PreviewDecision is whether the interactive session serves a preview:
+	// PreviewDefault until its first VM boots, then PreviewOn or PreviewOff
+	// for the rest of its life. PreviewLabel is the short label its preview
+	// hostnames use, set only with PreviewOn. Only Manager.DecidePreview
+	// writes them, so UpdateSession never does.
+	PreviewDecision PreviewChoice
+	PreviewLabel    string
 }
 
 // PullRequestText is the text kvarn last wrote to a pull request, one field at
@@ -806,6 +816,9 @@ type CreateParams struct {
 	// Interactive marks a chat session; see the field of the same name on
 	// Session.
 	Interactive bool
+	// PreviewRequest is what the submission asked for the chat's preview; see
+	// the field of the same name on Session.
+	PreviewRequest PreviewChoice
 }
 
 type Manager interface {
@@ -899,6 +912,9 @@ type Manager interface {
 	// total is stored before the event, so a reader that sees the event also
 	// sees the total.
 	RaiseBudget(ctx context.Context, id string, raise BudgetRaise) error
+	// DecidePreview stores the preview decision of an interactive session.
+	// See Store.DecidePreview.
+	DecidePreview(ctx context.Context, id string, decision PreviewChoice, label string) error
 
 	// SaveAbandonedBranch records a branch a delivery left on the forge
 	// without a pull request. See Store.SaveAbandonedBranch.

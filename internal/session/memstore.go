@@ -342,6 +342,22 @@ func (m *memStore) SetBudget(_ context.Context, id string, maxUSD float64) error
 	return nil
 }
 
+func (m *memStore) DecidePreview(_ context.Context, id string, decision PreviewChoice, label string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.sessions[id]
+	if !ok {
+		return fmt.Errorf("session %q not found", id)
+	}
+	if row.PreviewDecision != "" {
+		return ErrPreviewDecided
+	}
+	row.PreviewDecision = string(decision)
+	row.PreviewLabel = label
+	m.sessions[id] = row
+	return nil
+}
+
 func (m *memStore) PutTranscript(_ context.Context, sessionID string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

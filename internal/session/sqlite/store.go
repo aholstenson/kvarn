@@ -119,8 +119,9 @@ func (s *Store) CreateSession(ctx context.Context, sess *session.Session) (retEr
 		    pull_request_url, pr_ref, head_branch, base_branch, parent_session_id, cost_json,
 		    created_at, updated_at,
 		    key_id, priority, attempts, queued_at, idempotency_key, continuation, metadata_json,
-		    validation_json, attachments_json, pr_written_json, interactive, budget_max_usd)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    validation_json, attachments_json, pr_written_json, interactive, budget_max_usd,
+		    preview_request, preview_decision, preview_label)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		row.ID, row.ProjectName, row.Prompt, row.Mode, row.ModeSpecJSON, row.Result,
 		row.State, row.Message,
 		row.Error, row.PullRequestURL, row.PRRef, row.HeadBranch, row.BaseBranch,
@@ -128,6 +129,7 @@ func (s *Store) CreateSession(ctx context.Context, sess *session.Session) (retEr
 		row.KeyID, row.Priority, row.Attempts, row.QueuedAt, row.IdempotencyKey,
 		row.Continuation, row.MetadataJSON, row.ValidationJSON, row.AttachmentsJSON,
 		row.PRWrittenJSON, row.Interactive, row.BudgetMaxUSD,
+		row.PreviewRequest, row.PreviewDecision, row.PreviewLabel,
 	)
 	if isUniqueViolation(err) {
 		return session.ErrIdempotencyConflict
@@ -177,7 +179,8 @@ const sessionColumns = `id, project_name, prompt, mode, mode_spec_json, result_t
 	`message, error, pull_request_url, ` +
 	`pr_ref, head_branch, base_branch, parent_session_id, cost_json, created_at, updated_at, ` +
 	`key_id, priority, attempts, queued_at, idempotency_key, continuation, metadata_json, ` +
-	`validation_json, attachments_json, pr_written_json, interactive, budget_max_usd`
+	`validation_json, attachments_json, pr_written_json, interactive, budget_max_usd, ` +
+	`preview_request, preview_decision, preview_label`
 
 func scanSession(scan func(dest ...any) error) (*session.Session, error) {
 	var r session.Row
@@ -187,7 +190,8 @@ func scanSession(scan func(dest ...any) error) (*session.Session, error) {
 		&r.ParentSessionID, &r.CostJSON, &r.CreatedAt, &r.UpdatedAt,
 		&r.KeyID, &r.Priority, &r.Attempts, &r.QueuedAt, &r.IdempotencyKey,
 		&r.Continuation, &r.MetadataJSON, &r.ValidationJSON, &r.AttachmentsJSON,
-		&r.PRWrittenJSON, &r.Interactive, &r.BudgetMaxUSD); err != nil {
+		&r.PRWrittenJSON, &r.Interactive, &r.BudgetMaxUSD,
+		&r.PreviewRequest, &r.PreviewDecision, &r.PreviewLabel); err != nil {
 		return nil, err
 	}
 	return session.RowToSession(r)
@@ -1076,6 +1080,37 @@ func (s *Store) SetBudget(ctx context.Context, id string, maxUSD float64) error 
 		return fmt.Errorf("session %q not found", id)
 	}
 	return nil
+}
+
+// DecidePreview records the preview decision of an interactive session. The
+// update only matches a session with no decision, so two boots that race
+// cannot both decide.
+func (s *Store) DecidePreview(ctx context.Context, id string, decision session.PreviewChoice, label string) error {
+	var res sql.Result
+	err := retryBusy(func() error {
+		var err error
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE sessions SET preview_decision = ?, preview_label = ? WHERE id = ? AND preview_decision = ''`,
+			string(decision), label, id)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("decide preview: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("decide preview: %w", err)
+	} else if n == 1 {
+		return nil
+	}
+	var existing string
+	err = s.db.QueryRowContext(ctx, `SELECT preview_decision FROM sessions WHERE id = ?`, id).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("session %q not found", id)
+	}
+	if err != nil {
+		return fmt.Errorf("decide preview: %w", err)
+	}
+	return session.ErrPreviewDecided
 }
 
 func (s *Store) PutTranscript(ctx context.Context, sessionID string, data []byte) error {

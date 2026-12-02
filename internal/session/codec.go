@@ -35,7 +35,8 @@ const (
 	kindLifecycle       = "lifecycle"
 	kindCheckpoint      = "checkpoint"
 	kindBudget          = "budget"
-	// kindBootTiming is declared in boottiming.go with its event.
+	// kindBootTiming is declared in boottiming.go and kindPreview in
+	// preview.go, each with its event.
 )
 
 // TurnEventKind is the durable kind of a TurnEvent. Exported for stores that
@@ -103,6 +104,12 @@ type Row struct {
 	// BudgetMaxUSD is the raised session total, 0 when none. Only
 	// Store.SetBudget writes it after creation.
 	BudgetMaxUSD float64
+	// PreviewRequest is what the submission asked for the session's preview.
+	// PreviewDecision and PreviewLabel are the decision the first boot made;
+	// only Store.DecidePreview writes them.
+	PreviewRequest  string
+	PreviewDecision string
+	PreviewLabel    string
 }
 
 // SessionToRow converts a Session into its persisted Row form, marshalling the
@@ -168,6 +175,9 @@ func SessionToRow(s *Session) (Row, error) {
 		PRWrittenJSON:   prWrittenJSON,
 		Interactive:     s.Interactive,
 		BudgetMaxUSD:    s.BudgetMaxUSD,
+		PreviewRequest:  string(s.PreviewRequest),
+		PreviewDecision: string(s.PreviewDecision),
+		PreviewLabel:    s.PreviewLabel,
 	}, nil
 }
 
@@ -230,6 +240,9 @@ func RowToSession(r Row) (*Session, error) {
 		PullRequestWritten: prWritten,
 		Interactive:        r.Interactive,
 		BudgetMaxUSD:       r.BudgetMaxUSD,
+		PreviewRequest:     PreviewChoice(r.PreviewRequest),
+		PreviewDecision:    PreviewChoice(r.PreviewDecision),
+		PreviewLabel:       r.PreviewLabel,
 	}, nil
 }
 
@@ -683,6 +696,9 @@ func encodeEvent(e Event) (kind string, payload []byte, durable bool, err error)
 	case BootTimingEvent:
 		b, err := encodeBootTiming(ev)
 		return kindBootTiming, b, true, err
+	case PreviewEvent:
+		b, err := encodePreview(ev)
+		return kindPreview, b, true, err
 	default:
 		return "", nil, false, nil
 	}
@@ -887,6 +903,8 @@ func decodeEvent(kind string, payload []byte) (Event, error) {
 		}, nil
 	case kindBootTiming:
 		return decodeBootTiming(payload)
+	case kindPreview:
+		return decodePreview(payload)
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", kind)
 	}

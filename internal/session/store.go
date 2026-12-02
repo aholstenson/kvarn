@@ -296,6 +296,14 @@ type Store interface {
 	// returns an error when the session does not exist.
 	SetBudget(ctx context.Context, id string, maxUSD float64) error
 
+	// DecidePreview stores whether an interactive session serves a preview
+	// (decision is PreviewOn or PreviewOff) and the label of its preview
+	// hostnames. It writes only while the session has no decision, and
+	// returns ErrPreviewDecided otherwise, because a decision is fixed for
+	// the session's life. UpdateSession leaves both fields alone. It returns
+	// an error when the session does not exist.
+	DecidePreview(ctx context.Context, id string, decision PreviewChoice, label string) error
+
 	// SaveAbandonedBranch records a branch a delivery left on the forge
 	// without a pull request. A record for the same project and branch is
 	// replaced. A zero AbandonedAt is set to now. The session need not exist.

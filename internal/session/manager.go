@@ -124,6 +124,7 @@ func (m *manager) Create(ctx context.Context, params CreateParams) (*Session, er
 		Metadata:        cloneMetadata(params.Metadata),
 		Attachments:     newAttachments(params.Attachments),
 		Interactive:     params.Interactive,
+		PreviewRequest:  params.PreviewRequest,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		// A new session enters the backlog at creation, so its queue age starts
@@ -290,6 +291,10 @@ func (m *manager) RaiseBudget(ctx context.Context, id string, raise BudgetRaise)
 		Turn:             raise.Turn,
 		KeyID:            raise.KeyID,
 	})
+}
+
+func (m *manager) DecidePreview(ctx context.Context, id string, decision PreviewChoice, label string) error {
+	return m.store.DecidePreview(ctx, id, decision, label)
 }
 
 func (m *manager) PutTranscript(ctx context.Context, id string, data []byte) error {

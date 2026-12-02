@@ -1536,6 +1536,43 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 				})
 			})
 
+			Describe("preview decision", func() {
+				It("stores the first decision only, and UpdateSession does not undo it", func() {
+					sess := interactive("chat", session.StateAwaitingInput)
+					sess.PreviewRequest = session.PreviewOn
+					Expect(store.CreateSession(ctx, sess)).To(Succeed())
+					got, err := store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.PreviewRequest).To(Equal(session.PreviewOn))
+					Expect(got.PreviewDecision).To(Equal(session.PreviewDefault), "nothing is decided before the first boot")
+
+					stale, err := store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+
+					Expect(store.DecidePreview(ctx, "chat", session.PreviewOn, "ab12cd34")).To(Succeed())
+					Expect(store.DecidePreview(ctx, "chat", session.PreviewOff, "")).To(MatchError(session.ErrPreviewDecided))
+
+					stale.Message = "turn ended"
+					Expect(store.UpdateSession(ctx, stale)).To(Succeed())
+
+					got, err = store.GetSession(ctx, "chat")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.Message).To(Equal("turn ended"))
+					Expect(got.PreviewDecision).To(Equal(session.PreviewOn))
+					Expect(got.PreviewLabel).To(Equal("ab12cd34"))
+
+					listed, err := store.ListSessions(ctx, session.SessionFilter{})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(listed[0].PreviewLabel).To(Equal("ab12cd34"))
+				})
+
+				It("refuses a decision for a session that does not exist", func() {
+					err := store.DecidePreview(ctx, "ghost", session.PreviewOff, "")
+					Expect(err).To(HaveOccurred())
+					Expect(err).NotTo(MatchError(session.ErrPreviewDecided))
+				})
+			})
+
 			Describe("suspend info", func() {
 				It("saves, replaces, reads and deletes the record", func() {
 					Expect(store.CreateSession(ctx, interactive("chat", session.StateSuspended))).To(Succeed())

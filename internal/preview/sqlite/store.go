@@ -123,8 +123,8 @@ func (s *Store) Put(ctx context.Context, p *preview.Preview) error {
 		INSERT INTO previews (
 		    id, project, ref, pr, auto_start_host, state, sites_json, session_id, error,
 		    created_at, updated_at, started_at, last_request_at, last_attention_at, expires_at,
-		    state_saved_at, state_bytes, state_error, fork
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		    state_saved_at, state_bytes, state_error, fork, interactive_session_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 		    project = excluded.project,
 		    ref = excluded.ref,
@@ -142,12 +142,13 @@ func (s *Store) Put(ctx context.Context, p *preview.Preview) error {
 		    state_saved_at = excluded.state_saved_at,
 		    state_bytes = excluded.state_bytes,
 		    state_error = excluded.state_error,
-		    fork = excluded.fork`,
+		    fork = excluded.fork,
+		    interactive_session_id = excluded.interactive_session_id`,
 		p.ID, p.Project, p.Ref, p.PR, preview.NormalizeHost(p.AutoStartHost),
 		string(p.State), string(sitesJSON), p.SessionID, p.Error,
 		toMicros(p.CreatedAt), toMicros(p.UpdatedAt), toMicros(p.StartedAt),
 		toMicros(p.LastRequestAt), toMicros(p.LastAttentionAt), toMicros(p.ExpiresAt),
-		toMicros(p.StateSavedAt), p.StateBytes, p.StateError, p.Fork,
+		toMicros(p.StateSavedAt), p.StateBytes, p.StateError, p.Fork, p.InteractiveSessionID,
 	); err != nil {
 		return fmt.Errorf("upsert preview: %w", err)
 	}
@@ -178,7 +179,7 @@ func (s *Store) Put(ctx context.Context, p *preview.Preview) error {
 
 const previewColumns = `id, project, ref, pr, auto_start_host, state, sites_json, session_id, error, ` +
 	`created_at, updated_at, started_at, last_request_at, last_attention_at, expires_at, ` +
-	`state_saved_at, state_bytes, state_error, fork`
+	`state_saved_at, state_bytes, state_error, fork, interactive_session_id`
 
 // scanPreview reads one row in previewColumns order.
 func scanPreview(row interface{ Scan(...any) error }) (*preview.Preview, error) {
@@ -192,7 +193,7 @@ func scanPreview(row interface{ Scan(...any) error }) (*preview.Preview, error) 
 	if err := row.Scan(&p.ID, &p.Project, &p.Ref, &p.PR, &p.AutoStartHost,
 		&state, &sitesJSON, &p.SessionID, &p.Error,
 		&createdAt, &updatedAt, &startedAt, &lastRequestAt, &lastAttentionAt, &expiresAt,
-		&stateSavedAt, &p.StateBytes, &p.StateError, &p.Fork); err != nil {
+		&stateSavedAt, &p.StateBytes, &p.StateError, &p.Fork, &p.InteractiveSessionID); err != nil {
 		return nil, err
 	}
 	p.StateSavedAt = fromMicros(stateSavedAt)

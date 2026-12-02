@@ -385,6 +385,49 @@ func DescribeStore(name string, newStore func() preview.Store) bool {
 			Expect(reset).To(BeEmpty())
 		})
 
+		It("remembers the chat that serves a preview", func() {
+			p := makePreview(preview.SessionPreviewID("sess-9"), "proj", "main", preview.StateStopped, base,
+				"web-ab12cd34.preview.example.com")
+			p.InteractiveSessionID = "sess-9"
+			Expect(store.Put(ctx, p)).To(Succeed())
+
+			got, err := store.FindByHost(ctx, "web-ab12cd34.preview.example.com")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.ID).To(Equal("session:sess-9"))
+			Expect(got.InteractiveSessionID).To(Equal("sess-9"))
+			Expect(got.IsSession()).To(BeTrue())
+		})
+
+		It("keeps chats on one branch and the ref preview of that branch apart", func() {
+			Expect(store.Put(ctx, makePreview("proj/main", "proj", "main", preview.StateStopped, base,
+				"main.preview.example.com"))).To(Succeed())
+			for _, sess := range []string{"sess-1", "sess-2"} {
+				p := makePreview(preview.SessionPreviewID(sess), "proj", "main", preview.StateStopped, base,
+					"web-"+sess+".preview.example.com")
+				p.InteractiveSessionID = sess
+				Expect(store.Put(ctx, p)).To(Succeed())
+			}
+
+			all, err := store.List(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(idsOf(all)).To(Equal([]string{"proj/main", "session:sess-1", "session:sess-2"}))
+		})
+
+		It("moves a live chat preview to stopped at startup", func() {
+			p := makePreview(preview.SessionPreviewID("sess-1"), "proj", "main", preview.StateRunning, base,
+				"web-sess-1.preview.example.com")
+			p.InteractiveSessionID = "sess-1"
+			Expect(store.Put(ctx, p)).To(Succeed())
+
+			reset, err := store.ResetLive(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reset).To(Equal([]string{"session:sess-1"}))
+			got, err := store.Get(ctx, "session:sess-1")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.State).To(Equal(preview.StateStopped))
+			Expect(got.InteractiveSessionID).To(Equal("sess-1"))
+		})
+
 		It("keeps a preview with no apps addressable by ID", func() {
 			p := makePreview("proj/main", "proj", "main", preview.StateStopped, base)
 			Expect(store.Put(ctx, p)).To(Succeed())

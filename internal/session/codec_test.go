@@ -262,6 +262,13 @@ var _ = Describe("interactive session payload codecs", func() {
 			SessionID: "s1", Kind: BudgetRaised, SpentUSD: 20.01, LimitUSD: 40, PreviousLimitUSD: 20,
 			CeilingUSD: 80, KeyID: "key-1",
 		}, kindBudget),
+		Entry("preview ready", PreviewEvent{
+			SessionID: "s1", State: PreviewReady,
+			Sites: []PreviewSite{{Name: "web", URL: "https://web-ab12cd34.example.com"}},
+		}, kindPreview),
+		Entry("preview failed", PreviewEvent{
+			SessionID: "s1", State: PreviewFailed, Error: "ready check \"web\" never passed",
+		}, kindPreview),
 		Entry("turn cap reached", BudgetEvent{
 			SessionID: "s1", Kind: BudgetTurnCapReached, SpentUSD: 12, LimitUSD: 20, CeilingUSD: 80,
 			TurnSpentUSD: 5.2, TurnLimitUSD: 5, Turn: 3,
