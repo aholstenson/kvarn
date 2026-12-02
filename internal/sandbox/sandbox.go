@@ -140,7 +140,12 @@ func (ConsoleOutputEvent) isEvent() {}
 
 // Opts configures sandbox creation.
 type Opts struct {
-	Provider   vm.Provider
+	Provider vm.Provider
+	// CreateOpts is the VM request. A CPUs, MemoryBytes or DiskSizeBytes value
+	// set here is the size the VM gets, also when kvarn.yml asks for another
+	// size: a caller that leased capacity for the VM puts the leased size here,
+	// so the VM and the lease agree. Only a field left at zero takes the
+	// kvarn.yml value, and then the provider default.
 	CreateOpts vm.CreateOpts
 	Config     *project.Config
 	Transferer transfer.Transferer
@@ -213,6 +218,26 @@ type Opts struct {
 	Timing *boottime.Timeline
 
 	OnEvent func(Event)
+}
+
+// SizedCreateOpts is CreateOpts with each resource that the caller left at
+// zero filled from Config. It is the size that Start asks the provider for: a
+// resource that the caller set stays as it is (see Opts.CreateOpts).
+func (o Opts) SizedCreateOpts() vm.CreateOpts {
+	opts := o.CreateOpts
+	if o.Config == nil {
+		return opts
+	}
+	if opts.CPUs == 0 {
+		opts.CPUs = o.Config.CPUs()
+	}
+	if opts.MemoryBytes == 0 {
+		opts.MemoryBytes = o.Config.MemoryBytes()
+	}
+	if opts.DiskSizeBytes == 0 {
+		opts.DiskSizeBytes = o.Config.DiskSizeBytes()
+	}
+	return opts
 }
 
 // NixpkgsRevFunc resolves a nixpkgs channel name to a commit, or returns "" to
@@ -526,12 +551,7 @@ func Start(ctx context.Context, opts Opts) (_ *Session, retErr error) {
 	// Boot VM.
 	emit(opts, ProvisioningEvent{})
 
-	createOpts := opts.CreateOpts
-	if opts.Config != nil {
-		createOpts.DiskSizeBytes = opts.Config.DiskSizeBytes()
-		createOpts.CPUs = opts.Config.CPUs()
-		createOpts.MemoryBytes = opts.Config.MemoryBytes()
-	}
+	createOpts := opts.SizedCreateOpts()
 
 	// Build the egress proxy's allowlist before VM creation. The ports it opens
 	// decide which listeners the netstack binds, so it has to be complete

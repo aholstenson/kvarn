@@ -397,6 +397,9 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 	}
 	createOpts := s.createOpts
 	createOpts.Network = network
+	// Create the VM with the size that acquireRunLease leased for this cfg, so
+	// the VM and the lease agree.
+	runFootprint(cfg).applyTo(&createOpts)
 	// The site URLs go into the VM's environment, so the agent's shells have
 	// them as well as the serve steps.
 	if opts.preview.on && len(opts.preview.sites) > 0 {
@@ -526,9 +529,9 @@ func (s *Service) resumeNetwork(ctx context.Context, spec jobSpec, cfg *projconf
 }
 
 // acquireRunLease reserves the capacity the run's VM needs, waiting in the
-// admission queue when the host is full. The footprint matches what
-// sandbox.Start will request, so the scheduler accounts for what actually
-// runs.
+// admission queue when the host is full. The footprint is runFootprint(cfg),
+// the same value bootSandbox creates the VM with, so the scheduler accounts
+// for what actually runs.
 //
 // priority ranks the request in the queue. waitState is the state shown while
 // the request waits; empty shows session.StateQueued.
@@ -538,23 +541,8 @@ func (s *Service) acquireRunLease(ctx context.Context, spec jobSpec, cfg *projco
 	}
 	sessionID := spec.sessionID
 	proj := spec.proj
-	cpuCount := uint(0)
-	memBytes := uint64(0)
-	diskBytes := int64(0)
-	if cfg != nil {
-		cpuCount = cfg.CPUs()
-		memBytes = cfg.MemoryBytes()
-		diskBytes = cfg.DiskSizeBytes()
-	}
-	if cpuCount == 0 {
-		cpuCount = projconfig.DefaultCPUs
-	}
-	if memBytes == 0 {
-		memBytes = projconfig.DefaultMemory
-	}
-	if diskBytes == 0 {
-		diskBytes = projconfig.DefaultDiskSize
-	}
+	fp := runFootprint(cfg)
+	cpuCount, memBytes, diskBytes := fp.cpus, fp.memBytes, fp.diskBytes
 	// Caps are read here, per job, so an operator's edit applies to the next
 	// job without a restart — the same hot-reload the stores give everything
 	// else. They then travel with the request, keeping the scheduler's policy

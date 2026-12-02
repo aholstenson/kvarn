@@ -23,7 +23,6 @@ import (
 	"github.com/aholstenson/kvarn/internal/scm"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
-	"github.com/aholstenson/kvarn/internal/vm"
 )
 
 // Booting a preview is the job path with the agent taken out and servers put
@@ -189,7 +188,10 @@ func (s *Service) bootPreview(ctx context.Context, p *preview.Preview, logs *pre
 
 	snapshotID := previewSnapshotID(proj.RepoURL, p.Ref)
 
-	lease, err := s.acquirePreviewCapacity(ctx, proj.Name, cfg)
+	// One footprint sizes both the lease and the VM, so the operator's preview
+	// ceilings apply to the VM that really boots.
+	footprint := s.previewFootprint(cfg)
+	lease, err := s.acquirePreviewCapacity(proj.Name, footprint)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +210,7 @@ func (s *Service) bootPreview(ctx context.Context, p *preview.Preview, logs *pre
 	if len(managed) > 0 {
 		createOpts.Network.SecretInjector = egressproxy.NewPlaceholderInjector(managedSecrets(managed), log)
 	}
-	s.applyPreviewLimits(&createOpts, cfg)
+	footprint.applyTo(&createOpts)
 
 	// The preview's own environment has to be in place before the serve commands
 	// run: a server that cannot emit correct absolute URLs for its own assets is
@@ -435,63 +437,21 @@ func (s *Service) previewDomain(proj *projcfg.Project) (string, error) {
 
 // acquirePreviewCapacity reserves the VM's footprint without queueing. The
 // ErrWouldBlock it returns is what the manager turns into an eviction attempt.
-func (s *Service) acquirePreviewCapacity(ctx context.Context, projectName string, cfg *projconfig.Config) (scheduler.Lease, error) {
-	cpuCount := cfg.CPUs()
-	if cpuCount == 0 {
-		cpuCount = projconfig.DefaultCPUs
-	}
-	memBytes := cfg.MemoryBytes()
-	if memBytes == 0 {
-		memBytes = projconfig.DefaultMemory
-	}
-	diskBytes := cfg.DiskSizeBytes()
-	if diskBytes == 0 {
-		diskBytes = projconfig.DefaultDiskSize
-	}
-	if s.previews != nil {
-		if capMem := s.previews.policy.MaxMemoryBytes; capMem > 0 && memBytes > capMem {
-			memBytes = capMem
-		}
-		if capDisk := s.previews.policy.MaxDiskBytes; capDisk > 0 && diskBytes > capDisk {
-			diskBytes = capDisk
-		}
-	}
-
+func (s *Service) acquirePreviewCapacity(projectName string, fp vmFootprint) (scheduler.Lease, error) {
 	lease, err := s.scheduler.TryAcquire(scheduler.Request{
-		CPUMillis: uint64(cpuCount) * 1000,
-		MemBytes:  memBytes,
-		DiskBytes: uint64(diskBytes),
+		CPUMillis: uint64(fp.cpus) * 1000,
+		MemBytes:  fp.memBytes,
+		DiskBytes: uint64(fp.diskBytes),
 		Tenant:    scheduler.Tenant{Project: projectName},
 	})
 	if err != nil {
 		if errors.Is(err, scheduler.ErrTooLarge) {
 			return nil, fmt.Errorf("preview needs %d vCPU / %s memory / %s disk, which exceeds host capacity",
-				cpuCount, formatBytes(memBytes), formatBytes(uint64(diskBytes)))
+				fp.cpus, formatBytes(fp.memBytes), formatBytes(uint64(fp.diskBytes)))
 		}
 		return nil, err
 	}
 	return lease, nil
-}
-
-// applyPreviewLimits clamps the VM request to the operator's preview ceilings.
-// A preview runs for hours rather than minutes, so the memory and disk that are
-// reasonable for a job are not automatically reasonable here.
-func (s *Service) applyPreviewLimits(opts *vm.CreateOpts, cfg *projconfig.Config) {
-	if s.previews == nil {
-		return
-	}
-	if capMem := s.previews.policy.MaxMemoryBytes; capMem > 0 {
-		want := cfg.MemoryBytes()
-		if want == 0 || want > capMem {
-			opts.MemoryBytes = capMem
-		}
-	}
-	if capDisk := s.previews.policy.MaxDiskBytes; capDisk > 0 {
-		want := cfg.DiskSizeBytes()
-		if want == 0 || want > capDisk {
-			opts.DiskSizeBytes = capDisk
-		}
-	}
 }
 
 // resolvePreviewSecrets resolves the project's declared secrets exactly as a
