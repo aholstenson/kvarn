@@ -86,7 +86,7 @@ type Cmd struct {
 	SchedMaxClones      int     `help:"Max jobs cloning at once before admission. -1 = unbounded. 0 = file / built-in default." env:"KVARN_SCHED_MAX_CLONES" default:"0"`
 	SchedMaxVMLifetime  string  `help:"Host-wide per-VM wall-time failsafe (e.g. 4h). Empty = file / built-in default." env:"KVARN_SCHED_MAX_VM_LIFETIME" default:""`
 
-	InteractiveIdleSuspend       string `help:"Suspend an interactive session that has waited for input this long (e.g. 10m). 0 never suspends on idle. Empty = file / built-in default." env:"KVARN_INTERACTIVE_IDLE_SUSPEND" default:""`
+	InteractiveIdleSuspend       string `help:"Suspend an interactive session that has waited for input this long (e.g. 10m). A person who opens the session's preview counts as activity, the same as a message; requests a page makes by itself do not. 0 never suspends on idle. Empty = file / built-in default." env:"KVARN_INTERACTIVE_IDLE_SUSPEND" default:""`
 	InteractiveSnapshotDir       string `help:"Directory for the memory snapshots of suspended interactive sessions. It must survive a restart. Empty = file / <jobs dir>/snapshots." env:"KVARN_INTERACTIVE_SNAPSHOT_DIR" default:""`
 	InteractiveSnapshotRetention string `help:"Delete a session snapshot this long after it was made (e.g. 168h); the session then resumes from its checkpoint. 0 keeps snapshots. Empty = file / built-in default." env:"KVARN_INTERACTIVE_SNAPSHOT_RETENTION" default:""`
 	InteractiveMaxSnapshotSize   string `help:"Cap on the disk all session snapshots use together (e.g. 100G); the oldest go first. Empty = file / no cap." env:"KVARN_INTERACTIVE_MAX_SNAPSHOT_SIZE" default:""`

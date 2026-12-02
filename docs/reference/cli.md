@@ -36,6 +36,7 @@ Runs the orchestrator service.
 | `--previews-db` | `~/.config/kvarn/previews.db` | Preview database path. Only opened when `[preview]` is configured. |
 | `--jobs-dir` | `<user cache dir>/kvarn/jobs` | Clones of running jobs, and of deliveries that wait to retry. It must survive a restart for those deliveries to resume. Env: `KVARN_JOBS_DIR`. |
 | `--delivery-retry-window` | `6h` | How long a delivery to the forge keeps retrying a transient failure before the job fails. Env: `KVARN_DELIVERY_RETRY_WINDOW`. |
+| `--interactive-idle-suspend` | `10m` | Suspend an interactive session that has waited for input this long. A person who opens the session's preview counts as activity, the same as a message; requests that a page makes by itself do not. `0` never suspends on idle. Env: `KVARN_INTERACTIVE_IDLE_SUSPEND`. |
 | `--abandoned-branch-retention` | `168h` | How long a branch stays on the forge when a delivery pushed it and then failed or was cancelled before its pull request was opened. After that the branch is deleted, but only while it still points at the commit kvarn pushed and no open pull request uses it. `0` keeps such branches. Env: `KVARN_ABANDONED_BRANCH_RETENTION`. |
 | `--otel-metrics-enabled`, `--otel-exporter-endpoint`, `--otel-service-name` | off, —, `kvarn-orchestrator` | OpenTelemetry metrics export. |
 
