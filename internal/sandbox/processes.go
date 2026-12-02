@@ -29,11 +29,24 @@ done`
 // killNewProcessesScript kills every process of the user whose ID is not one
 // of its arguments, leaving out the shell that runs it, and prints how many it
 // killed. A process that ends between the listing and the kill is not an error.
+//
+// A process in the process group of a kept process is kept too. Such a
+// process was started by a process that ran before the step, not by the step:
+// a step's processes are in the group of the step's own shell, or in a group
+// of their own. A long-lived server, such as a preview's serve step, starts
+// workers as it serves requests, and killing them would break the server.
 const killNewProcessesScript = `keep=" $* "
+entries=$(ps -u "$(id -u)" -o pid= -o pgid= | awk '{print $1":"$2}')
+groups=" "
+for entry in $entries; do
+  case "$keep" in *" ${entry%%:*} "*) groups="$groups${entry#*:} " ;; esac
+done
 n=0
-for pid in $(ps -u "$(id -u)" -o pid=); do
+for entry in $entries; do
+  pid=${entry%%:*}
   [ "$pid" = "$$" ] && continue
   case "$keep" in *" $pid "*) continue ;; esac
+  case "$groups" in *" ${entry#*:} "*) continue ;; esac
   if kill -KILL "$pid" 2>/dev/null; then n=$((n+1)); fi
 done
 echo "$n"`
@@ -50,7 +63,8 @@ func UserProcesses(ctx context.Context, runner RunnerProxy) ([]string, error) {
 }
 
 // KillProcessesExcept kills every process of the runner's user that is not in
-// keep, and returns how many it killed.
+// keep and not in the process group of a process in keep, and returns how many
+// it killed.
 func KillProcessesExcept(ctx context.Context, runner RunnerProxy, keep []string) (int, error) {
 	out, err := runProcessScript(ctx, runner, killNewProcessesScript, keep...)
 	if err != nil {

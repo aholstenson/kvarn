@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	. "github.com/onsi/ginkgo/v2"
@@ -24,25 +25,34 @@ var _ = Describe("Leftover processes", func() {
 		started []*exec.Cmd
 	)
 
-	start := func() *exec.Cmd {
+	// startIn starts a process in the process group pgid, or in a group of
+	// its own when pgid is 0.
+	startIn := func(pgid int) *exec.Cmd {
 		cmd := exec.Command("sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
 		Expect(cmd.Start()).To(Succeed())
 		started = append(started, cmd)
 		return cmd
 	}
+	start := func() *exec.Cmd { return startIn(0) }
 	pid := func(cmd *exec.Cmd) string { return strconv.Itoa(cmd.Process.Pid) }
+	// list makes the fake ps report cmds: their IDs, or their IDs and
+	// process groups when it is asked for both.
 	list := func(cmds ...*exec.Cmd) {
-		pids := make([]string, 0, len(cmds))
+		lines := make([]string, 0, len(cmds))
 		for _, c := range cmds {
-			pids = append(pids, pid(c))
+			pgid, err := syscall.Getpgid(c.Process.Pid)
+			Expect(err).NotTo(HaveOccurred())
+			lines = append(lines, pid(c)+" "+strconv.Itoa(pgid))
 		}
-		Expect(os.WriteFile(pidFile, []byte(strings.Join(pids, "\n")+"\n"), 0o644)).To(Succeed())
+		Expect(os.WriteFile(pidFile, []byte(strings.Join(lines, "\n")+"\n"), 0o644)).To(Succeed())
 	}
 
 	BeforeEach(func() {
 		dir := GinkgoT().TempDir()
 		pidFile = filepath.Join(dir, "pids")
-		Expect(os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\ncat \"$PIDFILE\"\n"), 0o755)).To(Succeed())
+		fakePS := "#!/bin/sh\ncase \"$*\" in *pgid*) cat \"$PIDFILE\" ;; *) awk '{print $1}' \"$PIDFILE\" ;; esac\n"
+		Expect(os.WriteFile(filepath.Join(dir, "ps"), []byte(fakePS), 0o755)).To(Succeed())
 		runner = &hostExecRunner{
 			mockRunnerProxy: newMockRunner(),
 			env:             []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "PIDFILE=" + pidFile},
@@ -76,5 +86,20 @@ var _ = Describe("Leftover processes", func() {
 
 		Expect(after.Wait()).To(MatchError(ContainSubstring("killed")))
 		Expect(before.ProcessState).To(BeNil(), "the kept process is still running")
+	})
+
+	It("keeps a process that started later in the group of a kept process", func() {
+		server := start()
+		worker := startIn(server.Process.Pid)
+		stray := start()
+		list(server, worker, stray)
+
+		killed, err := sandbox.KillProcessesExcept(context.Background(), runner, []string{pid(server)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(killed).To(Equal(1))
+
+		Expect(stray.Wait()).To(MatchError(ContainSubstring("killed")))
+		Expect(worker.ProcessState).To(BeNil(), "the server's worker is still running")
+		Expect(server.ProcessState).To(BeNil(), "the kept process is still running")
 	})
 })
