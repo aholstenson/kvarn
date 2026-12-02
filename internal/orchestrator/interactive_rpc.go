@@ -11,7 +11,6 @@ import (
 	"github.com/aholstenson/kvarn/gen/kvarn/v1/kvarnv1connect"
 	"github.com/aholstenson/kvarn/internal/attachment"
 	"github.com/aholstenson/kvarn/internal/observability/reqid"
-	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
 )
 
@@ -19,12 +18,6 @@ import (
 // an event, and an event's payload has a cap that has to leave room for the
 // rest of the record.
 const maxMessageBytes = 200 * 1024
-
-// Bounds on the diff GetSessionDiff returns.
-const (
-	defaultSessionDiffBytes = 1 << 20
-	maxSessionDiffBytes     = 16 << 20
-)
 
 // interactiveSession resolves the session an interactive session RPC names and
 // authorizes the caller against its project, the same way GetSession and
@@ -394,66 +387,6 @@ func (s *Service) closeInteractive(ctx context.Context, sess *session.Session, c
 	}
 	log.Info("interactive session closed without a live run", "state", final)
 	return nil
-}
-
-// GetSessionDiff returns the session's changes from its base commit to its
-// newest checkpoint commit in the host clone. A live session and a suspended
-// one answer the same way, without a VM.
-func (s *Service) GetSessionDiff(ctx context.Context, req *v1.GetSessionDiffRequest) (*v1.GetSessionDiffResponse, error) {
-	const procedure = kvarnv1connect.OrchestratorServiceGetSessionDiffProcedure
-	sess, err := s.interactiveSession(ctx, req.SessionId, procedure)
-	if err != nil {
-		return nil, err
-	}
-
-	var clonePath, base, checkpoint string
-	if run := s.interactiveRunFor(sess.ID); run != nil {
-		run.mu.Lock()
-		if run.started {
-			clonePath, base, checkpoint = run.clonePath, run.baseCommit, run.checkpoint
-		}
-		run.mu.Unlock()
-	}
-	if clonePath == "" {
-		info, err := s.sessionMgr.GetSuspendInfo(ctx, sess.ID)
-		if errors.Is(err, session.ErrSuspendInfoNotFound) {
-			return nil, connect.Errorf(connect.CodeFailedPrecondition,
-				"session %s has no work on this host yet", sess.ID)
-		}
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
-		}
-		clonePath, base, checkpoint = info.ClonePath, info.BaseCommit, info.CheckpointCommit
-	}
-	if checkpoint == "" {
-		checkpoint = base
-	}
-
-	limit := int(req.MaxBytes)
-	if limit <= 0 {
-		limit = defaultSessionDiffBytes
-	}
-	limit = min(limit, maxSessionDiffBytes)
-	// One byte more than the limit shows where the cut falls in a rune.
-	diff, truncated, paths, err := gitscm.DiffCommitsLimited(ctx, clonePath, base, checkpoint, limit+1)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("diff the session's work: %w", err).Error())
-	}
-	if len(diff) > limit {
-		cut := limit
-		for cut > 0 && !utf8RuneStart(diff[cut]) {
-			cut--
-		}
-		diff = diff[:cut]
-		truncated = true
-	}
-	return &v1.GetSessionDiffResponse{
-		BaseCommit:       base,
-		CheckpointCommit: checkpoint,
-		Diff:             diff,
-		Truncated:        truncated,
-		ChangedPaths:     paths,
-	}, nil
 }
 
 // interactiveEventToUpdate converts the events only an interactive session

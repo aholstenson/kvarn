@@ -254,6 +254,18 @@ func (m *testSandbox) ExtractChanges(ctx context.Context, destDir string) error 
 
 func (m *testSandbox) SetBaseCommit(sha string) { m.baseCommit = sha }
 
+func (m *testSandbox) SnapshotWorkspace(ctx context.Context) (string, error) {
+	return sandbox.SnapshotWorkspace(ctx, m.runner, m.workingDir)
+}
+
+func (m *testSandbox) DiffWorkspace(ctx context.Context, base, tree string, maxBytes int) (sandbox.WorkspaceDiff, error) {
+	return sandbox.DiffWorkspace(ctx, m.runner, m.workingDir, base, tree, maxBytes)
+}
+
+func (m *testSandbox) ReadWorkspaceFile(ctx context.Context, tree, path string, maxBytes int) (sandbox.TreeFile, error) {
+	return sandbox.ReadWorkspaceFile(ctx, m.runner, m.workingDir, tree, path, maxBytes)
+}
+
 // mockSCM records clone calls and performs a real local clone.
 // Use the files field to inject additional files into the "cloned" directory.
 type mockSCM struct {

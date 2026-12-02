@@ -65,30 +65,46 @@ var _ = Describe("Interactive session RPCs", func() {
 		_, out["ResumeSession"] = oc.ResumeSession(ctx, &v1.ResumeSessionRequest{SessionId: id})
 		_, out["EndSession"] = oc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
 		_, out["GetSessionDiff"] = oc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id})
+		_, out["GetSessionFile"] = oc.GetSessionFile(ctx, &v1.GetSessionFileRequest{SessionId: id, Path: "a.txt"})
 		return out
+	}
+
+	// watchDiff opens WatchSessionDiff and returns the error of its first
+	// receive, which is where a server stream reports a refused call.
+	watchDiff := func(oc kvarnv1connect.OrchestratorServiceClient, id string) error {
+		stream, err := oc.WatchSessionDiff(ctx, &v1.WatchSessionDiffRequest{SessionId: id})
+		if err != nil {
+			return err
+		}
+		defer stream.Close()
+		_, err = stream.Receive()
+		return err
 	}
 
 	It("rejects requests without a token", func() {
 		for name, err := range calls(client.NewOrchestrator(addr, ""), allowedSession) {
 			Expect(connect.CodeOf(err)).To(Equal(connect.CodeUnauthenticated), name)
 		}
+		Expect(connect.CodeOf(watchDiff(client.NewOrchestrator(addr, ""), allowedSession))).To(Equal(connect.CodeUnauthenticated))
 	})
 
 	It("denies a session in a project outside the key's scope", func() {
 		for name, err := range calls(client.NewOrchestrator(addr, scopedToken), otherSession) {
 			Expect(connect.CodeOf(err)).To(Equal(connect.CodePermissionDenied), name)
 		}
+		Expect(connect.CodeOf(watchDiff(client.NewOrchestrator(addr, scopedToken), otherSession))).To(Equal(connect.CodePermissionDenied))
 	})
 
 	It("reports an unknown session as not found", func() {
 		for name, err := range calls(client.NewOrchestrator(addr, scopedToken), "missing") {
 			Expect(connect.CodeOf(err)).To(Equal(connect.CodeNotFound), name)
 		}
+		Expect(connect.CodeOf(watchDiff(client.NewOrchestrator(addr, scopedToken), "missing"))).To(Equal(connect.CodeNotFound))
 	})
 
 	It("answers an authorized call on a session that has not started", func() {
 		out := calls(client.NewOrchestrator(addr, scopedToken), allowedSession)
-		for _, name := range []string{"SendMessage", "InterruptSession", "SubmitSession", "SuspendSession", "ResumeSession", "GetSessionDiff"} {
+		for _, name := range []string{"SendMessage", "InterruptSession", "SubmitSession", "SuspendSession", "ResumeSession", "GetSessionDiff", "GetSessionFile"} {
 			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeFailedPrecondition), name)
 		}
 		Expect(out["EndSession"]).NotTo(HaveOccurred(), "a queued session can be ended")

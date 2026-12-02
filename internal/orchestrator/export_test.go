@@ -56,3 +56,12 @@ func (s *Service) SetClaimHookForTest(hook func(sessionID string)) {
 	defer s.claimMu.Unlock()
 	s.claimHook = hook
 }
+
+// SetDiffDebounceForTest replaces how long WatchSessionDiff waits for a burst
+// of changes to end, and the longest it waits in all. It returns a function
+// that restores the previous values.
+func SetDiffDebounceForTest(debounce, maxDelay time.Duration) func() {
+	prevDebounce, prevMax := diffDebounce, diffMaxDelay
+	diffDebounce, diffMaxDelay = debounce, maxDelay
+	return func() { diffDebounce, diffMaxDelay = prevDebounce, prevMax }
+}

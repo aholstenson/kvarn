@@ -26,6 +26,27 @@ import (
 	"github.com/aholstenson/kvarn/internal/sandbox"
 )
 
+// fileSafeTools are the tools that never change a file in the workspace.
+var fileSafeTools = map[string]bool{
+	"read_file":      true,
+	"list_files":     true,
+	"search_files":   true,
+	"view_file":      true,
+	"add_task":       true,
+	"update_task":    true,
+	"list_tasks":     true,
+	"ask_user":       true,
+	"activate_skill": true,
+}
+
+// ToolMayChangeFiles reports whether a call of the named tool can change files
+// in the workspace. It is what tells a watcher of the workspace when to look
+// again. A tool it does not know counts as one that can, so a new tool never
+// leaves a change unseen.
+func ToolMayChangeFiles(name string) bool {
+	return !fileSafeTools[name]
+}
+
 // CodingToolkit provides file manipulation and shell tools for the coding agent.
 type CodingToolkit struct {
 	runner       sandbox.RunnerProxy

@@ -1,0 +1,345 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+)
+
+// LiveWorkspace reads the workspace of a running VM as it is at this moment,
+// while the agent may still work in it. A read never changes what the agent
+// sees: it stages into a private copy of the index, so the agent's own git
+// commands find the real index, HEAD and refs as they left them.
+//
+// A read is a snapshot: SnapshotWorkspace records the workspace as a git tree
+// in the guest's object store, and the other two methods read that tree. The
+// tree hash is a cheap content check, because two snapshots of the same
+// content give the same hash.
+type LiveWorkspace interface {
+	// SnapshotWorkspace records the workspace, without the files .gitignore
+	// excludes, as a tree and returns its hash.
+	SnapshotWorkspace(ctx context.Context) (string, error)
+	// DiffWorkspace returns the unified diff from the commit base to the tree
+	// a snapshot returned, cut at maxBytes.
+	DiffWorkspace(ctx context.Context, base, tree string, maxBytes int) (WorkspaceDiff, error)
+	// ReadWorkspaceFile returns one entry of the tree a snapshot returned,
+	// with its content cut at maxBytes.
+	ReadWorkspaceFile(ctx context.Context, tree, path string, maxBytes int) (TreeFile, error)
+}
+
+// WorkspaceDiff is a diff read from the guest.
+type WorkspaceDiff struct {
+	// Diff is the unified diff in git's format. It can stop in the middle of
+	// a UTF-8 sequence when Truncated is set.
+	Diff string
+	// Truncated is set when the diff was longer than the limit.
+	Truncated bool
+	// Paths are the paths that differ. The list is complete also when the
+	// diff is cut.
+	Paths []string
+}
+
+// TreeFile is one entry of a git tree, read by path.
+type TreeFile struct {
+	// Exists is false when the tree has no file at the path, or has a
+	// directory there. The other fields are then empty.
+	Exists bool
+	// Mode is the git mode of the entry: one of 100644, 100755, 120000 (a
+	// symlink, whose content is the link target) or 160000 (a submodule, whose
+	// content is the commit it points to).
+	Mode string
+	// Size is the full size of the content in bytes.
+	Size int64
+	// Content is the content, cut at the limit.
+	Content []byte
+	// Truncated is set when Content is shorter than Size.
+	Truncated bool
+}
+
+// liveReadTimeout bounds each guest command of a live read, in seconds. A read
+// that takes longer is not worth the wait: the caller can use the last
+// checkpoint instead.
+const liveReadTimeout = 60
+
+// liveSnapshotScript stages the whole workspace into a copy of the index and
+// writes the result as a tree. The copy keeps the stat data of the real
+// index, so git reads only the files that changed since the agent's last
+// git command. The real index is only read; the copy is removed on exit.
+//
+// The index is copied, not shared, because `git add` on the real index would
+// show up in the agent's own `git status` and `git diff --cached`.
+const liveSnapshotScript = `set -e
+index=$(git rev-parse --git-path index)
+tmp=$(mktemp "${TMPDIR:-/tmp}/kvarn-live-index.XXXXXX")
+trap 'rm -f "$tmp" "$tmp.lock"' EXIT
+if [ -f "$index" ]; then cp "$index" "$tmp"; else rm -f "$tmp"; fi
+export GIT_INDEX_FILE="$tmp"
+git add -A
+git write-tree`
+
+// SnapshotWorkspace records the workspace in workspaceDir as a git tree and
+// returns its hash. See LiveWorkspace.
+//
+// The commands run as the unprivileged user, the same as the agent's own
+// commands and ExtractChanges, so the objects that `git add` writes into
+// .git/objects belong to that user and the agent's later git commands can
+// use and replace them.
+func SnapshotWorkspace(ctx context.Context, runner RunnerProxy, workspaceDir string) (string, error) {
+	resp, err := runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "sh",
+		Args:           []string{"-c", liveSnapshotScript, "sh"},
+		WorkingDir:     workspaceDir,
+		TimeoutSeconds: liveReadTimeout,
+	})
+	if err != nil {
+		return "", fmt.Errorf("snapshot the workspace: %w", err)
+	}
+	if resp.ExitCode != 0 {
+		return "", fmt.Errorf("snapshot the workspace failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	out := strings.TrimSpace(resp.Stdout)
+	// A login shell can print before the command does, so only the last line
+	// is the tree.
+	if i := strings.LastIndexByte(out, '\n'); i >= 0 {
+		out = out[i+1:]
+	}
+	if !isObjectID(out) {
+		return "", fmt.Errorf("snapshot the workspace: git write-tree returned %q", out)
+	}
+	return out, nil
+}
+
+// diffScript writes the diff and stops after $3 bytes. head closes the pipe
+// once it has enough, so a large diff is never made whole.
+const diffScript = `git diff --no-color --no-ext-diff --binary "$1" "$2" | head -c "$3"`
+
+// DiffWorkspace returns the diff from the commit base to tree in the guest.
+// See LiveWorkspace.
+func DiffWorkspace(ctx context.Context, runner RunnerProxy, workspaceDir, base, tree string, maxBytes int) (WorkspaceDiff, error) {
+	if !isObjectID(base) || !isObjectID(tree) {
+		return WorkspaceDiff{}, fmt.Errorf("diff the workspace: %q and %q must be object ids", base, tree)
+	}
+	maxBytes = max(maxBytes, 0)
+
+	// The path list comes first and without a limit. It also checks that
+	// both revisions exist, which the cut diff below cannot report: its exit
+	// status is the one of head.
+	resp, err := runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "git",
+		Args:           []string{"diff", "--name-only", "-z", "--no-renames", base, tree},
+		WorkingDir:     workspaceDir,
+		TimeoutSeconds: liveReadTimeout,
+	})
+	if err != nil {
+		return WorkspaceDiff{}, fmt.Errorf("list the changed paths: %w", err)
+	}
+	if resp.ExitCode != 0 {
+		return WorkspaceDiff{}, fmt.Errorf("list the changed paths failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	var paths []string
+	for _, p := range strings.Split(resp.Stdout, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return WorkspaceDiff{}, nil
+	}
+
+	// One byte more than the limit shows whether the diff is longer.
+	resp, err = runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "sh",
+		Args:           []string{"-c", diffScript, "sh", base, tree, strconv.Itoa(maxBytes + 1)},
+		WorkingDir:     workspaceDir,
+		TimeoutSeconds: liveReadTimeout,
+	})
+	if err != nil {
+		return WorkspaceDiff{}, fmt.Errorf("diff the workspace: %w", err)
+	}
+	if resp.ExitCode != 0 {
+		return WorkspaceDiff{}, fmt.Errorf("diff the workspace failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	diff := resp.Stdout
+	truncated := false
+	if len(diff) > maxBytes {
+		diff = diff[:maxBytes]
+		truncated = true
+	}
+	return WorkspaceDiff{Diff: diff, Truncated: truncated, Paths: paths}, nil
+}
+
+// blobScript prints the size of the blob $1 on the first line, then at most
+// $2 bytes of its content as base64. The content goes through base64 because
+// the runner reports output as text and replaces bytes that are not UTF-8.
+const blobScript = `set -e
+git cat-file -s "$1"
+git cat-file blob "$1" | head -c "$2" | base64`
+
+// ReadWorkspaceFile reads the entry at path in tree, from the guest's object
+// store. See LiveWorkspace.
+//
+// The entry comes from the tree and not from the file system, so a symlink in
+// the workspace gives its target as content and is never followed out of the
+// worktree.
+func ReadWorkspaceFile(ctx context.Context, runner RunnerProxy, workspaceDir, tree, path string, maxBytes int) (TreeFile, error) {
+	if !isObjectID(tree) {
+		return TreeFile{}, fmt.Errorf("read %s: %q must be an object id", path, tree)
+	}
+	if err := ValidateRepoPath(path); err != nil {
+		return TreeFile{}, err
+	}
+	maxBytes = max(maxBytes, 0)
+
+	resp, err := runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "git",
+		Args:           []string{"--literal-pathspecs", "ls-tree", "--full-tree", "-z", tree, "--", path},
+		WorkingDir:     workspaceDir,
+		TimeoutSeconds: liveReadTimeout,
+	})
+	if err != nil {
+		return TreeFile{}, fmt.Errorf("look up %s: %w", path, err)
+	}
+	if resp.ExitCode != 0 {
+		return TreeFile{}, fmt.Errorf("look up %s failed (exit %d): %s", path, resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	entry, ok, err := ParseTreeEntry(resp.Stdout, path)
+	if err != nil || !ok {
+		return TreeFile{}, err
+	}
+	if entry.Mode == gitModeSubmodule {
+		return TreeFile{Exists: true, Mode: entry.Mode, Size: int64(len(entry.Object)), Content: []byte(entry.Object)}, nil
+	}
+
+	resp, err = runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "sh",
+		Args:           []string{"-c", blobScript, "sh", entry.Object, strconv.Itoa(maxBytes)},
+		WorkingDir:     workspaceDir,
+		TimeoutSeconds: liveReadTimeout,
+	})
+	if err != nil {
+		return TreeFile{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	if resp.ExitCode != 0 {
+		return TreeFile{}, fmt.Errorf("read %s failed (exit %d): %s", path, resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	sizeLine, encoded, _ := strings.Cut(resp.Stdout, "\n")
+	size, err := strconv.ParseInt(strings.TrimSpace(sizeLine), 10, 64)
+	if err != nil {
+		return TreeFile{}, fmt.Errorf("read %s: unexpected size %q", path, sizeLine)
+	}
+	content, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(encoded), ""))
+	if err != nil {
+		return TreeFile{}, fmt.Errorf("read %s: decode the content: %w", path, err)
+	}
+	return TreeFile{
+		Exists:    true,
+		Mode:      entry.Mode,
+		Size:      size,
+		Content:   content,
+		Truncated: int64(len(content)) < size,
+	}, nil
+}
+
+// TreeEntry is one record of `git ls-tree -z`.
+type TreeEntry struct {
+	Mode   string
+	Type   string
+	Object string
+	Path   string
+}
+
+// ParseTreeEntry finds the record for path in `git ls-tree -z` output. It
+// reports false when there is none, or when the record is a directory: the
+// tree then has no file at that path.
+func ParseTreeEntry(output, path string) (TreeEntry, bool, error) {
+	for _, record := range strings.Split(output, "\x00") {
+		if record == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(record, "\t")
+		if !ok {
+			return TreeEntry{}, false, fmt.Errorf("malformed git ls-tree record %q", record)
+		}
+		parts := strings.Fields(meta)
+		if len(parts) != 3 {
+			return TreeEntry{}, false, fmt.Errorf("malformed git ls-tree record %q", record)
+		}
+		if name != path {
+			continue
+		}
+		e := TreeEntry{Mode: parts[0], Type: parts[1], Object: parts[2], Path: name}
+		switch e.Mode {
+		case gitModeRegular, gitModeExecutable, gitModeSymlink, gitModeSubmodule:
+			return e, true, nil
+		default:
+			// A directory, or a mode git does not write for a file.
+			return TreeEntry{}, false, nil
+		}
+	}
+	return TreeEntry{}, false, nil
+}
+
+// ErrInvalidRepoPath is the error ValidateRepoPath returns.
+var ErrInvalidRepoPath = errors.New("invalid repository path")
+
+// ValidateRepoPath checks that path names an entry inside the repository: a
+// relative, clean path with forward slashes and no "." or ".." part.
+func ValidateRepoPath(path string) error {
+	switch {
+	case path == "":
+		return fmt.Errorf("%w: the path is empty", ErrInvalidRepoPath)
+	case strings.ContainsRune(path, 0):
+		return fmt.Errorf("%w: the path contains a NUL byte", ErrInvalidRepoPath)
+	case strings.HasPrefix(path, "/"):
+		return fmt.Errorf("%w: %q is absolute; give a path relative to the repository root", ErrInvalidRepoPath, path)
+	}
+	for _, part := range strings.Split(path, "/") {
+		switch part {
+		case "":
+			return fmt.Errorf("%w: %q has an empty part", ErrInvalidRepoPath, path)
+		case ".", "..":
+			return fmt.Errorf("%w: %q has a %q part", ErrInvalidRepoPath, path, part)
+		}
+	}
+	return nil
+}
+
+// objectIDRe matches a full object id in either hash format git supports.
+var objectIDRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+func isObjectID(s string) bool { return objectIDRe.MatchString(s) }
+
+// SnapshotWorkspace records the session's workspace as a tree. See
+// LiveWorkspace.
+func (s *Session) SnapshotWorkspace(ctx context.Context) (string, error) {
+	runner := s.BareRunner()
+	if runner == nil {
+		return "", ErrRunnerDisconnected
+	}
+	return SnapshotWorkspace(ctx, runner, s.WorkingDir)
+}
+
+// DiffWorkspace returns the diff from base to a snapshot tree. See
+// LiveWorkspace.
+func (s *Session) DiffWorkspace(ctx context.Context, base, tree string, maxBytes int) (WorkspaceDiff, error) {
+	runner := s.BareRunner()
+	if runner == nil {
+		return WorkspaceDiff{}, ErrRunnerDisconnected
+	}
+	return DiffWorkspace(ctx, runner, s.WorkingDir, base, tree, maxBytes)
+}
+
+// ReadWorkspaceFile reads one entry of a snapshot tree. See LiveWorkspace.
+func (s *Session) ReadWorkspaceFile(ctx context.Context, tree, path string, maxBytes int) (TreeFile, error) {
+	runner := s.BareRunner()
+	if runner == nil {
+		return TreeFile{}, ErrRunnerDisconnected
+	}
+	return ReadWorkspaceFile(ctx, runner, s.WorkingDir, tree, path, maxBytes)
+}

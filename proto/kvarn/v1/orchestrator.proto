@@ -1065,24 +1065,50 @@ message EndSessionResponse {
   string previous_state = 1;
 }
 
+// SessionContentSource names where GetSessionDiff, WatchSessionDiff and
+// GetSessionFile read a session's work from.
+enum SessionContentSource {
+  // The request default. It means CHECKPOINT, so a client that does not set
+  // the field keeps the behavior it had before the field existed.
+  SESSION_CONTENT_SOURCE_UNSPECIFIED = 0;
+  // The newest checkpoint commit in the host clone. A checkpoint is made at
+  // the end of each turn and before a suspend, so edits a running turn has
+  // made since are not included. It needs no VM, and a suspended session is
+  // not resumed for it.
+  SESSION_CONTENT_SOURCE_CHECKPOINT = 1;
+  // The workspace in the session's VM as it is now, including edits the
+  // running turn has made. The orchestrator reads it from a private copy of
+  // the git index, so the agent's own git commands see no change. Files that
+  // .gitignore excludes are not included. When the session has no VM
+  // (suspended, not started yet, or closing), or the VM does not answer, the
+  // answer comes from the checkpoint instead and says so.
+  SESSION_CONTENT_SOURCE_LIVE = 2;
+}
+
 // GetSessionDiffRequest asks for the changes an interactive session has made
-// so far, against the commit it started from. The answer comes from the
-// newest checkpoint commit in the host clone, never from the live VM, so a
-// live session and a suspended one answer the same way and neither is
-// resumed. Edits a running turn has made since its last checkpoint are not
-// included.
+// so far, against the commit it started from. By default the answer comes
+// from the newest checkpoint commit in the host clone, never from the live
+// VM, so a live session and a suspended one answer the same way and neither
+// is resumed; edits a running turn has made since its last checkpoint are
+// then not included. Set source to SESSION_CONTENT_SOURCE_LIVE to include
+// them.
 message GetSessionDiffRequest {
   string session_id = 1;
   // Upper bound on the size of the returned diff in bytes; 0 lets the server
   // pick a default.
   int64 max_bytes = 2;
+  // Where to read the session's work from. Unset means the checkpoint.
+  SessionContentSource source = 3;
 }
 
+// GetSessionDiffResponse is one diff of a session's work. WatchSessionDiff
+// sends the same message each time the work changes.
 message GetSessionDiffResponse {
   // The commit the session started from, which the diff is measured against.
   string base_commit = 1;
-  // The checkpoint commit the diff was taken from. It equals base_commit
-  // when no turn has finished yet.
+  // The newest checkpoint commit. It equals base_commit when no turn has
+  // finished yet. When source is SESSION_CONTENT_SOURCE_CHECKPOINT the diff
+  // was taken from this commit.
   string checkpoint_commit = 2;
   // A unified diff in git's format.
   string diff = 3;
@@ -1091,6 +1117,108 @@ message GetSessionDiffResponse {
   // The paths that differ from base_commit, complete even when the diff is
   // cut short.
   repeated string changed_paths = 5;
+  // Where the diff was actually read from: CHECKPOINT or LIVE, never
+  // UNSPECIFIED. A request for LIVE gets CHECKPOINT when the live workspace
+  // could not be read; fallback_reason then says why.
+  SessionContentSource source = 6;
+  // Identifies the content the diff was taken from: the hash of the git tree
+  // of the workspace or of the checkpoint commit. The same content always
+  // has the same revision, whichever source it came from, so a client can
+  // compare revisions to know whether anything changed.
+  string revision = 7;
+  // Set when LIVE was asked for and the answer came from the checkpoint:
+  // why the live workspace was not used.
+  string fallback_reason = 8;
+}
+
+// WatchSessionDiffRequest follows the changes of an interactive session while
+// it runs. The stream sends the current diff first, then a new full diff each
+// time the work changes: after an agent tool call that can change files (also
+// one of a sub-agent), at the end of a turn, and when the session suspends or
+// resumes. Bursts of changes are combined; a diff is sent at most a few times
+// a second, and only when its revision differs from the last one sent on the
+// stream. A client that reads slowly gets the newest diff, not every
+// intermediate one.
+//
+// The diffs are read from the live workspace (see
+// SESSION_CONTENT_SOURCE_LIVE). While the session has no VM, they come from
+// the checkpoint, and each message says which source it used. The stream ends
+// when the session reaches a terminal state. A session that has finished
+// already is refused with FAILED_PRECONDITION. A session that has not started
+// yet sends its first diff once it has work on this host.
+message WatchSessionDiffRequest {
+  string session_id = 1;
+  // Upper bound on the size of each diff in bytes; 0 lets the server pick a
+  // default.
+  int64 max_bytes = 2;
+}
+
+// FileMode is the kind of a file as git records it.
+enum FileMode {
+  FILE_MODE_UNSPECIFIED = 0;
+  // A regular file (git mode 100644).
+  FILE_MODE_REGULAR = 1;
+  // An executable file (git mode 100755).
+  FILE_MODE_EXECUTABLE = 2;
+  // A symbolic link (git mode 120000). Its content is the link target.
+  FILE_MODE_SYMLINK = 3;
+  // A submodule (git mode 160000). Its content is the commit it points to.
+  FILE_MODE_SUBMODULE = 4;
+}
+
+// SessionFile is one file of a session's work, at one revision.
+message SessionFile {
+  // False when there is no file at the path at this revision: it does not
+  // exist, was deleted, or is a directory. The other fields are then empty.
+  bool exists = 1;
+  FileMode mode = 2;
+  // The content, at most max_bytes of it. For a symlink, the link target.
+  bytes content = 3;
+  // The full size of the content in bytes.
+  int64 size = 4;
+  // True when the content was larger than max_bytes and was cut short.
+  bool truncated = 5;
+}
+
+// GetSessionFileRequest reads one file of an interactive session's work, from
+// the same sources as GetSessionDiff. A client uses it to show a whole file
+// next to the diff.
+message GetSessionFileRequest {
+  string session_id = 1;
+  // Path of the file relative to the repository root, with "/" between
+  // parts. An absolute path, an empty part, or a "." or ".." part is refused
+  // with INVALID_ARGUMENT.
+  string path = 2;
+  // Where to read the file from. Unset means the checkpoint.
+  SessionContentSource source = 3;
+  // Upper bound on the size of the returned content in bytes, for each side;
+  // 0 lets the server pick a default.
+  int64 max_bytes = 4;
+  // Also return the file as it is in base_commit, so a client can show both
+  // sides of a change.
+  bool include_base = 5;
+}
+
+message GetSessionFileResponse {
+  // The path that was read.
+  string path = 1;
+  // The commit the session started from.
+  string base_commit = 2;
+  // The newest checkpoint commit; it equals base_commit when no turn has
+  // finished yet.
+  string checkpoint_commit = 3;
+  // Where the file was actually read from, with the same rules as
+  // GetSessionDiffResponse.source.
+  SessionContentSource source = 4;
+  // The revision the file was read from, as in
+  // GetSessionDiffResponse.revision.
+  string revision = 5;
+  // Set when LIVE was asked for and the answer came from the checkpoint.
+  string fallback_reason = 6;
+  // The file at the source.
+  SessionFile file = 7;
+  // The file in base_commit. Set only when include_base was asked for.
+  SessionFile base = 8;
 }
 
 // RaiseSessionBudgetRequest sets the session total of an interactive session:
@@ -1286,6 +1414,8 @@ service OrchestratorService {
   rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
   rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
   rpc GetSessionDiff(GetSessionDiffRequest) returns (GetSessionDiffResponse);
+  rpc WatchSessionDiff(WatchSessionDiffRequest) returns (stream GetSessionDiffResponse);
+  rpc GetSessionFile(GetSessionFileRequest) returns (GetSessionFileResponse);
   rpc RaiseSessionBudget(RaiseSessionBudgetRequest) returns (RaiseSessionBudgetResponse);
   rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
   rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);

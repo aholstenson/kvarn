@@ -492,6 +492,8 @@ type Service struct {
 	claimHook func(sessionID string)
 	// pressure is what waits for capacity an idle session could give back.
 	pressure pressureState
+	// diffWatch holds the shared diff trackers of WatchSessionDiff.
+	diffWatch diffWatchers
 }
 
 // previewSnapshotID resolves where a preview's state is kept, which needs the
