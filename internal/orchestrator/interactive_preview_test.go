@@ -431,6 +431,14 @@ var _ = Describe("Chat previews across the life of a chat", func() {
 			starts, _ := vms[len(vms)-1].procs.counts()
 			Expect(starts).To(Equal(1), "the serve steps start again under this process")
 
+			// The guest kept the preview shell of the first process across
+			// the snapshot; the new bring-up closes it.
+			Eventually(func() int {
+				open, _ := env.shellsOf(vms[len(vms)-1])
+				return open
+			}).Should(Equal(2), "the agent's shell and one preview shell")
+			_, created := env.shellsOf(vms[len(vms)-1])
+			Expect(created).To(Equal(3), "one preview shell for each process")
 		})
 	})
 
@@ -509,6 +517,88 @@ var _ = Describe("Chat previews across the life of a chat", func() {
 			_, err = svc.RestartSessionPreview(h.ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
 			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
 			Expect(err.Error()).To(ContainSubstring("serves no preview"))
+		})
+	})
+
+	Describe("preview shells", func() {
+		openShells := func(vm *previewSnapSandbox) func() int {
+			return func() int {
+				open, _ := env.shellsOf(vm)
+				return open
+			}
+		}
+		restart := func(svc *orchestrator.Service, id string) *v1.SessionPreviewStatus {
+			GinkgoHelper()
+			resp, err := svc.RestartSessionPreview(h.ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			return resp.Preview
+		}
+
+		It("keeps one preview shell open through restarts and resumes, and none after the end", func() {
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startWithPreview(svc)
+			vm := env.previewSandboxes()[0]
+			Expect(openShells(vm)()).To(Equal(2), "the agent's shell and the preview shell")
+
+			for range 2 {
+				Expect(restart(svc, id).State).To(Equal(v1.SessionPreviewState_SESSION_PREVIEW_STATE_READY))
+				Expect(openShells(vm)()).To(Equal(2))
+			}
+
+			By("resuming from a snapshot whose servers still answer")
+			_, before := env.shellsOf(vm)
+			suspend(svc, id)
+			resume(svc, id)
+			Eventually(recordState(id), "10s").Should(Equal(preview.StateRunning))
+			_, after := env.shellsOf(vm)
+			Expect(after).To(Equal(before), "the recheck uses the kept shell again")
+			Expect(openShells(vm)()).To(Equal(2))
+
+			By("resuming from a snapshot whose servers do not answer")
+			suspend(svc, id)
+			Expect(os.Remove(env.servingMarker())).To(Succeed())
+			resume(svc, id)
+			Eventually(recordState(id), "10s").Should(Equal(preview.StateRunning))
+			Expect(openShells(vm)()).To(Equal(2))
+
+			By("ending the chat")
+			_, err := svc.EndSession(h.ctx, &v1.EndSessionRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			h.settlesAs(id, session.StateCompleted)
+			Eventually(openShells(vm)).Should(Equal(1), "only the agent's shell, which the VM takes with it")
+		})
+
+		It("opens one preview shell on the new VM of a cold resume", func() {
+			env.provider.unsupported = true
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startWithPreview(svc)
+			suspend(svc, id)
+			resume(svc, id)
+			Eventually(recordState(id), "10s").Should(Equal(preview.StateRunning))
+
+			vms := env.previewSandboxes()
+			Expect(vms).To(HaveLen(2))
+			Expect(openShells(vms[1])()).To(Equal(2))
+		})
+
+		It("keeps the kept shell when a suspend stops the recheck that uses it", func() {
+			slow := env.servingMarker() + ".slow"
+			env.commitFile("kvarn.yml", chatPreviewYML(env.servingMarker(), "")+
+				"    - name: slow\n      run: \"test ! -f "+slow+" || sleep 3\"\n")
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startWithPreview(svc)
+			vm := env.previewSandboxes()[0]
+			suspend(svc, id)
+
+			Expect(os.WriteFile(slow, nil, 0o644)).To(Succeed())
+			resume(svc, id)
+			// The recheck waits in its slow check when the suspend stops it.
+			suspend(svc, id)
+			Expect(os.Remove(slow)).To(Succeed())
+			resume(svc, id)
+			Eventually(recordState(id), "10s").Should(Equal(preview.StateRunning))
+
+			Expect(openShells(vm)()).To(Equal(2), "the agent's shell and one preview shell")
 		})
 	})
 

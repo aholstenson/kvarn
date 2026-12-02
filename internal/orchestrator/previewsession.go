@@ -56,7 +56,8 @@ func (b *borrowedSandbox) GetShellSessionID() string        { return b.shellSess
 func (b *borrowedSandbox) Processes() sandbox.ProcessRunner { return b.vm.Processes() }
 
 // stopBorrowed stops the serve steps of a chat preview and closes its shell.
-// The VM stays up, because it is the chat's.
+// The VM stays up, because it is the chat's. An instance without a config
+// (see shellOnly) only closes its shell.
 func (i *previewInstance) stopBorrowed() {
 	if i.sandbox == nil {
 		return
@@ -73,6 +74,34 @@ func (i *previewInstance) stopBorrowed() {
 		if runner := i.sandbox.GetRunner(); runner != nil {
 			_, _ = runner.CloseSession(ctx, &v1.CloseSessionRequest{SessionId: shell})
 		}
+	}
+}
+
+// onVM reports whether the instance's shell is in vm. Only then can a guest
+// call reach it: the shell of an instance on another VM went away with that
+// VM, or is in a snapshot that no process runs now.
+func (i *previewInstance) onVM(vm borrowedVM) bool {
+	if i == nil || vm == nil {
+		return false
+	}
+	b, ok := i.sandbox.(*borrowedSandbox)
+	return ok && b.vm == vm
+}
+
+// shellOnly returns an instance that holds only the shell of i. Its close
+// closes that shell and stops no serve steps, because the serve steps with
+// the same process IDs can belong to a newer instance.
+func (i *previewInstance) shellOnly() *previewInstance {
+	return &previewInstance{sandbox: i.sandbox, borrowed: true, previewID: i.previewID}
+}
+
+// shellInstance is a shell-only instance for a preview shell that vm still
+// has open, but that no instance of this process opened.
+func shellInstance(vm borrowedVM, previewID, shell string) *previewInstance {
+	return &previewInstance{
+		sandbox:   &borrowedSandbox{vm: vm, shellSessionID: shell},
+		borrowed:  true,
+		previewID: previewID,
 	}
 }
 

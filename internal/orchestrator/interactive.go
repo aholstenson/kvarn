@@ -196,6 +196,12 @@ type interactiveRun struct {
 	// of routing. A resume from a memory snapshot in this process finds its
 	// serve steps still running and routes to it again. Nil otherwise.
 	previewKept *previewInstance
+	// previewStale are preview shells that no instance uses any more, but
+	// that can still be open in the guest: the shell of a kept half that a
+	// newer one replaced, and the shells a snapshot of another process
+	// names. Each is shell-only (see previewInstance.shellOnly). The next
+	// bring-up on their VM, or the end of the preview, closes them.
+	previewStale []*previewInstance
 	// previewMu orders the start and the stop of bring-ups, so that only one
 	// runs at a time. It is held while a stop waits for a bring-up to return,
 	// and a bring-up never takes it, so it is never held across a guest

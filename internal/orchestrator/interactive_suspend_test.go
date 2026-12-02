@@ -295,6 +295,60 @@ type suspendEnv struct {
 	sandboxes  []*snapSandbox
 	previewVMS []*previewSnapSandbox
 	reattached int
+	// runners are the guest runners by VM ID. A VM that a snapshot takes
+	// to another process keeps its runner and the shells open in it.
+	runners map[string]*shellCounter
+}
+
+// shellCounter is the runner of one test VM. It counts the shell sessions
+// open in it, as the guest's runner holds them.
+type shellCounter struct {
+	sandbox.RunnerProxy
+
+	mu      sync.Mutex
+	open    map[string]bool
+	created int
+}
+
+func newShellCounter() *shellCounter {
+	return &shellCounter{
+		RunnerProxy: &localRunnerProxy{handler: runner.NewUnprivilegedHandler()},
+		open:        map[string]bool{},
+	}
+}
+
+func (c *shellCounter) CreateSession(ctx context.Context, req *v1.CreateSessionRequest) (*v1.CreateSessionResponse, error) {
+	resp, err := c.RunnerProxy.CreateSession(ctx, req)
+	if err == nil {
+		c.mu.Lock()
+		c.open[resp.SessionId] = true
+		c.created++
+		c.mu.Unlock()
+	}
+	return resp, err
+}
+
+func (c *shellCounter) CloseSession(ctx context.Context, req *v1.CloseSessionRequest) (*v1.CloseSessionResponse, error) {
+	resp, err := c.RunnerProxy.CloseSession(ctx, req)
+	if err == nil {
+		c.mu.Lock()
+		delete(c.open, req.SessionId)
+		c.mu.Unlock()
+	}
+	return resp, err
+}
+
+// shells returns how many shells are open and how many were ever opened.
+func (c *shellCounter) shells() (open, created int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.open), c.created
+}
+
+func (c *shellCounter) isOpen(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.open[id]
 }
 
 func newSuspendEnv() *suspendEnv {
@@ -347,16 +401,43 @@ func (e *suspendEnv) commitFile(name, content string) {
 
 // newSandbox makes a suspendable sandbox on a workspace.
 func (e *suspendEnv) newSandbox(id, wsDir string) (*snapSandbox, error) {
-	proxy := &localRunnerProxy{handler: runner.NewUnprivilegedHandler()}
+	proxy := newShellCounter()
 	resp, err := proxy.CreateSession(context.Background(), &v1.CreateSessionRequest{WorkingDir: wsDir})
 	if err != nil {
 		return nil, err
 	}
-	sb := &snapSandbox{testSandbox: newTestSandbox(proxy, resp.SessionId, wsDir), id: id, ca: e.caPEM}
+	return e.addSandbox(proxy, id, resp.SessionId, wsDir), nil
+}
+
+// reattachSandbox makes the sandbox a new process builds around a resumed
+// VM. A VM this env made keeps its runner and the agent's shell, the way a
+// real guest keeps them across a snapshot.
+func (e *suspendEnv) reattachSandbox(opts sandbox.ReattachOpts) (*snapSandbox, error) {
 	e.mu.Lock()
-	e.sandboxes = append(e.sandboxes, sb)
+	proxy := e.runners[opts.Instance.ID]
 	e.mu.Unlock()
-	return sb, nil
+	if proxy == nil || !proxy.isOpen(opts.State.ShellSessionID) {
+		return e.newSandbox(opts.Instance.ID, opts.State.WorkingDir)
+	}
+	return e.addSandbox(proxy, opts.Instance.ID, opts.State.ShellSessionID, opts.State.WorkingDir), nil
+}
+
+func (e *suspendEnv) addSandbox(proxy *shellCounter, id, shell, wsDir string) *snapSandbox {
+	sb := &snapSandbox{testSandbox: newTestSandbox(proxy, shell, wsDir), id: id, ca: e.caPEM}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sandboxes = append(e.sandboxes, sb)
+	if e.runners == nil {
+		e.runners = map[string]*shellCounter{}
+	}
+	e.runners[id] = proxy
+	return sb
+}
+
+// shellsOf returns how many shells are open in the VM of sb and how many
+// were ever opened in it.
+func (e *suspendEnv) shellsOf(sb *previewSnapSandbox) (open, created int) {
+	return sb.runner.(*shellCounter).shells()
 }
 
 // wrap gives sb what a chat preview needs when the env serves previews.
@@ -422,7 +503,7 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		e.mu.Lock()
 		e.reattached++
 		e.mu.Unlock()
-		sb, err := e.newSandbox(opts.Instance.ID, opts.State.WorkingDir)
+		sb, err := e.reattachSandbox(opts)
 		if err != nil {
 			return nil, err
 		}

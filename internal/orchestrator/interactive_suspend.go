@@ -118,6 +118,10 @@ type snapshotRecord struct {
 	// snapshot with the stored conversation.
 	Consistent  bool      `json:"consistent"`
 	SuspendedAt time.Time `json:"suspended_at"`
+	// PreviewShells are the preview shells the guest has open. A process
+	// that resumes the snapshot starts the serve steps again in a shell of
+	// its own, so it closes these.
+	PreviewShells []string `json:"preview_shells,omitempty"`
 }
 
 // snapshotDir is the directory that holds the snapshot of a session.
@@ -306,9 +310,10 @@ func (r *interactiveRun) suspend(reason string) {
 	default:
 		var err error
 		vmGone, err = r.snapshot(suspender, ssb, &snapshotRecord{
-			ExtractBase: extractBase,
-			Checkpoint:  checkpoint,
-			Consistent:  consistent,
+			ExtractBase:   extractBase,
+			Checkpoint:    checkpoint,
+			Consistent:    consistent,
+			PreviewShells: r.previewShells(),
 		})
 		if err == nil {
 			method = session.LifecycleMemorySnapshot
@@ -656,6 +661,7 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 	if parked != nil {
 		r.startPreview(sb, previewRecheck)
 	} else {
+		r.adoptPreviewShells(sb, rec.PreviewShells)
 		r.startPreview(sb, previewRestart)
 	}
 	return nil

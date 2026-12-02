@@ -360,13 +360,90 @@ func (r *interactiveRun) stopPreviewBringUpLocked() {
 	<-op.done
 }
 
-// takeKeptPreview returns the serving half a suspend kept, and forgets it.
-func (r *interactiveRun) takeKeptPreview() *previewInstance {
+// takeReplacedPreview returns what earlier instances left in the guest for
+// the next bring-up: the serving half a suspend kept, and the stale shells.
+// The run forgets both, so the caller owns them.
+func (r *interactiveRun) takeReplacedPreview() (*previewInstance, []*previewInstance) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	kept := r.previewKept
-	r.previewKept = nil
-	return kept
+	kept, stale := r.previewKept, r.previewStale
+	r.previewKept, r.previewStale = nil, nil
+	return kept, stale
+}
+
+// returnReplacedPreview gives back what a bring-up took and then neither
+// used nor closed, because it was stopped first. The next bring-up, detach or
+// end then decides about it, so no shell is lost from view while it is open.
+func (r *interactiveRun) returnReplacedPreview(kept *previewInstance, stale []*previewInstance) {
+	if kept == nil && len(stale) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.previewStale = append(r.previewStale, stale...)
+	if kept == nil {
+		return
+	}
+	if r.previewKept != nil && r.previewKept != kept {
+		r.previewStale = append(r.previewStale, kept.shellOnly())
+		return
+	}
+	r.previewKept = kept
+}
+
+// adoptPreviewShells records the preview shells that a snapshot of another
+// process names, so the next bring-up on sb closes them. Without them, each
+// restart of the orchestrator would leave one more shell open in the guest.
+func (r *interactiveRun) adoptPreviewShells(sb Sandbox, shells []string) {
+	vm, ok := sb.(borrowedVM)
+	if !ok || len(shells) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, shell := range shells {
+		if shell != "" {
+			r.previewStale = append(r.previewStale, shellInstance(vm, r.previewID(), shell))
+		}
+	}
+}
+
+// previewShells are the IDs of the preview shells the guest can still have
+// open: the kept half's and the stale ones. A snapshot records them, so a
+// process that resumes it can close them.
+func (r *interactiveRun) previewShells() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, inst := range append([]*previewInstance{r.previewKept}, r.previewStale...) {
+		if inst == nil || inst.sandbox == nil {
+			continue
+		}
+		if shell := inst.sandbox.GetShellSessionID(); shell != "" {
+			out = append(out, shell)
+		}
+	}
+	return out
+}
+
+// retirePreview closes each instance whose shell is in vm. An instance on
+// another VM is only forgotten: a guest call cannot reach it.
+func retirePreview(vm borrowedVM, instances ...*previewInstance) {
+	for _, inst := range instances {
+		if inst.onVM(vm) {
+			inst.close()
+		}
+	}
+}
+
+// currentPreviewVM is the chat's VM in the form a preview uses, or nil when
+// the chat has no VM now.
+func (r *interactiveRun) currentPreviewVM() borrowedVM {
+	r.mu.Lock()
+	sb := r.sandbox
+	r.mu.Unlock()
+	vm, _ := sb.(borrowedVM)
+	return vm
 }
 
 // bringUpPreview is the work of startPreview. It runs in a shell of its own,
@@ -377,11 +454,13 @@ func (r *interactiveRun) takeKeptPreview() *previewInstance {
 func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode previewMode) error {
 	s, mgr, id := r.s, r.s.previews, r.previewID()
 	logs := mgr.logBuffer(id)
-	kept := r.takeKeptPreview()
+	// Each instance this bring-up replaces closes its shell, unless a recheck
+	// uses it again. What the bring-up has not used or closed when it stops
+	// goes back to the run, so it is closed later and not lost.
+	kept, stale := r.takeReplacedPreview()
+	defer func() { r.returnReplacedPreview(kept, stale) }()
 	switch mode {
 	case previewFresh:
-		// The kept half belongs to a VM that is gone.
-		kept = nil
 		logs.Reset()
 	case previewRecheck:
 		logs.Append("==> the chat resumed; checking that the preview still answers\n")
@@ -413,8 +492,15 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode pr
 		return fail(fmt.Errorf("the %s VM provider cannot serve preview traffic: %w", s.providerName(), errors.ErrUnsupported))
 	}
 
+	if mode == previewFresh {
+		// On a new VM, what earlier instances left went away with the VM
+		// they ran on.
+		retirePreview(vm, append(stale, kept)...)
+		kept, stale = nil, nil
+	}
+
 	onPhase := func(msg string) { r.log.Debug("chat preview", "phase", msg) }
-	if mode == previewRecheck && kept != nil {
+	if mode == previewRecheck && kept.onVM(vm) {
 		// The kept half has the shell the serve steps were started from,
 		// with the site URLs still exported into it.
 		shell := kept.sandbox.GetShellSessionID()
@@ -424,7 +510,11 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode pr
 			if err := mgr.attachSession(r.termCtx, kept); err != nil {
 				return fail(err)
 			}
-			r.log.Info("the chat's preview answers after the resume", "hosts", hostsOf(kept.sites))
+			sites := kept.sites
+			kept = nil
+			retirePreview(vm, stale...)
+			stale = nil
+			r.log.Info("the chat's preview answers after the resume", "hosts", hostsOf(sites))
 			r.emitPreview(session.PreviewReady, "")
 			return nil
 		}
@@ -436,11 +526,22 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode pr
 	if mode != previewFresh {
 		// Only one set of serve steps may run: they share the process IDs
 		// and the ports.
-		if old := mgr.takeSession(id); old != nil {
+		stopped := false
+		old := mgr.takeSession(id)
+		if old != nil {
 			old.close()
-		} else if kept != nil {
-			kept.close()
-		} else {
+			stopped = true
+		}
+		if kept != nil && kept != old && kept.onVM(vm) {
+			if stopped {
+				kept.shellOnly().close()
+			} else {
+				kept.close()
+				stopped = true
+			}
+		}
+		kept = nil
+		if !stopped {
 			stopCtx, cancel := context.WithTimeout(ctx, borrowedStopTimeout)
 			err := preview.StopServices(stopCtx, vm.Processes(), r.cfg, id, preview.DefaultStopGrace)
 			cancel()
@@ -448,6 +549,8 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode pr
 				r.log.Warn("could not stop the chat preview's serve steps before a restart", "error", err)
 			}
 		}
+		retirePreview(vm, stale...)
+		stale = nil
 	}
 
 	shell, err := vm.GetRunner().CreateSession(ctx, &v1.CreateSessionRequest{WorkingDir: sb.GetWorkingDir()})
@@ -504,7 +607,10 @@ func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox, mode pr
 // detachPreview stops routing to the chat's preview because its VM goes
 // away or is suspended. The record stays, so the chat's hostnames still show
 // the holding page. The serving half is kept for a resume from a memory
-// snapshot, which finds its serve steps still running.
+// snapshot, which finds its serve steps still running and uses its shell
+// again, so the shell stays open. When the VM goes away instead, the shell
+// goes with it. A kept half from before is stale now: its serve steps are
+// the ones the new half took over, so only its shell is left to close.
 func (r *interactiveRun) detachPreview() {
 	if !r.spec.preview.on {
 		return
@@ -513,7 +619,12 @@ func (r *interactiveRun) detachPreview() {
 	r.stopPreviewBringUpLocked()
 	kept := r.s.previews.detachSession(r.termCtx, r.previewID())
 	r.mu.Lock()
-	r.previewKept = kept
+	if kept != nil {
+		if old := r.previewKept; old != nil && old != kept {
+			r.previewStale = append(r.previewStale, old.shellOnly())
+		}
+		r.previewKept = kept
+	}
 	r.mu.Unlock()
 	r.previewMu.Unlock()
 	if len(r.previewSites) > 0 {
@@ -521,17 +632,20 @@ func (r *interactiveRun) detachPreview() {
 	}
 }
 
-// endPreview ends the chat's preview: the serve steps stop while the VM is
-// still up, and the record goes, which frees the hostnames. The caller runs it
-// before it closes the VM.
+// endPreview ends the chat's preview: the serve steps stop and the preview
+// shells close while the VM is still up, and the record goes, which frees the
+// hostnames. The caller runs it before it closes the VM.
 func (r *interactiveRun) endPreview() {
 	if !r.spec.preview.on {
 		return
 	}
 	r.previewMu.Lock()
 	r.stopPreviewBringUpLocked()
-	r.takeKeptPreview()
+	kept, stale := r.takeReplacedPreview()
 	r.s.previews.removeSession(r.termCtx, r.previewID())
+	// The shells that no instance uses close while the VM still runs. A
+	// suspended chat has no VM, and its snapshot goes with the chat.
+	retirePreview(r.currentPreviewVM(), append(stale, kept)...)
 	r.previewMu.Unlock()
 	if len(r.previewSites) > 0 {
 		r.emitPreview(session.PreviewStopped, "")
