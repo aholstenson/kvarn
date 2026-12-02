@@ -358,7 +358,7 @@ preview:
 preview:
   serve:
     - { name: Web, run: npm start }
-`, "declares setup, serve, ready, state or network but no sites"),
+`, "declares setup, serve, ready, state, network or interactive but no sites"),
 			Entry("a ready check with no run command",
 				`
 preview:
@@ -506,7 +506,121 @@ preview:
   state:
     paths:
       - ~/data
-`, "declares setup, serve, ready, state or network but no sites"),
+`, "declares setup, serve, ready, state, network or interactive but no sites"),
+		)
+	})
+
+	Describe("chat previews", func() {
+		It("defaults session_host to {site}-{session}.{domain}", func() {
+			host, err := project.ResolveSessionHost("", "web", project.HostVars{Session: "ab12cd34"}, "preview.example.com")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(host).To(Equal("web-ab12cd34.preview.example.com"))
+		})
+
+		It("expands an explicit session_host", func() {
+			host, err := project.ResolveSessionHost("build-{session}.{domain}", "web",
+				project.HostVars{Session: "ab12cd34"}, "preview.example.com")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(host).To(Equal("build-ab12cd34.preview.example.com"))
+		})
+
+		It("refuses a session label that cannot stand as a hostname label", func() {
+			_, err := project.ResolveSessionHost("", "web", project.HostVars{Session: "a.b"}, "preview.example.com")
+			Expect(err).To(MatchError(ContainSubstring("cannot stand as a session label")))
+			_, err = project.ResolveSessionHost("", "web", project.HostVars{}, "preview.example.com")
+			Expect(err).To(HaveOccurred())
+		})
+
+		It("refuses a name outside the configured domain", func() {
+			_, err := project.ResolveSessionHost("{session}.{domain}", "web",
+				project.HostVars{Session: "ab12cd34"}, "")
+			Expect(err).To(MatchError(ContainSubstring("no preview domain")))
+		})
+
+		It("refuses a name whose label grows past the DNS limit", func() {
+			_, err := project.ResolveSessionHost("", strings.Repeat("s", 60),
+				project.HostVars{Session: "ab12cd34"}, "preview.example.com")
+			Expect(err).To(MatchError(ContainSubstring("exceeds 63 bytes")))
+		})
+
+		It("resolves every site of a chat, next to the ref names", func() {
+			cfg, err := writePreviewConfig(`
+preview:
+  sites:
+    web:    { port: 80, host: "pr-{pr}.{domain}", session_host: "build-{session}.{domain}" }
+    static: { port: 80, host: "static-{pr}.{domain}" }
+  interactive:
+    enabled: true
+`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.Preview.Interactive.Enabled).To(BeTrue())
+
+			sites, err := cfg.Preview.ResolveSession(project.HostVars{Session: "k3x9q0aa"}, "example.com")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sites).To(Equal([]project.ResolvedSite{
+				{Name: "static", Port: 80, Host: "static-k3x9q0aa.example.com"},
+				{Name: "web", Port: 80, Host: "build-k3x9q0aa.example.com"},
+			}))
+		})
+
+		It("leaves chats off unless the repository turns them on", func() {
+			cfg, err := writePreviewConfig(`
+preview:
+  sites:
+    web: { port: 3000 }
+`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.Preview.Interactive.Enabled).To(BeFalse())
+		})
+
+		DescribeTable("rejects a session_host that cannot work",
+			func(body, wantErr string) {
+				_, err := writePreviewConfig(body)
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+			},
+			Entry("a session_host without {session}",
+				`
+preview:
+  sites:
+    web: { port: 3000, session_host: "build.{domain}" }
+`, "must contain {session}"),
+			Entry("a session_host with {ref}",
+				`
+preview:
+  sites:
+    web: { port: 3000, session_host: "{ref}-{session}.{domain}" }
+`, "uses {ref}, which a chat cannot fill"),
+			Entry("a session_host with {pr}",
+				`
+preview:
+  sites:
+    web: { port: 3000, session_host: "pr-{pr}-{session}.{domain}" }
+`, "uses {pr}, which a chat cannot fill"),
+			Entry("a session_host escaping the domain",
+				`
+preview:
+  sites:
+    web: { port: 3000, session_host: "{session}.example.com" }
+`, "must end in {domain}"),
+			Entry("a host with {session}",
+				`
+preview:
+  sites:
+    web: { port: 3000, host: "{session}.{domain}" }
+`, "uses {session}, which only session_host may use"),
+			Entry("two sites on the same session_host",
+				`
+preview:
+  sites:
+    web:    { port: 3000, session_host: "build-{session}.{domain}" }
+    assets: { port: 8080, host: "assets-{ref}.{domain}", session_host: "build-{session}.{domain}" }
+`, `both answer on session_host "build-{session}.{domain}"`),
+			Entry("interactive without sites",
+				`
+preview:
+  interactive:
+    enabled: true
+`, "declares setup, serve, ready, state, network or interactive but no sites"),
 		)
 	})
 })

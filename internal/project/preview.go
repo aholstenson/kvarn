@@ -54,6 +54,21 @@ type Preview struct {
 	// from the branch on the next request, which loses whatever a reviewer
 	// entered into it.
 	State PreviewState `yaml:"state,omitempty"`
+	// Interactive says whether a chat on this repository serves a preview of
+	// its work from its own VM.
+	Interactive PreviewInteractive `yaml:"interactive,omitempty"`
+}
+
+// PreviewInteractive is the `preview.interactive` block. A chat that serves a
+// preview runs the serve steps in the worktree the agent edits, so the preview
+// shows the work in progress without a new VM.
+//
+// It is opt-in because a chat that serves a preview also gets the
+// `preview.network` egress, and the agent of that chat can use it.
+type PreviewInteractive struct {
+	// Enabled makes every chat on this repository serve a preview, unless the
+	// request that starts the chat says otherwise.
+	Enabled bool `yaml:"enabled,omitempty"`
 }
 
 // PreviewState declares what a preview keeps between boots.
@@ -117,6 +132,13 @@ type PreviewSite struct {
 	// that wants previews to start themselves names its sites by pull request
 	// rather than by ref.
 	Host string `yaml:"host,omitempty"`
+	// SessionHost is the hostname pattern this site answers on when a chat
+	// serves the preview. It must use `{session}`, the chat's short label, and
+	// it may use `{site}` for the site's name and `{domain}`. It may not use
+	// `{ref}` or `{pr}`: a chat has no pull request, and two chats on one
+	// branch would claim the same name. Empty defaults to
+	// DefaultSessionHostPattern.
+	SessionHost string `yaml:"session_host,omitempty"`
 }
 
 // PreviewProcess is one long-lived command run to bring the preview up. Names
@@ -131,6 +153,10 @@ type PreviewProcess struct {
 // DefaultHostPattern is what a site's `host` means when it is left out. It is
 // the single-site answer: one preview, one name, derived from the ref.
 const DefaultHostPattern = "{ref}.{domain}"
+
+// DefaultSessionHostPattern is what a site's `session_host` means when it is
+// left out. The site name keeps the names of the sites of one chat apart.
+const DefaultSessionHostPattern = "{site}-{session}.{domain}"
 
 // MaxRefLabelLen is the DNS limit on a single label. A ref slug has to fit
 // inside one, because the pattern places it in front of a dot and a slug that
@@ -213,6 +239,10 @@ type HostVars struct {
 	// spelling the forge uses (a decimal number on GitHub). Empty when the
 	// preview was started for a ref on its own.
 	PR string
+	// Session is the short label of the chat that serves the preview. It is
+	// what `{session}` expands to in a `session_host` pattern, and it is empty
+	// for every preview that is not a chat's.
+	Session string
 }
 
 // prLabelRe constrains a pull request identifier to something that can stand as
@@ -220,6 +250,10 @@ type HostVars struct {
 // it is checked rather than trusted: it ends up in a hostname the ingress
 // routes on.
 var prLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// sessionLabelRe constrains a chat's label. The orchestrator makes it, but it
+// is checked here too, because it ends up in a hostname the ingress routes on.
+var sessionLabelRe = regexp.MustCompile(`^[a-z0-9]{1,63}$`)
 
 // ResolveHost expands one host pattern against a preview's variables and a
 // domain. It is the single place a preview hostname is produced, so ingress and
@@ -243,6 +277,31 @@ func ResolveHost(pattern string, vars HostVars, domain string) (string, error) {
 
 	host := strings.ReplaceAll(pattern, "{ref}", RefLabel(vars.Ref))
 	host = strings.ReplaceAll(host, "{pr}", strings.ToLower(vars.PR))
+	host = strings.ReplaceAll(host, "{domain}", strings.Trim(domain, "."))
+	host = strings.ToLower(strings.Trim(host, "."))
+
+	if err := validateResolvedHost(host, domain); err != nil {
+		return "", err
+	}
+	return host, nil
+}
+
+// ResolveSessionHost expands one site's `session_host` pattern for a chat. It
+// is the session counterpart of ResolveHost, and it applies the same
+// containment check.
+func ResolveSessionHost(pattern, site string, vars HostVars, domain string) (string, error) {
+	if pattern == "" {
+		pattern = DefaultSessionHostPattern
+	}
+	if domain == "" {
+		return "", errors.New("no preview domain is configured")
+	}
+	if !sessionLabelRe.MatchString(vars.Session) {
+		return "", fmt.Errorf("uses {session}, but %q cannot stand as a session label", vars.Session)
+	}
+
+	host := strings.ReplaceAll(pattern, "{session}", vars.Session)
+	host = strings.ReplaceAll(host, "{site}", site)
 	host = strings.ReplaceAll(host, "{domain}", strings.Trim(domain, "."))
 	host = strings.ToLower(strings.Trim(host, "."))
 
@@ -319,6 +378,27 @@ func (p Preview) Resolve(vars HostVars, domain string) ([]ResolvedSite, error) {
 	return out, nil
 }
 
+// ResolveSession expands every site's `session_host` pattern for a chat,
+// sorted by site name like Resolve.
+func (p Preview) ResolveSession(vars HostVars, domain string) ([]ResolvedSite, error) {
+	names := make([]string, 0, len(p.Sites))
+	for name := range p.Sites {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]ResolvedSite, 0, len(names))
+	for _, name := range names {
+		site := p.Sites[name]
+		host, err := ResolveSessionHost(site.SessionHost, name, vars, domain)
+		if err != nil {
+			return nil, fmt.Errorf("preview.sites.%s.session_host: %w", name, err)
+		}
+		out = append(out, ResolvedSite{Name: name, Port: site.Port, Host: host})
+	}
+	return out, nil
+}
+
 // EnvVarName is the environment variable a site's resolved URL is exported as
 // before the serve commands run. Without it a server has no way to emit correct
 // absolute URLs — for its own assets, for OAuth redirects — nor to tell its
@@ -343,8 +423,9 @@ const EnvVarStateDir = "KVARN_PREVIEW_STATE_DIR"
 // happens at resolution.
 func (p *Preview) validate(cachePaths []string) error {
 	if len(p.Sites) == 0 {
-		if len(p.Setup) > 0 || len(p.Serve) > 0 || len(p.Ready) > 0 || p.State.Declared() || p.Network.Declared() {
-			return errors.New("declares setup, serve, ready, state or network but no sites")
+		if len(p.Setup) > 0 || len(p.Serve) > 0 || len(p.Ready) > 0 || p.State.Declared() || p.Network.Declared() ||
+			p.Interactive.Enabled {
+			return errors.New("declares setup, serve, ready, state, network or interactive but no sites")
 		}
 		return nil
 	}
@@ -359,6 +440,7 @@ func (p *Preview) validate(cachePaths []string) error {
 	// be: two sites on one port are two names on one virtual-hosting server,
 	// and ingress hands it the hostname the browser asked for.
 	usedHosts := make(map[string]string, len(p.Sites))
+	usedSessionHosts := make(map[string]string, len(p.Sites))
 	for _, name := range names {
 		site := p.Sites[name]
 		if !previewSiteNameRe.MatchString(name) {
@@ -381,6 +463,22 @@ func (p *Preview) validate(cachePaths []string) error {
 		if err := validatePreviewHostPattern(site.Host); err != nil {
 			return fmt.Errorf("site %q host %q %s", name, site.Host, err)
 		}
+
+		sessionPattern := site.SessionHost
+		if sessionPattern == "" {
+			sessionPattern = DefaultSessionHostPattern
+		}
+		if err := validateSessionHostPattern(site.SessionHost); err != nil {
+			return fmt.Errorf("site %q session_host %q %s", name, site.SessionHost, err)
+		}
+		// `{site}` is the only placeholder that differs between the sites of
+		// one chat, so the pattern with it filled in is what must be unique.
+		expanded := strings.ReplaceAll(sessionPattern, "{site}", name)
+		if other, dup := usedSessionHosts[expanded]; dup {
+			return fmt.Errorf("sites %q and %q both answer on session_host %q, so nothing could tell their requests apart",
+				other, name, sessionPattern)
+		}
+		usedSessionHosts[expanded] = name
 	}
 
 	serveNames := make(map[string]struct{}, len(p.Serve))
@@ -510,11 +608,56 @@ func validatePreviewHostPattern(pattern string) error {
 	for _, match := range hostPatternPlaceholder.FindAllStringSubmatch(pattern, -1) {
 		switch match[1] {
 		case "ref", "pr", "domain":
+		case "session", "site":
+			// A chat's names come from session_host, so a ref preview and a
+			// chat can never claim the same pattern.
+			return fmt.Errorf("uses %s, which only session_host may use", match[0])
 		default:
 			return fmt.Errorf("uses unknown placeholder %q; only {ref}, {pr} and {domain} are available", match[0])
 		}
 	}
+	return validatePatternShape(pattern, map[string]string{"{ref}": "r", "{pr}": "1"})
+}
 
+// validateSessionHostPattern checks one site's session_host pattern before
+// any domain is known. The returned string completes a sentence starting with
+// the pattern.
+func validateSessionHostPattern(pattern string) error {
+	if pattern == "" {
+		// Absent means DefaultSessionHostPattern, which is always well-formed.
+		return nil
+	}
+	if strings.Contains(pattern, "://") {
+		return errors.New("must not contain a scheme")
+	}
+	if strings.Contains(pattern, "/") {
+		return errors.New("must not contain a path")
+	}
+
+	for _, match := range hostPatternPlaceholder.FindAllStringSubmatch(pattern, -1) {
+		switch match[1] {
+		case "session", "site", "domain":
+		case "ref", "pr":
+			// A chat has no pull request, and two chats on one branch would
+			// claim the same name through {ref}.
+			return fmt.Errorf("uses %s, which a chat cannot fill; use {session}", match[0])
+		default:
+			return fmt.Errorf("uses unknown placeholder %q; only {session}, {site} and {domain} are available", match[0])
+		}
+	}
+	// Without the chat's label, every chat on the repository would claim the
+	// same name.
+	if !strings.Contains(pattern, "{session}") {
+		return errors.New("must contain {session} so each chat gets names of its own")
+	}
+	return validatePatternShape(pattern, map[string]string{"{session}": "s", "{site}": "w"})
+}
+
+// validatePatternShape checks what host and session_host patterns have in
+// common: they end in the domain on a label boundary, and every label outside
+// the placeholders is valid in a hostname. fill maps each placeholder that
+// may appear to a stand-in that is valid in a label.
+func validatePatternShape(pattern string, fill map[string]string) error {
 	// The pattern has to end in the domain, on a label boundary. Anything else
 	// either names a fixed host in the operator's zone or a host outside it,
 	// and both are the repository deciding what the operator's DNS means.
@@ -522,8 +665,8 @@ func validatePreviewHostPattern(pattern string) error {
 		return errors.New("must end in {domain} or .{domain} so the name stays inside the configured preview domain")
 	}
 
-	// `{ref}` and `{pr}` each fill part of one label, so neither may be split
-	// across a dot, which would make it two labels.
+	// Each placeholder fills part of one label, so none may be split across a
+	// dot, which would make it two labels.
 	prefix := strings.TrimSuffix(pattern, "{domain}")
 	prefix = strings.TrimSuffix(prefix, ".")
 	if prefix != "" {
@@ -533,8 +676,10 @@ func validatePreviewHostPattern(pattern string) error {
 			}
 			// Everything outside the placeholders has to be label-legal on its
 			// own; the placeholder's own expansion is already one safe label.
-			literal := strings.ReplaceAll(label, "{ref}", "r")
-			literal = strings.ReplaceAll(literal, "{pr}", "1")
+			literal := label
+			for placeholder, standIn := range fill {
+				literal = strings.ReplaceAll(literal, placeholder, standIn)
+			}
 			if strings.Contains(literal, "{") || strings.Contains(literal, "}") {
 				return errors.New("has an unclosed placeholder")
 			}

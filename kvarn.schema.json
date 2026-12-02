@@ -174,7 +174,18 @@
           "description": "Network controls added while the preview runs, on top of the top-level network block. A preview serves the application to people, so it reaches services building the same branch never touches.",
           "$ref": "#/$defs/network"
         },
-        "state": { "$ref": "#/$defs/previewState" }
+        "state": { "$ref": "#/$defs/previewState" },
+        "interactive": {
+          "description": "Whether a chat (interactive session) on this repository serves a preview of its work from its own VM. The serve steps then run in the worktree the agent edits. A chat that serves a preview also gets the preview.network egress.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "description": "Make every chat serve a preview unless the request that starts it says otherwise. Defaults to false.",
+              "type": "boolean"
+            }
+          }
+        }
       }
     }
   },
@@ -220,6 +231,11 @@
         },
         "host": {
           "description": "Hostname pattern this site answers on. `{ref}` expands to the slugged git ref (always exactly one DNS label) and `{domain}` to the project's configured preview domain. The pattern must end in `{domain}` or `.{domain}`, so a repository cannot claim a name outside the operator's zone. Defaults to \"{ref}.{domain}\".",
+          "type": "string",
+          "minLength": 1
+        },
+        "session_host": {
+          "description": "Hostname pattern this site answers on when a chat serves the preview. Must contain `{session}`, the chat's short label; may use `{site}` (the site name) and `{domain}`; may not use `{ref}` or `{pr}`. Must end in `{domain}` or `.{domain}`. Defaults to \"{site}-{session}.{domain}\".",
           "type": "string",
           "minLength": 1
         }
