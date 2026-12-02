@@ -19,6 +19,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/logging"
 	"github.com/aholstenson/kvarn/internal/nixpkgs"
 	"github.com/aholstenson/kvarn/internal/orchestrator/scheduler"
+	"github.com/aholstenson/kvarn/internal/preview"
 	projconfig "github.com/aholstenson/kvarn/internal/project"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	"github.com/aholstenson/kvarn/internal/sandbox/cache"
@@ -53,6 +54,9 @@ type preparedRun struct {
 	lease        scheduler.Lease
 	rc           *repocontext.RepoContext
 	sandbox      Sandbox
+	// preview is a chat's preview decision with its addresses for this boot.
+	// It is off for every run that is not a chat.
+	preview chatPreviewPlan
 }
 
 // prepareOpts are the parts of preparation that differ between kinds of run.
@@ -219,6 +223,17 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	// the agent and the delivery read it, so it is resolved once, here, as soon
 	// as the repository's own block and the chosen mode are both known.
 	prBehavior := s.resolvePRBehavior(ctx, proj, forgeCfg, cfg, opts.userDefaults, mode.Name, log)
+
+	// A chat decides here whether it serves a preview: the base commit's
+	// kvarn.yml is readable now, and the decision sets the VM's egress.
+	var previewPlan chatPreviewPlan
+	if spec.interactive {
+		previewPlan, err = s.decideChatPreview(ctx, spec, cfg, branch, log)
+		if err != nil {
+			log.Error("the chat's preview cannot be served", "error", err)
+			return nil, err
+		}
+	}
 	stopConfig()
 
 	// A run on a pull request that may commit is the one that can be asked to
@@ -263,6 +278,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		attachments: spec.attachments,
 		lease:       lease,
 		timing:      timing,
+		preview:     previewPlan,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -283,6 +299,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		lease:             lease,
 		rc:                rc,
 		sandbox:           sess,
+		preview:           previewPlan,
 	}, nil
 }
 
@@ -317,6 +334,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		log.Warn("failed to load repo context", "error", err)
 		rc = &repocontext.RepoContext{}
 	}
+	previewPlan := s.chatPreviewPlanFor(spec, cfg, log)
 	sess, err := s.bootSandbox(ctx, spec, bootOpts{
 		cloneDir:    opts.cloneDir,
 		cfg:         cfg,
@@ -325,6 +343,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		lease:       lease,
 		holdState:   session.StateResuming,
 		timing:      opts.timing,
+		preview:     previewPlan,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -338,6 +357,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		lease:      lease,
 		rc:         rc,
 		sandbox:    sess,
+		preview:    previewPlan,
 	}, nil
 }
 
@@ -355,6 +375,9 @@ type bootOpts struct {
 	holdState session.State
 	// timing receives the boot phases, or is nil.
 	timing *boottime.Timeline
+	// preview, when on, boots the VM of a chat that serves a preview: it gets
+	// the `preview.network` egress, and the site URLs are in its environment.
+	preview chatPreviewPlan
 }
 
 // bootSandbox boots the run's VM from the clone and runs the setup steps.
@@ -374,6 +397,16 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 	}
 	createOpts := s.createOpts
 	createOpts.Network = network
+	// The site URLs go into the VM's environment, so the agent's shells have
+	// them as well as the serve steps.
+	if opts.preview.on && len(opts.preview.sites) > 0 {
+		if secretEnv == nil {
+			secretEnv = map[string]string{}
+		}
+		for name, value := range preview.Env(previewURLs(opts.preview.sites)) {
+			secretEnv[name] = value
+		}
+	}
 
 	// The attachments' content is read only now, just before the VM boots, so
 	// a job that waited in the backlog held none of it in memory.
@@ -399,6 +432,7 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 		// The clone is untouched at this point, so its worktree is exactly
 		// HEAD: ship the repository alone and let the guest write the files.
 		PristineClone: true,
+		Preview:       opts.preview.on,
 		// The same author the host commits and pushes under, so a commit the
 		// guest makes — the merge the agent resolves, above all — is already
 		// attributed correctly before the host rebuilds it.
@@ -484,7 +518,10 @@ func (s *Service) resumeNetwork(ctx context.Context, spec jobSpec, cfg *projconf
 		CreateOpts: createOpts,
 		NixpkgsRev: nixpkgs.Shared().Rev,
 		Config:     cfg,
-		OnEvent:    s.makeEventAdapter(ctx, spec.sessionID),
+		// The stored decision, as at the first boot, so the allowlist keeps
+		// the preview rules the guest booted with.
+		Preview: spec.preview.on,
+		OnEvent: s.makeEventAdapter(ctx, spec.sessionID),
 	})
 }
 

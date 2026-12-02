@@ -267,6 +267,10 @@ func (r *interactiveRun) suspend(reason string) {
 	extractBase := r.extractBase
 	r.mu.Unlock()
 
+	// Nothing may route into a VM that is about to stop, and a bring-up in
+	// progress must not run guest commands across the suspend.
+	r.detachPreview()
+
 	start := time.Now()
 	log = log.With("reason", reason)
 	log.Info("suspending interactive session")
@@ -902,6 +906,7 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 	}
 	userDefaults := s.loadUserDefaults(ctx, log)
 	r.cfg, r.rc, r.mode, r.fr = cfg, rc, mode, fr
+	r.previewSites = s.chatPreviewPlanFor(r.spec, cfg, log).sites
 	r.log = log.With("mode", mode.Name)
 	r.prBehavior = s.resolvePRBehavior(ctx, r.spec.proj, fr.cfg, cfg, userDefaults, mode.Name, log)
 	r.costLimits = limits.ResolveInteractive(r.spec.proj, userDefaults, mode.Name)

@@ -170,6 +170,28 @@ func (p *Printer) Print(update *v1.SessionUpdate) {
 		p.printBudget(e.Budget, at)
 	case *v1.SessionUpdate_BootTiming:
 		p.line(p.out, at, "", "[boot] %s", bootTimingSummary(e.BootTiming))
+	case *v1.SessionUpdate_Preview:
+		p.printSessionPreview(e.Preview, at)
+	}
+}
+
+// printSessionPreview renders a change of the preview a chat serves, with its
+// URLs, so they can be opened from the line. A failure goes to stderr.
+func (p *Printer) printSessionPreview(sp *v1.SessionPreview, at time.Time) {
+	urls := make([]string, 0, len(sp.Sites))
+	for _, site := range sp.Sites {
+		urls = append(urls, site.Url)
+	}
+	where := strings.Join(urls, " ")
+	switch sp.State {
+	case v1.SessionPreviewState_SESSION_PREVIEW_STATE_STARTING:
+		p.line(p.out, at, "", "[preview] starting: %s", where)
+	case v1.SessionPreviewState_SESSION_PREVIEW_STATE_READY:
+		p.line(p.out, at, "", "[preview] ready: %s", where)
+	case v1.SessionPreviewState_SESSION_PREVIEW_STATE_FAILED:
+		p.line(p.errOut, at, "", "[preview] failed: %s", sp.Error)
+	case v1.SessionPreviewState_SESSION_PREVIEW_STATE_STOPPED:
+		p.line(p.out, at, "", "[preview] stopped")
 	}
 }
 

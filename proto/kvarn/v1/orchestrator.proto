@@ -87,6 +87,23 @@ message StartJobRequest {
   // no pull request is opened until SubmitSession asks for it. It finishes
   // only through EndSession or CancelJob.
   bool interactive = 11;
+
+  // Whether an interactive session serves a preview of its work from its own
+  // VM. Only for interactive = true. UNSPECIFIED follows the repository's
+  // `preview.interactive.enabled`. ON is refused when previews are not
+  // configured for the project on this host; when the kvarn.yml of the base
+  // commit declares no preview sites, the session fails at its first boot.
+  // The decision is made once, at the first boot, and every resume keeps it.
+  InteractivePreview interactive_preview = 12;
+}
+
+// InteractivePreview overrides the repository's choice of whether a chat
+// serves a preview. A chat that serves one gets the repository's
+// `preview.network` egress, and its agent can use that egress.
+enum InteractivePreview {
+  INTERACTIVE_PREVIEW_UNSPECIFIED = 0;
+  INTERACTIVE_PREVIEW_ON = 1;
+  INTERACTIVE_PREVIEW_OFF = 2;
 }
 
 // AttachmentDelivery says where an attachment goes in a run. A file in the
@@ -413,6 +430,7 @@ message SessionUpdate {
     Checkpoint checkpoint = 29;
     BudgetEvent budget = 30;
     BootTiming boot_timing = 31;
+    SessionPreview preview = 32;
   }
 }
 
@@ -521,6 +539,36 @@ message SessionLifecycle {
   // Why the memory snapshot was not used when the method is CHECKPOINT
   // because the snapshot failed or was missing. Empty otherwise.
   string error = 5;
+}
+
+enum SessionPreviewState {
+  SESSION_PREVIEW_STATE_UNSPECIFIED = 0;
+  // The preview setup, the serve steps and the ready checks run.
+  SESSION_PREVIEW_STATE_STARTING = 1;
+  // The preview serves at its URLs.
+  SESSION_PREVIEW_STATE_READY = 2;
+  // The bring-up did not finish. The session goes on without a preview.
+  SESSION_PREVIEW_STATE_FAILED = 3;
+  // The preview does not serve now: the session has no VM, or it ended.
+  SESSION_PREVIEW_STATE_STOPPED = 4;
+}
+
+// SessionPreview reports a change of the preview an interactive session
+// serves from its own VM. The serve steps run in the worktree the agent
+// edits, so the preview shows the work in progress. The event is durable, so
+// a client that connects later finds the URLs in the history.
+message SessionPreview {
+  SessionPreviewState state = 1;
+  // The addresses of the preview, sorted by site name. They stay the same for
+  // the session's whole life.
+  repeated SessionPreviewSite sites = 2;
+  // Why the bring-up failed, when state is FAILED.
+  string error = 3;
+}
+
+message SessionPreviewSite {
+  string name = 1;
+  string url = 2;
 }
 
 enum BootKind {
@@ -1286,6 +1334,11 @@ message Preview {
   // StateError is why the last capture failed, if it did. A capture never
   // blocks a stop, so a failure is reported here rather than by the stop.
   string state_error = 16;
+  // InteractiveSessionId is the chat that serves this preview from its own
+  // VM, or empty for a preview of a ref. Ref is then the branch the chat
+  // started from. Such a preview starts, stops and ends with its chat, so
+  // StartPreview, StopPreview and ResetPreviewState do not apply to it.
+  string interactive_session_id = 17;
 }
 
 message PreviewSite {
@@ -1347,6 +1400,9 @@ message ListPreviewsResponse {
 message GetPreviewRequest {
   string project = 1;
   string ref = 2;
+  // Read the preview this chat serves instead of a preview of ref. When set,
+  // ref is ignored.
+  string session_id = 3;
 }
 
 message GetPreviewResponse {

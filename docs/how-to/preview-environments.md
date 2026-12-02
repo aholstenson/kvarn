@@ -361,6 +361,60 @@ A server running for hours produces unbounded output, so it is not persisted;
 what makes it to the session event log is the boot, the failures and the process
 exits.
 
+## Preview a chat while it works
+
+A chat (`kvarn chat start`) can serve a preview from its own VM. The serve
+steps run in the worktree that the agent edits, so you can open the app and see
+the agent's changes before you submit them. The chat does not boot a second VM.
+
+Turn it on for every chat of the repository in `kvarn.yml`, or per chat:
+
+```yaml
+preview:
+  interactive:
+    enabled: true
+  sites:
+    web: { port: 3000, session_host: "build-{session}.{domain}" }
+  serve:
+    - { name: Web, run: npm run dev }
+  ready:
+    - { name: Web up, run: "curl -fsS http://localhost:3000/" }
+```
+
+```sh
+kvarn chat start my-project "Add a dark mode toggle" --preview     # ask for one
+kvarn chat start my-project "Fix the README" --no-preview          # refuse one
+```
+
+The chat prints the URLs when the preview is ready:
+
+```
+[preview] starting: https://build-k3x9q0aa.preview.example.com
+[preview] ready: https://build-k3x9q0aa.preview.example.com
+```
+
+`{session}` is a random 8-character label that the chat keeps for its life.
+`session_host` defaults to `{site}-{session}.{domain}`.
+
+Use a serve command that reloads changed files, such as a development server.
+A server that builds once at start shows only the code of that moment.
+
+Things to know:
+
+- **Egress.** The chat VM gets the `preview.network` rules, and so does the
+  agent. Do not turn chat previews on for a repository whose `preview.network`
+  you would not give to the agent.
+- **The agent can see the servers.** The serve steps run as the same user as
+  the agent's commands. The agent can read their output, and it can stop them.
+  It also has `$KVARN_PREVIEW_URL_<SITE>` in its environment.
+- **Failure.** If the preview does not start, the chat continues without it.
+  The chat shows `[preview] failed` with the reason, and
+  `kvarn preview logs my-project --session <session-id>` shows the output.
+- **Suspend and end.** While the chat is suspended, its hostnames show a holding
+  page. When the chat ends or is cancelled, the servers stop and the hostnames
+  are free again.
+- **No state.** `preview.state` is not saved or restored for a chat preview.
+
 ## What stops a preview
 
 - **Idle.** No request for `idle_timeout` (default 30 minutes). The next request

@@ -25,6 +25,8 @@ type StartCmd struct {
 	IdempotencyKey string            `help:"Key that makes this start replayable: resending it returns the session the first request created instead of starting a second one." default:""`
 	Meta           map[string]string `help:"Annotation to record on the session, as key=value (repeatable). Never seen by the agent." placeholder:"KEY=VALUE"`
 	Detach         bool              `help:"Print the session ID and return instead of opening the chat."`
+	Preview        bool              `help:"Serve a preview of the work from the chat's VM. The agent then gets the preview.network egress of kvarn.yml. Without this flag or --no-preview, kvarn.yml's preview.interactive.enabled decides." xor:"preview"`
+	NoPreview      bool              `name:"no-preview" help:"Do not serve a preview, even when kvarn.yml turns chat previews on." xor:"preview"`
 }
 
 func (c *StartCmd) Run() error {
@@ -67,6 +69,12 @@ func (c *StartCmd) run(ctx context.Context, t terminal) error {
 		IdempotencyKey: c.IdempotencyKey,
 		Metadata:       c.Meta,
 		Interactive:    true,
+	}
+	switch {
+	case c.Preview:
+		req.InteractivePreview = v1.InteractivePreview_INTERACTIVE_PREVIEW_ON
+	case c.NoPreview:
+		req.InteractivePreview = v1.InteractivePreview_INTERACTIVE_PREVIEW_OFF
 	}
 	switch {
 	case c.PRRef != "" && c.Branch != "":

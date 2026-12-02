@@ -152,6 +152,7 @@ func (s *Service) startContinuation(
 		Metadata:        p.metadata,
 		Attachments:     p.attachments,
 		Interactive:     p.interactive,
+		PreviewRequest:  p.preview,
 	})
 	// continuationMu serializes this against another request in the same process, so
 	// a conflict here means a second orchestrator sharing the store claimed the

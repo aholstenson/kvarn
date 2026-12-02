@@ -25,6 +25,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/config/limits"
 	"github.com/aholstenson/kvarn/internal/observability/reqid"
 	"github.com/aholstenson/kvarn/internal/orchestrator/scheduler"
+	"github.com/aholstenson/kvarn/internal/preview"
 	projconfig "github.com/aholstenson/kvarn/internal/project"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
@@ -184,6 +185,14 @@ type interactiveRun struct {
 	// or capacity pressure asked for waits in the mailbox, so the policy does
 	// not ask twice.
 	suspendPending bool
+	// previewSites are the addresses of the chat's preview, or nil when the
+	// chat serves none. Set once with the config.
+	previewSites []projconfig.ResolvedSite
+	// previewCancel stops the preview bring-up in progress, and previewDone
+	// is closed when it has returned. Both nil when none runs.
+	previewCancel context.CancelFunc
+	previewDone   chan struct{}
+
 	// held are the commands that need a VM while the session is suspended
 	// and the host drains. They wait, in order, until the drain ends. A
 	// process that stops first loses them from memory, but a message is in
@@ -404,6 +413,8 @@ func (r *interactiveRun) start() bool {
 	r.prBehavior = prep.prBehavior
 	r.rc = prep.rc
 	r.branch = prep.branch
+	r.spec.preview = prep.preview.chatPreviewDecision
+	r.previewSites = prep.preview.sites
 	r.baseCommit = base
 	r.checkpoint = base
 	r.extractBase = base
@@ -425,6 +436,7 @@ func (r *interactiveRun) start() bool {
 	r.queue[0].files = prep.promptAttachments
 	r.started = true
 	r.mu.Unlock()
+	r.startPreview(prep.sandbox)
 	return true
 }
 
@@ -1262,6 +1274,14 @@ func (r *interactiveRun) teardown() {
 		}
 		cancel()
 	}
+	// The serve steps stop while the VM still runs. A chat that only stops
+	// with this process keeps its preview record, so its hostnames still
+	// show the holding page.
+	if errors.Is(cause, errSessionEnded) || errors.Is(cause, errJobCancelled) {
+		r.endPreview()
+	} else {
+		r.detachPreview()
+	}
 	r.detach()
 
 	modeName := ""
@@ -1327,6 +1347,9 @@ func (s *Service) removeInteractiveWork(ctx context.Context, sessionID, clonePat
 	if clonePath != "" {
 		_ = os.RemoveAll(clonePath)
 	}
+	// The chat's preview record goes with its work, which frees its
+	// hostnames. A live run has stopped the serve steps already.
+	s.previews.removeSession(ctx, preview.SessionPreviewID(sessionID))
 	// The clone always lives here, so it goes even when the record that names
 	// it was never written.
 	_ = os.RemoveAll(s.deliveries.interactiveDir(sessionID))

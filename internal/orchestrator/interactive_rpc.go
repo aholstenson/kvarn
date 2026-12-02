@@ -455,8 +455,38 @@ func interactiveEventToUpdate(e session.Event) *v1.SessionUpdate {
 		}
 	case session.BudgetEvent:
 		return budgetEventToUpdate(e)
+	case session.PreviewEvent:
+		sites := make([]*v1.SessionPreviewSite, 0, len(e.Sites))
+		for _, site := range e.Sites {
+			sites = append(sites, &v1.SessionPreviewSite{Name: site.Name, Url: site.URL})
+		}
+		return &v1.SessionUpdate{
+			SessionId: e.SessionID,
+			Event: &v1.SessionUpdate_Preview{
+				Preview: &v1.SessionPreview{
+					State: sessionPreviewStateToProto(e.State),
+					Sites: sites,
+					Error: e.Error,
+				},
+			},
+		}
 	default:
 		return nil
+	}
+}
+
+func sessionPreviewStateToProto(s session.PreviewEventState) v1.SessionPreviewState {
+	switch s {
+	case session.PreviewStarting:
+		return v1.SessionPreviewState_SESSION_PREVIEW_STATE_STARTING
+	case session.PreviewReady:
+		return v1.SessionPreviewState_SESSION_PREVIEW_STATE_READY
+	case session.PreviewFailed:
+		return v1.SessionPreviewState_SESSION_PREVIEW_STATE_FAILED
+	case session.PreviewStopped:
+		return v1.SessionPreviewState_SESSION_PREVIEW_STATE_STOPPED
+	default:
+		return v1.SessionPreviewState_SESSION_PREVIEW_STATE_UNSPECIFIED
 	}
 }
 

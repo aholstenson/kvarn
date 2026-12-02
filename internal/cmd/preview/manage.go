@@ -158,7 +158,7 @@ func (c *ListCmd) Run() error {
 	for _, p := range previews {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			p.Project,
-			p.Ref,
+			previewSubject(p),
 			p.State,
 			dash(p.Url),
 			formatAge(p.StartedAt),
@@ -167,6 +167,15 @@ func (c *ListCmd) Run() error {
 		)
 	}
 	return w.Flush()
+}
+
+// previewSubject is what a listing names a preview by: its ref, or for the
+// preview a chat serves, the chat's session.
+func previewSubject(p *v1.Preview) string {
+	if id := p.GetInteractiveSessionId(); id != "" {
+		return "chat " + id
+	}
+	return p.Ref
 }
 
 // formatSavedState renders what a preview is holding: its size and how long ago
@@ -187,7 +196,8 @@ type LogsCmd struct {
 	connectFlags
 
 	Project string `arg:"" help:"Project the branch belongs to."`
-	Ref     string `arg:"" help:"Branch whose preview to read."`
+	Ref     string `arg:"" optional:"" help:"Branch whose preview to read. Leave out with --session."`
+	Session string `help:"Read the preview this chat session serves instead of the preview of a branch." placeholder:"ID"`
 
 	JSON bool `help:"Emit JSON instead of raw output." name:"json"`
 }
@@ -196,9 +206,21 @@ func (c *LogsCmd) Run() error {
 	ctx := context.Background()
 	oc := c.client()
 
+	switch {
+	case c.Ref == "" && c.Session == "":
+		return fmt.Errorf("name a branch, or a chat session with --session")
+	case c.Ref != "" && c.Session != "":
+		return fmt.Errorf("a branch and --session are alternatives: a chat's preview has no branch of its own")
+	}
+	subject := c.Ref
+	if c.Session != "" {
+		subject = "chat " + c.Session
+	}
+
 	resp, err := oc.GetPreview(ctx, &v1.GetPreviewRequest{
-		Project: c.Project,
-		Ref:     c.Ref,
+		Project:   c.Project,
+		Ref:       c.Ref,
+		SessionId: c.Session,
 	})
 	if err != nil {
 		return fmt.Errorf("get preview: %w", err)
@@ -213,7 +235,7 @@ func (c *LogsCmd) Run() error {
 	logs := resp.Logs
 	if strings.TrimSpace(logs) == "" {
 		fmt.Fprintf(os.Stderr, "No output retained for the preview of %s (state: %s).\n",
-			c.Ref, resp.Preview.GetState())
+			subject, resp.Preview.GetState())
 		return nil
 	}
 	fmt.Fprintln(os.Stdout, strings.TrimRight(logs, "\n"))

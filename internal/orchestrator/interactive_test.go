@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +31,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/config/project"
 	"github.com/aholstenson/kvarn/internal/forge"
 	"github.com/aholstenson/kvarn/internal/orchestrator"
+	"github.com/aholstenson/kvarn/internal/preview"
 	"github.com/aholstenson/kvarn/internal/runner"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
@@ -242,6 +245,14 @@ var _ = Describe("Interactive sessions", func() {
 		sandboxes  []*closeTrackingSandbox
 		sandboxMu  sync.Mutex
 		policy     orchestrator.DispatchPolicy
+		// previewStore and previewPolicy turn previews on for the service.
+		previewStore  preview.Store
+		previewPolicy orchestrator.PreviewPolicy
+		// previewVMs makes the factory hand out VMs that can serve preview
+		// traffic, and bootOpts records what each boot asked for.
+		previewVMs       bool
+		bootOpts         []sandbox.Opts
+		previewSandboxes []*previewChatSandbox
 	)
 
 	BeforeEach(func() {
@@ -250,6 +261,11 @@ var _ = Describe("Interactive sessions", func() {
 		sandboxes = nil
 		kvarnYML = "version: 1\n"
 		policy = orchestrator.DispatchPolicy{}
+		previewStore = nil
+		previewPolicy = orchestrator.PreviewPolicy{}
+		previewVMs = false
+		bootOpts = nil
+		previewSandboxes = nil
 
 		var err error
 		tmpDir, err = os.MkdirTemp("", "interactive-test-*")
@@ -292,7 +308,15 @@ var _ = Describe("Interactive sessions", func() {
 			sb := &closeTrackingSandbox{testSandbox: newTestSandbox(proxy, resp.SessionId, wsDir)}
 			sandboxMu.Lock()
 			sandboxes = append(sandboxes, sb)
+			bootOpts = append(bootOpts, opts)
 			sandboxMu.Unlock()
+			if previewVMs {
+				psb := &previewChatSandbox{closeTrackingSandbox: sb, procs: &recordingProcesses{closed: &sb.closed}}
+				sandboxMu.Lock()
+				previewSandboxes = append(previewSandboxes, psb)
+				sandboxMu.Unlock()
+				return psb, nil
+			}
 			return sb, nil
 		}
 
@@ -315,6 +339,8 @@ var _ = Describe("Interactive sessions", func() {
 			Agent:          chat,
 			SandboxFactory: factory,
 			Dispatch:       policy,
+			PreviewStore:   previewStore,
+			PreviewPolicy:  previewPolicy,
 		})
 		DeferCleanup(func() {
 			c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -798,6 +824,192 @@ var _ = Describe("Interactive sessions", func() {
 		})
 	})
 
+	Describe("previews", func() {
+		const previewYML = `version: 1
+preview:
+  interactive:
+    enabled: true
+  sites:
+    web:
+      port: 3000
+      session_host: "build-{session}.{domain}"
+  serve:
+    - name: web
+      run: npm start
+  ready:
+    - name: up
+      run: "true"
+`
+		BeforeEach(func() {
+			previewStore = preview.NewMemStore()
+			previewPolicy = orchestrator.PreviewPolicy{Domain: "preview.example.com"}
+			kvarnYML = previewYML
+		})
+
+		startWith := func(choice v1.InteractivePreview) (string, error) {
+			resp, err := svc.StartJob(ctx, &v1.StartJobRequest{
+				Project: "test-project", Prompt: "add a greeting", Interactive: true,
+				InteractivePreview: choice,
+			})
+			if err != nil {
+				return "", err
+			}
+			return resp.SessionId, nil
+		}
+		previewEvents := func(id string) func() []session.PreviewEventState {
+			return func() []session.PreviewEventState {
+				var out []session.PreviewEventState
+				for _, e := range events(id) {
+					if pe, ok := e.(session.PreviewEvent); ok {
+						out = append(out, pe.State)
+					}
+				}
+				return out
+			}
+		}
+		lastPreviewVM := func() *previewChatSandbox {
+			sandboxMu.Lock()
+			defer sandboxMu.Unlock()
+			Expect(previewSandboxes).NotTo(BeEmpty())
+			return previewSandboxes[len(previewSandboxes)-1]
+		}
+		lastBoot := func() sandbox.Opts {
+			sandboxMu.Lock()
+			defer sandboxMu.Unlock()
+			Expect(bootOpts).NotTo(BeEmpty())
+			return bootOpts[len(bootOpts)-1]
+		}
+
+		It("serves a preview from the chat's VM when kvarn.yml turns it on", func() {
+			previewVMs = true
+			boot()
+			id := startIdle()
+
+			Expect(lastBoot().Preview).To(BeTrue())
+			sess := sessionOf(id)
+			Expect(sess.PreviewDecision).To(Equal(session.PreviewOn))
+			Expect(sess.PreviewLabel).To(MatchRegexp(`^[a-z0-9]{8}$`))
+
+			host := "build-" + sess.PreviewLabel + ".preview.example.com"
+			Eventually(func() preview.State {
+				p, err := previewStore.FindByHost(ctx, host)
+				if err != nil {
+					return ""
+				}
+				return p.State
+			}, "10s").Should(Equal(preview.StateRunning))
+			p, err := previewStore.FindByHost(ctx, host)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(p.InteractiveSessionID).To(Equal(id))
+			Eventually(previewEvents(id), "10s").Should(Equal(
+				[]session.PreviewEventState{session.PreviewStarting, session.PreviewReady}))
+
+			var ready session.PreviewEvent
+			for _, e := range events(id) {
+				if pe, ok := e.(session.PreviewEvent); ok && pe.State == session.PreviewReady {
+					ready = pe
+				}
+			}
+			Expect(ready.Sites).To(ConsistOf(session.PreviewSite{Name: "web", URL: "https://" + host}))
+
+			_, err = svc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(id, session.StateCompleted)
+			_, err = previewStore.FindByHost(ctx, host)
+			Expect(err).To(MatchError(preview.ErrNotFound))
+			Expect(previewEvents(id)()).To(HaveExactElements(
+				session.PreviewStarting, session.PreviewReady, session.PreviewStopped))
+		})
+
+		It("stops the serve steps before the chat's VM closes", func() {
+			previewVMs = true
+			boot()
+			id := startIdle()
+			Eventually(previewEvents(id), "10s").Should(ContainElement(session.PreviewReady))
+			vm := lastPreviewVM()
+			Expect(vm.procs.started()).To(HaveLen(1))
+
+			_, err := svc.CancelJob(ctx, &v1.CancelJobRequest{SessionId: id})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(id, session.StateCancelled)
+			Expect(vm.procs.stopped()).To(Equal(vm.procs.started()))
+			Expect(vm.procs.stoppedBeforeClose()).To(BeTrue())
+		})
+
+		It("keeps the chat going when the preview cannot start", func() {
+			boot()
+			id := startIdle()
+
+			Expect(lastBoot().Preview).To(BeTrue())
+			Eventually(previewEvents(id), "10s").Should(Equal(
+				[]session.PreviewEventState{session.PreviewStarting, session.PreviewFailed}))
+			p, err := previewStore.Get(ctx, preview.SessionPreviewID(id))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(p.State).To(Equal(preview.StateFailed))
+
+			send(id, "go on", "k1")
+			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+		})
+
+		It("does not serve one when the chat asks for none", func() {
+			boot()
+			id, err := startWith(v1.InteractivePreview_INTERACTIVE_PREVIEW_OFF)
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(id, session.StateAwaitingInput)
+
+			Expect(lastBoot().Preview).To(BeFalse())
+			Expect(sessionOf(id).PreviewDecision).To(Equal(session.PreviewOff))
+			Expect(previewEvents(id)()).To(BeEmpty())
+			_, err = previewStore.Get(ctx, preview.SessionPreviewID(id))
+			Expect(err).To(MatchError(preview.ErrNotFound))
+		})
+
+		It("does not serve one by default when kvarn.yml leaves chat previews off", func() {
+			kvarnYML = strings.Replace(previewYML, "enabled: true", "enabled: false", 1)
+			boot()
+			id := startIdle()
+
+			Expect(lastBoot().Preview).To(BeFalse())
+			Expect(sessionOf(id).PreviewDecision).To(Equal(session.PreviewOff))
+		})
+
+		It("serves one on request when kvarn.yml leaves the default off", func() {
+			kvarnYML = strings.Replace(previewYML, "enabled: true", "enabled: false", 1)
+			boot()
+			id, err := startWith(v1.InteractivePreview_INTERACTIVE_PREVIEW_ON)
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(id, session.StateAwaitingInput)
+
+			Expect(lastBoot().Preview).To(BeTrue())
+			Expect(sessionOf(id).PreviewDecision).To(Equal(session.PreviewOn))
+		})
+
+		It("refuses a request for a preview on a host without a preview domain", func() {
+			previewStore, previewPolicy = nil, orchestrator.PreviewPolicy{}
+			boot()
+			_, err := startWith(v1.InteractivePreview_INTERACTIVE_PREVIEW_ON)
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+		})
+
+		It("refuses a preview request for a session that is not a chat", func() {
+			boot()
+			_, err := svc.StartJob(ctx, &v1.StartJobRequest{
+				Project: "test-project", Prompt: "p",
+				InteractivePreview: v1.InteractivePreview_INTERACTIVE_PREVIEW_ON,
+			})
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
+		})
+
+		It("fails a chat that asks for a preview its kvarn.yml does not declare", func() {
+			kvarnYML = "version: 1\n"
+			boot()
+			id, err := startWith(v1.InteractivePreview_INTERACTIVE_PREVIEW_ON)
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(id, session.StateFailed)
+			Expect(sessionOf(id).Error).To(ContainSubstring("declares no preview sites"))
+		})
+	})
+
 	Describe("closing", func() {
 		It("ends a session and removes its work", func() {
 			boot()
@@ -869,3 +1081,67 @@ var _ = Describe("Interactive sessions", func() {
 		})
 	})
 })
+
+// previewChatSandbox is a chat VM that can serve preview traffic. Its serve
+// steps never run: the process supervisor only records them.
+type previewChatSandbox struct {
+	*closeTrackingSandbox
+	procs *recordingProcesses
+}
+
+func (s *previewChatSandbox) DialGuest(context.Context, uint16) (net.Conn, error) {
+	return nil, errors.New("no guest network in this spec")
+}
+func (s *previewChatSandbox) CanDialGuest() bool               { return true }
+func (s *previewChatSandbox) Processes() sandbox.ProcessRunner { return s.procs }
+func (s *previewChatSandbox) BareRunner() sandbox.RunnerProxy  { return nil }
+
+// recordingProcesses records the processes started and stopped, and whether
+// each stop came while the VM was still open.
+type recordingProcesses struct {
+	closed *atomic.Bool
+
+	mu          sync.Mutex
+	starts      []string
+	stops       []string
+	stopsClosed bool
+}
+
+func (p *recordingProcesses) StartProcess(_ context.Context, req *v1.StartProcessRequest, _ sandbox.OutputCallback, _ sandbox.ProcessExitCallback) (*v1.StartProcessResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.starts = append(p.starts, req.ProcessId)
+	return &v1.StartProcessResponse{}, nil
+}
+
+func (p *recordingProcesses) StopProcess(_ context.Context, req *v1.StopProcessRequest) (*v1.StopProcessResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stops = append(p.stops, req.ProcessId)
+	if p.closed.Load() {
+		p.stopsClosed = true
+	}
+	return &v1.StopProcessResponse{}, nil
+}
+
+func (p *recordingProcesses) ListProcesses(context.Context, *v1.ListProcessesRequest) (*v1.ListProcessesResponse, error) {
+	return &v1.ListProcessesResponse{}, nil
+}
+
+func (p *recordingProcesses) started() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.starts...)
+}
+
+func (p *recordingProcesses) stopped() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.stops...)
+}
+
+func (p *recordingProcesses) stoppedBeforeClose() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.stops) > 0 && !p.stopsClosed
+}

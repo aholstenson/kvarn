@@ -219,7 +219,7 @@ script. Every subcommand takes `--addr` and `--api-key`.
 
 | Subcommand | Purpose |
 | --- | --- |
-| `start <project> [<prompt>]` | Start an interactive session and open its chat. `--file` reads the first message from a file, `--attach` sends files with it, `--detach` prints the session ID and returns. Without a prompt the command asks for one. Also `--branch`, `--pr-ref`, `--mode`, `--idempotency-key`, `--meta`. |
+| `start <project> [<prompt>]` | Start an interactive session and open its chat. `--file` reads the first message from a file, `--attach` sends files with it, `--detach` prints the session ID and returns. Without a prompt the command asks for one. `--preview` or `--no-preview` decides whether the chat serves a [preview](../how-to/preview-environments.md#preview-a-chat-while-it-works) of its work; without either, `preview.interactive.enabled` in `kvarn.yml` decides. Also `--branch`, `--pr-ref`, `--mode`, `--idempotency-key`, `--meta`. |
 | `attach <session-id>` | Open the chat of a session that exists. `--from` shows only the events after a sequence. A suspended session is resumed when the chat opens; `--no-resume` prevents that. |
 | `send <session-id> [<text>]` | Send one message. `--file` reads it from a file, `--attach` sends files with it, `--json` prints the response. |
 | `interrupt`, `submit`, `suspend`, `resume`, `end <session-id>` | Act on the session. `end` takes `--reason`. |
@@ -379,8 +379,8 @@ long-lived VM pinned to a branch, reachable at a stable hostname.
 | --- | --- |
 | `up <project> <ref>` | Register a preview of a branch and boot it. Prints each boot phase to stderr and the URLs to stdout. `--no-wait` returns as soon as the boot starts. `--pr <n>` gives the pull request that a repository whose site hostnames use `{pr}` needs. `--fresh` discards the preview's saved state first, so it comes up empty. |
 | `down <project> <ref>` | Stop the VM, saving whatever state the repository declared and keeping the record and hostname so the next request boots it again. `--no-state` skips the save. `--remove` forgets the preview entirely, releases its hostnames and drops its saved state. |
-| `ls` | Preview environments with their state, URL, how long since each booted and was last requested, and how much saved state each holds. `--project`. |
-| `logs <project> <ref>` | The retained tail of what the preview's services printed. |
+| `ls` | Preview environments with their state, URL, how long since each booted and was last requested, and how much saved state each holds. The preview of a chat shows `chat <session-id>` in place of the ref. `--project`. |
+| `logs <project> <ref>` | The retained tail of what the preview's services printed. `logs <project> --session <session-id>` reads the preview of a chat, with the output of its setup steps. |
 | `reset <project> <ref>` | Drop a preview's saved state without touching the preview. It has to be stopped first, or the next stop would write over what this deleted. |
 | `prune` | Drop saved preview state nothing has come back to, the sweep the orchestrator runs periodically. `--older-than 720h` overrides the configured retention. |
 
@@ -392,6 +392,9 @@ stdout, so `open "$(kvarn preview up proj my-branch)"` works.
 Previews are only available when the host has a
 [`[preview]` section](orchestrator-toml.md#preview); without one every
 subcommand reports the feature as unimplemented.
+
+The preview of a chat belongs to the chat: `up`, `down` and `reset` name a
+branch, so they cannot reach it. End the chat to stop it.
 
 ## `kvarn local`
 

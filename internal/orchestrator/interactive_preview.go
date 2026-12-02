@@ -1,0 +1,439 @@
+package orchestrator
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/config/project"
+	"github.com/aholstenson/kvarn/internal/preview"
+	projconfig "github.com/aholstenson/kvarn/internal/project"
+	"github.com/aholstenson/kvarn/internal/session"
+)
+
+// A chat can serve a preview of its work in progress from its own VM. The
+// serve steps run in the worktree the agent edits, so the preview follows the
+// agent's changes without a new VM. The preview manager routes to it but does
+// not own the VM (see previewsession.go); this file is the chat's half.
+//
+// Whether a chat serves a preview is decided once, at its first boot, from
+// the request and the kvarn.yml of the base commit, and stored on the
+// session. A preview widens the VM's egress by `preview.network`, so a resume
+// uses the stored decision and never one read from a kvarn.yml the agent may
+// have changed.
+
+// sessionLabelLen is the length of a chat's preview label. 36^8 labels make a
+// collision with another chat's preview unlikely, and a collision is found
+// when the record claims its hostnames, so it only costs another label.
+const sessionLabelLen = 8
+
+// sessionLabelAttempts is how many labels a chat tries before it gives up on
+// free hostnames.
+const sessionLabelAttempts = 5
+
+// sessionLabelAlphabet is what a label is made of: characters valid in any
+// part of a DNS label.
+const sessionLabelAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+// chatPreviewDecision is whether a chat serves a preview, as stored on its
+// session.
+type chatPreviewDecision struct {
+	on bool
+	// label is what `{session}` expands to in the chat's hostnames.
+	label string
+}
+
+// chatPreviewPlan is a chat's preview decision with its hostnames resolved
+// for one boot.
+type chatPreviewPlan struct {
+	chatPreviewDecision
+	// sites are the chat's preview addresses. Nil when the preview is off, or
+	// when the hostnames could not be resolved for this boot.
+	sites []projconfig.ResolvedSite
+}
+
+// previewChoiceFromProto maps the request's tri-state onto the session's.
+func previewChoiceFromProto(p v1.InteractivePreview) session.PreviewChoice {
+	switch p {
+	case v1.InteractivePreview_INTERACTIVE_PREVIEW_ON:
+		return session.PreviewOn
+	case v1.InteractivePreview_INTERACTIVE_PREVIEW_OFF:
+		return session.PreviewOff
+	default:
+		return session.PreviewDefault
+	}
+}
+
+// checkPreviewRequest refuses a request for a chat preview that this host
+// cannot serve. What kvarn.yml says is checked at the first boot, because the
+// repository is not cloned yet.
+func (s *Service) checkPreviewRequest(proj *project.Project, choice session.PreviewChoice) error {
+	if choice != session.PreviewOn {
+		return nil
+	}
+	if !s.previews.enabled() {
+		return connect.NewError(connect.CodeFailedPrecondition,
+			"interactive_preview is on, but "+ErrPreviewsDisabled.Error())
+	}
+	if _, err := s.previewDomain(proj); err != nil {
+		return connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Sprintf("interactive_preview is on, but %v", err))
+	}
+	return nil
+}
+
+// wantChatPreview applies the request to what the base commit's kvarn.yml
+// and the operator allow. An explicit ON that cannot be served fails the
+// boot; a repository default that cannot be served is only logged.
+func (s *Service) wantChatPreview(spec jobSpec, request session.PreviewChoice, cfg *projconfig.Config, log *slog.Logger) (bool, error) {
+	declared := cfg != nil && cfg.Preview.Enabled()
+	switch request {
+	case session.PreviewOff:
+		return false, nil
+	case session.PreviewOn:
+		if !s.previews.enabled() {
+			return false, fmt.Errorf("interactive_preview is on, but %w", ErrPreviewsDisabled)
+		}
+		if _, err := s.previewDomain(spec.proj); err != nil {
+			return false, fmt.Errorf("interactive_preview is on, but %w", err)
+		}
+		if !declared {
+			return false, errors.New("interactive_preview is on, but the kvarn.yml of the base commit declares no preview sites: " +
+				"add a `preview:` block with at least one site")
+		}
+		return true, nil
+	default:
+		if !declared || !cfg.Preview.Interactive.Enabled {
+			return false, nil
+		}
+		if !s.previews.enabled() {
+			log.Info("kvarn.yml turns chat previews on, but previews are not configured on this host")
+			return false, nil
+		}
+		if _, err := s.previewDomain(spec.proj); err != nil {
+			log.Info("kvarn.yml turns chat previews on, but the project cannot have previews", "reason", err)
+			return false, nil
+		}
+		return true, nil
+	}
+}
+
+// decideChatPreview makes the chat's preview decision at its first boot and
+// stores it, or returns the decision a boot already stored. A chat that
+// serves a preview gets a label and a preview record that claims its
+// hostnames, both before its VM boots.
+func (s *Service) decideChatPreview(ctx context.Context, spec jobSpec, cfg *projconfig.Config, branch string, log *slog.Logger) (chatPreviewPlan, error) {
+	sess, err := s.sessionMgr.Get(ctx, spec.sessionID)
+	if err != nil {
+		return chatPreviewPlan{}, fmt.Errorf("read the session: %w", err)
+	}
+	switch sess.PreviewDecision {
+	case session.PreviewOff:
+		return chatPreviewPlan{}, nil
+	case session.PreviewOn:
+		plan := chatPreviewPlan{chatPreviewDecision: chatPreviewDecision{on: true, label: sess.PreviewLabel}}
+		sites, err := s.chatPreviewSites(spec.proj, cfg, sess.PreviewLabel)
+		if err == nil {
+			err = s.previews.registerSession(ctx, chatPreviewRecord(spec, branch, sites))
+		}
+		if err != nil {
+			log.Warn("the chat's preview cannot serve on this boot", "error", err)
+			return plan, nil
+		}
+		plan.sites = sites
+		return plan, nil
+	}
+
+	want, err := s.wantChatPreview(spec, sess.PreviewRequest, cfg, log)
+	if err != nil {
+		return chatPreviewPlan{}, err
+	}
+	if !want {
+		if err := s.sessionMgr.DecidePreview(ctx, spec.sessionID, session.PreviewOff, ""); err != nil {
+			return chatPreviewPlan{}, fmt.Errorf("store the preview decision: %w", err)
+		}
+		return chatPreviewPlan{}, nil
+	}
+
+	// Only an explicit request fails the chat. A repository default whose
+	// names cannot be made leaves the chat without a preview, and says why.
+	refuse := func(err error) (chatPreviewPlan, error) {
+		if sess.PreviewRequest == session.PreviewOn {
+			return chatPreviewPlan{}, err
+		}
+		log.Warn("the chat cannot serve a preview", "error", err)
+		s.sessionMgr.EmitEvent(ctx, spec.sessionID, session.PreviewEvent{
+			SessionID: spec.sessionID, State: session.PreviewFailed, Error: err.Error(),
+		})
+		if derr := s.sessionMgr.DecidePreview(ctx, spec.sessionID, session.PreviewOff, ""); derr != nil {
+			return chatPreviewPlan{}, fmt.Errorf("store the preview decision: %w", derr)
+		}
+		return chatPreviewPlan{}, nil
+	}
+
+	for range sessionLabelAttempts {
+		label := newSessionLabel()
+		sites, err := s.chatPreviewSites(spec.proj, cfg, label)
+		if err != nil {
+			return refuse(err)
+		}
+		err = s.previews.registerSession(ctx, chatPreviewRecord(spec, branch, sites))
+		if errors.Is(err, preview.ErrHostTaken) {
+			continue
+		}
+		if err != nil {
+			return refuse(fmt.Errorf("claim the preview hostnames: %w", err))
+		}
+		if err := s.sessionMgr.DecidePreview(ctx, spec.sessionID, session.PreviewOn, label); err != nil {
+			s.previews.removeSession(ctx, preview.SessionPreviewID(spec.sessionID))
+			return chatPreviewPlan{}, fmt.Errorf("store the preview decision: %w", err)
+		}
+		log.Info("the chat serves a preview", "label", label)
+		return chatPreviewPlan{
+			chatPreviewDecision: chatPreviewDecision{on: true, label: label},
+			sites:               sites,
+		}, nil
+	}
+	return refuse(errors.New("could not find preview hostnames that no other preview holds"))
+}
+
+// chatPreviewPlanFor resolves a decision a first boot stored, for a boot that
+// resumes the chat. A failure leaves the preview on, because the decision is
+// what sets the VM's egress, but without addresses.
+func (s *Service) chatPreviewPlanFor(spec jobSpec, cfg *projconfig.Config, log *slog.Logger) chatPreviewPlan {
+	plan := chatPreviewPlan{chatPreviewDecision: spec.preview}
+	if !plan.on {
+		return plan
+	}
+	sites, err := s.chatPreviewSites(spec.proj, cfg, plan.label)
+	if err != nil {
+		log.Warn("the chat's preview cannot serve on this boot", "error", err)
+		return plan
+	}
+	plan.sites = sites
+	return plan
+}
+
+// chatPreviewSites resolves a chat's preview hostnames.
+func (s *Service) chatPreviewSites(proj *project.Project, cfg *projconfig.Config, label string) ([]projconfig.ResolvedSite, error) {
+	if cfg == nil || !cfg.Preview.Enabled() {
+		return nil, errors.New("the kvarn.yml of the base commit declares no preview sites")
+	}
+	domain, err := s.previewDomain(proj)
+	if err != nil {
+		return nil, err
+	}
+	return cfg.Preview.ResolveSession(projconfig.HostVars{Session: label}, domain)
+}
+
+// chatPreviewRecord is the preview record of a chat that does not serve yet.
+func chatPreviewRecord(spec jobSpec, branch string, sites []projconfig.ResolvedSite) *preview.Preview {
+	return &preview.Preview{
+		ID:                   preview.SessionPreviewID(spec.sessionID),
+		Project:              spec.proj.Name,
+		Ref:                  branch,
+		InteractiveSessionID: spec.sessionID,
+		State:                preview.StateStopped,
+		Sites:                toPreviewSites(sites),
+	}
+}
+
+// toPreviewSites converts resolved sites into the record's form.
+func toPreviewSites(sites []projconfig.ResolvedSite) []preview.Site {
+	out := make([]preview.Site, 0, len(sites))
+	for _, site := range sites {
+		out = append(out, preview.Site{Name: site.Name, Host: site.Host, Port: site.Port})
+	}
+	return out
+}
+
+// providerName names the VM provider for a message.
+func (s *Service) providerName() string {
+	if s.provider == nil {
+		return "configured"
+	}
+	return s.provider.Name()
+}
+
+// newSessionLabel returns a random label for a chat's preview hostnames.
+func newSessionLabel() string {
+	b := make([]byte, sessionLabelLen)
+	_, _ = rand.Read(b)
+	for i := range b {
+		b[i] = sessionLabelAlphabet[int(b[i])%len(sessionLabelAlphabet)]
+	}
+	return string(b)
+}
+
+// previewID is the ID of the chat's preview record.
+func (r *interactiveRun) previewID() string { return preview.SessionPreviewID(r.id) }
+
+// servesPreview reports whether the chat has a preview to bring up.
+func (r *interactiveRun) servesPreview() bool {
+	return r.spec.preview.on && len(r.previewSites) > 0
+}
+
+// startPreview brings the chat's preview up on sb in the background: the
+// export of the site URLs, the preview setup steps, the serve steps and the
+// ready checks. It does not hold up the first turn, and a failure is reported
+// as a PreviewEvent while the chat goes on.
+//
+// A boot calls it after attach. A resume that boots a new VM calls it the
+// same way; a resume from a memory snapshot finds the serve steps still
+// running in the guest.
+func (r *interactiveRun) startPreview(sb Sandbox) {
+	if !r.servesPreview() {
+		return
+	}
+	r.stopPreviewBringUp()
+	ctx, cancel := context.WithCancel(r.ctx)
+	done := make(chan struct{})
+	r.mu.Lock()
+	r.previewCancel, r.previewDone = cancel, done
+	r.mu.Unlock()
+	go func() {
+		defer close(done)
+		r.bringUpPreview(ctx, sb)
+	}()
+}
+
+// stopPreviewBringUp stops a bring-up in progress and waits until it has
+// returned, so nothing runs in the guest for the preview after this.
+func (r *interactiveRun) stopPreviewBringUp() {
+	r.mu.Lock()
+	cancel, done := r.previewCancel, r.previewDone
+	r.previewCancel, r.previewDone = nil, nil
+	r.mu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	<-done
+}
+
+// bringUpPreview is the work of startPreview. It runs in a shell of its own,
+// apart from the agent's shell, so the preview's ready checks never change
+// the agent's working directory or wait behind its commands. The serve steps
+// run as the guest's unprivileged user through the VM's process supervisor,
+// the same way a ref preview runs them.
+func (r *interactiveRun) bringUpPreview(ctx context.Context, sb Sandbox) {
+	s, mgr, id := r.s, r.s.previews, r.previewID()
+	logs := mgr.logBuffer(id)
+	logs.Reset()
+
+	r.emitPreview(session.PreviewStarting, "")
+	mgr.markSession(r.termCtx, id, preview.StateBooting, "")
+
+	fail := func(err error) {
+		if ctx.Err() != nil {
+			// The chat's VM is going away; whoever stopped the bring-up
+			// records what happens to the preview.
+			return
+		}
+		r.log.Warn("the chat's preview did not start", "error", err)
+		logs.Append(fmt.Sprintf("==> the preview did not start: %v\n", err))
+		mgr.markSession(r.termCtx, id, preview.StateFailed, err.Error())
+		r.emitPreview(session.PreviewFailed, err.Error())
+	}
+
+	if !mgr.enabled() {
+		fail(ErrPreviewsDisabled)
+		return
+	}
+	vm, ok := sb.(borrowedVM)
+	if !ok || !vm.CanDialGuest() {
+		fail(fmt.Errorf("the %s VM provider cannot serve preview traffic: %w", s.providerName(), errors.ErrUnsupported))
+		return
+	}
+	shell, err := vm.GetRunner().CreateSession(ctx, &v1.CreateSessionRequest{WorkingDir: sb.GetWorkingDir()})
+	if err != nil {
+		fail(fmt.Errorf("open the preview's shell: %w", err))
+		return
+	}
+	bs := &borrowedSandbox{vm: vm, shellSessionID: shell.SessionId}
+	instance := &previewInstance{
+		sandbox:   bs,
+		sites:     toPreviewSites(r.previewSites),
+		cfg:       r.cfg,
+		borrowed:  true,
+		previewID: id,
+	}
+
+	onPhase := func(msg string) { r.log.Debug("chat preview", "phase", msg) }
+	err = func() error {
+		// $KVARN_PREVIEW_STATE_DIR must name a directory that exists. A chat
+		// keeps nothing in it between VMs.
+		if proxy := vm.BareRunner(); proxy != nil {
+			if err := preview.PrepareStateDir(ctx, proxy); err != nil {
+				return err
+			}
+		}
+		if err := s.runPreviewSetup(ctx, bs, r.cfg, r.previewSites, logs, onPhase); err != nil {
+			return err
+		}
+		if err := s.startPreviewServices(ctx, bs.Processes(), sb.GetWorkingDir(), r.cfg, r.previewSites, id, logs); err != nil {
+			return err
+		}
+		return s.waitPreviewReady(ctx, bs, r.cfg, onPhase)
+	}()
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		instance.startedAt = time.Now().UTC()
+		err = mgr.attachSession(r.termCtx, instance)
+	}
+	if err != nil {
+		// Serve steps that started stop again, so a failed preview does not
+		// leave a server running beside the agent's work.
+		instance.close()
+		fail(err)
+		return
+	}
+	r.log.Info("the chat's preview is ready", "hosts", hostsOf(instance.sites))
+	r.emitPreview(session.PreviewReady, "")
+}
+
+// detachPreview stops routing to the chat's preview because its VM goes
+// away or is suspended. The record stays, so the chat's hostnames still show
+// the holding page.
+func (r *interactiveRun) detachPreview() {
+	if !r.spec.preview.on {
+		return
+	}
+	r.stopPreviewBringUp()
+	r.s.previews.detachSession(r.termCtx, r.previewID())
+	if len(r.previewSites) > 0 {
+		r.emitPreview(session.PreviewStopped, "")
+	}
+}
+
+// endPreview ends the chat's preview: the serve steps stop while the VM is
+// still up, and the record goes, which frees the hostnames. The caller runs it
+// before it closes the VM.
+func (r *interactiveRun) endPreview() {
+	if !r.spec.preview.on {
+		return
+	}
+	r.stopPreviewBringUp()
+	r.s.previews.removeSession(r.termCtx, r.previewID())
+	if len(r.previewSites) > 0 {
+		r.emitPreview(session.PreviewStopped, "")
+	}
+}
+
+// emitPreview reports the chat preview's state with its addresses.
+func (r *interactiveRun) emitPreview(state session.PreviewEventState, errText string) {
+	sites := make([]session.PreviewSite, 0, len(r.previewSites))
+	for _, site := range r.previewSites {
+		sites = append(sites, session.PreviewSite{Name: site.Name, URL: site.URL()})
+	}
+	r.s.sessionMgr.EmitEvent(r.termCtx, r.id, session.PreviewEvent{
+		SessionID: r.id, State: state, Sites: sites, Error: errText,
+	})
+}

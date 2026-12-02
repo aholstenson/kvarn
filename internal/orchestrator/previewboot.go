@@ -275,18 +275,20 @@ func (s *Service) bootPreview(ctx context.Context, p *preview.Preview, logs *pre
 		return nil, err
 	}
 
-	if err := s.runPreviewSetup(ctx, sandboxSession, cfg, sites, sessionID, logs); err != nil {
+	onSetup := func(msg string) { s.sessionMgr.UpdateState(ctx, sessionID, session.StateSetup, msg) }
+	if err := s.runPreviewSetup(ctx, sandboxSession, cfg, sites, logs, onSetup); err != nil {
 		return nil, err
 	}
 
 	if len(cfg.Preview.Serve) > 0 {
 		s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, "Starting services")
-		if err := s.startPreviewServices(ctx, sandboxSession, cfg, sites, p.ID, logs); err != nil {
+		if err := s.startPreviewServices(ctx, sandboxSession.Processes(), s.workspaceDir, cfg, sites, p.ID, logs); err != nil {
 			return nil, err
 		}
 	}
 
-	if err := s.waitPreviewReady(ctx, sandboxSession, cfg, sessionID); err != nil {
+	onReady := func(msg string) { s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, msg) }
+	if err := s.waitPreviewReady(ctx, sandboxSession, cfg, onReady); err != nil {
 		return nil, err
 	}
 
@@ -511,26 +513,34 @@ func (s *Service) resolvePreviewSecrets(ctx context.Context, projectName string,
 	return env, managed, nil
 }
 
-// runPreviewSetup publishes the site URLs into the boot's shell and runs the
-// preview's one-shot setup steps there, reporting each onto the boot's session
-// so a slow domain-configuration step is visible on the holding page.
+// previewShell is the guest shell a preview's one-shot steps run in: the
+// export of its environment, the preview setup steps and the ready checks.
+type previewShell interface {
+	GetRunner() sandbox.RunnerProxy
+	GetShellSessionID() string
+}
+
+// runPreviewSetup publishes the site URLs into the preview's shell and runs
+// the preview's one-shot setup steps there. onPhase receives each step of
+// progress in words, so a slow domain-configuration step is visible to
+// whoever waits for the preview.
 func (s *Service) runPreviewSetup(
 	ctx context.Context,
-	sess previewBootSandbox,
+	sh previewShell,
 	cfg *projconfig.Config,
 	sites []projconfig.ResolvedSite,
-	sessionID string,
 	logs *preview.LogBuffer,
+	onPhase func(msg string),
 ) error {
-	if err := preview.ExportEnv(ctx, sess.GetRunner(), sess.GetShellSessionID(), preview.Env(previewURLs(sites))); err != nil {
+	if err := preview.ExportEnv(ctx, sh.GetRunner(), sh.GetShellSessionID(), preview.Env(previewURLs(sites))); err != nil {
 		return err
 	}
 	if len(cfg.Preview.Setup) == 0 {
 		return nil
 	}
 
-	s.sessionMgr.UpdateState(ctx, sessionID, session.StateSetup, "Running preview setup")
-	return preview.RunSetup(ctx, sess.GetRunner(), sess.GetShellSessionID(), cfg.Preview.Setup,
+	onPhase("Running preview setup")
+	return preview.RunSetup(ctx, sh.GetRunner(), sh.GetShellSessionID(), cfg.Preview.Setup,
 		func(name string) {
 			logs.Append(fmt.Sprintf("==> %s\n", name))
 		},
@@ -539,8 +549,7 @@ func (s *Service) runPreviewSetup(
 			logs.Append(stderr)
 		},
 		func(name string) {
-			s.sessionMgr.UpdateState(ctx, sessionID, session.StateSetup,
-				fmt.Sprintf("Preview setup step %q completed", name))
+			onPhase(fmt.Sprintf("Preview setup step %q completed", name))
 		},
 	)
 }
@@ -556,16 +565,19 @@ func previewURLs(sites []projconfig.ResolvedSite) map[string]string {
 
 // startPreviewServices starts each declared serve command as a long-lived
 // process in the guest, wiring its output into the preview's ring buffer.
+//
+// workspaceDir is the guest directory the serve steps run in.
 func (s *Service) startPreviewServices(
 	ctx context.Context,
-	sess previewBootSandbox,
+	procs sandbox.ProcessRunner,
+	workspaceDir string,
 	cfg *projconfig.Config,
 	sites []projconfig.ResolvedSite,
 	previewID string,
 	logs *preview.LogBuffer,
 ) error {
-	return preview.StartServices(ctx, sess.Processes(), cfg, preview.ServeOpts{
-		WorkspaceDir: s.workspaceDir,
+	return preview.StartServices(ctx, procs, cfg, preview.ServeOpts{
+		WorkspaceDir: workspaceDir,
 		Env:          preview.Env(previewURLs(sites)),
 		IDPrefix:     previewID,
 		OnStarting: func(name string) {
@@ -577,9 +589,9 @@ func (s *Service) startPreviewServices(
 		},
 		OnExit: func(name string, exitCode int32, exitErr error) {
 			// An exit goes to the ring buffer and the host log rather than to
-			// the session: by the time a server dies, hours in, the boot's
-			// session has long since completed and nobody is watching it.
-			// `kvarn preview logs` is where this is read.
+			// a session: by the time a server dies, hours in, nobody watches
+			// the session that started it. `kvarn preview logs` is where this
+			// is read.
 			msg := fmt.Sprintf("==> %s exited with status %d\n", name, exitCode)
 			if exitErr != nil {
 				msg = fmt.Sprintf("==> %s exited: %v\n", name, exitErr)
@@ -592,10 +604,9 @@ func (s *Service) startPreviewServices(
 }
 
 // waitPreviewReady runs the ready checks until they pass, reporting each one
-// that goes green onto the boot's session.
-func (s *Service) waitPreviewReady(ctx context.Context, sess previewBootSandbox, cfg *projconfig.Config, sessionID string) error {
-	return preview.WaitReady(ctx, sess.GetRunner(), sess.GetShellSessionID(), cfg.Preview.Ready, func(name string) {
-		s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning,
-			fmt.Sprintf("Ready check %q passed", name))
+// that goes green to onPhase.
+func (s *Service) waitPreviewReady(ctx context.Context, sh previewShell, cfg *projconfig.Config, onPhase func(msg string)) error {
+	return preview.WaitReady(ctx, sh.GetRunner(), sh.GetShellSessionID(), cfg.Preview.Ready, func(name string) {
+		onPhase(fmt.Sprintf("Ready check %q passed", name))
 	})
 }

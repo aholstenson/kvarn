@@ -39,6 +39,11 @@ var ErrPreviewsDisabled = errors.New("preview environments are not configured on
 // and nothing idle could be evicted to make room.
 var ErrAtCapacity = errors.New("no capacity for another preview environment")
 
+// ErrSessionPreview is returned when an operation for previews of a ref is
+// asked of the preview a chat serves. That preview borrows the chat's VM, so
+// it starts, stops and ends with the chat.
+var ErrSessionPreview = errors.New("this preview belongs to an interactive session; it starts, stops and ends with that session")
+
 // ErrPreviewDraining is returned when a boot is refused because the host is
 // draining. Previews cannot migrate, so a draining host stops the ones it has
 // and starts no more.
@@ -174,6 +179,12 @@ type previewInstance struct {
 	snapshotID snapshot.ID
 	commit     string
 
+	// borrowed marks the preview a chat serves from its own VM. The chat owns
+	// that VM and its lease, so closing the instance only stops the serve
+	// steps; previewID names them.
+	borrowed  bool
+	previewID string
+
 	closeOnce sync.Once
 }
 
@@ -181,6 +192,10 @@ type previewInstance struct {
 // can be stopped by an explicit request, by the reaper, and by drain at once.
 func (i *previewInstance) close() {
 	i.closeOnce.Do(func() {
+		if i.borrowed {
+			i.stopBorrowed()
+			return
+		}
 		if i.sandbox != nil {
 			i.sandbox.Close()
 		}
@@ -257,6 +272,11 @@ type previewManager struct {
 	// live holds the in-memory half of every preview currently holding
 	// resources, keyed by preview ID.
 	live map[string]*previewInstance
+	// borrowed holds the in-memory half of every chat preview that serves
+	// now, keyed by preview ID. It is apart from live so that nothing that
+	// boots, evicts, reaps or drains the VMs of ref previews can reach the VM
+	// of a chat.
+	borrowed map[string]*previewInstance
 	// booting is the singleflight: one entry per preview with a boot in
 	// progress, so a burst of requests joins one boot instead of racing.
 	booting map[string]*previewBootCall
@@ -288,6 +308,7 @@ func newPreviewManager(store preview.Store, policy PreviewPolicy, boot previewBo
 		now:      time.Now,
 		log:      slog.With("component", "preview"),
 		live:     make(map[string]*previewInstance),
+		borrowed: make(map[string]*previewInstance),
 		booting:  make(map[string]*previewBootCall),
 		logs:     make(map[string]*preview.LogBuffer),
 		inFlight: make(map[string]int),
@@ -521,6 +542,9 @@ func (m *previewManager) ensure(ctx context.Context, id string, force bool) (*pr
 	if err != nil {
 		return nil, err
 	}
+	if p.IsSession() {
+		return p, ErrSessionPreview
+	}
 
 	m.mu.Lock()
 	if m.draining {
@@ -594,6 +618,10 @@ func (m *previewManager) startBoot(ctx context.Context, id string) error {
 	if err != nil {
 		unclaim()
 		return err
+	}
+	if p.IsSession() {
+		unclaim()
+		return ErrSessionPreview
 	}
 
 	logs := m.logBuffer(id)
@@ -916,6 +944,9 @@ func (m *previewManager) stop(ctx context.Context, id, reason string, keepState 
 		}
 		return err
 	}
+	if p.IsSession() {
+		return ErrSessionPreview
+	}
 	// Somebody else already took this preview down, or is still capturing it.
 	// Overwriting their row with "stopped" while their tar is running would
 	// hand the next request a VM that is halfway gone.
@@ -1111,7 +1142,9 @@ func (m *previewManager) ResetState(ctx context.Context, id string) {
 		return
 	}
 	p, err := m.store.Get(ctx, id)
-	if err != nil {
+	if err != nil || p.IsSession() {
+		// A chat's preview keeps no state, and the archive its ref names
+		// belongs to the preview of that ref.
 		return
 	}
 	sid, ok := m.snapshotID(ctx, p)
@@ -1140,6 +1173,9 @@ func (m *previewManager) ResetState(ctx context.Context, id string) {
 func (m *previewManager) DialGuest(ctx context.Context, id string, port uint16) (net.Conn, bool, error) {
 	m.mu.Lock()
 	instance := m.live[id]
+	if instance == nil {
+		instance = m.borrowed[id]
+	}
 	m.mu.Unlock()
 
 	if instance == nil || instance.sandbox == nil {
@@ -1158,7 +1194,10 @@ func (m *previewManager) DialGuest(ctx context.Context, id string, port uint16) 
 func (m *previewManager) IsLive(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.live[id]
+	if _, ok := m.live[id]; ok {
+		return true
+	}
+	_, ok := m.borrowed[id]
 	return ok
 }
 

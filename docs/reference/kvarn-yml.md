@@ -625,6 +625,7 @@ it. Site names are lowercase alphanumerics separated by single hyphens.
 | --- | --- | --- |
 | `port` | int | Required. The guest port the server listens on. Several sites may share one. |
 | `host` | string | Hostname pattern. Defaults to `{ref}.{domain}`. Must be unique across sites. |
+| `session_host` | string | Hostname pattern for the preview of a chat. Defaults to `{site}-{session}.{domain}`. Must contain `{session}`. See [`preview.interactive`](#previewinteractive). |
 
 Hostnames are what route, so they are what must be unique; ports need not be.
 Several sites naming one port is one virtual-hosting server answering under
@@ -655,10 +656,65 @@ preview:
     api: { port: 4000, host: "api-pr-{pr}.{domain}" }
 ```
 
+`{session}` is not available in `host`: only `session_host` may use it.
+
 **A pattern must end in `{domain}` or `.{domain}`.** Anything else is rejected
 when the file is read. Without that rule a `kvarn.yml` on any branch could write
 `host: "admin.example.com"` and have the orchestrator serve a name in the
 operator's zone, which is not the repository's to claim.
+
+### `preview.interactive`
+
+Lets a chat (`kvarn chat start`) serve a preview of its work from the chat's
+own VM. The serve steps run in the worktree that the agent edits, so the
+preview shows the agent's changes while the chat continues. The chat does not
+boot a second VM for it.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `enabled` | bool | Serve a preview in each chat that does not ask otherwise. Default `false`. |
+
+```yaml
+preview:
+  interactive:
+    enabled: true
+  sites:
+    web: { port: 3000, session_host: "build-{session}.{domain}" }
+  serve:
+    - { name: Web, run: npm run dev }
+  ready:
+    - { name: Web up, run: "curl -fsS http://localhost:3000/" }
+```
+
+`kvarn chat start --preview` asks for a preview when `enabled` is `false`, and
+`--no-preview` refuses one when it is `true`. A chat that asks for a preview
+fails to start when the `kvarn.yml` of its base commit declares no sites, or
+when the host or project has no preview domain.
+
+A chat preview uses the same `setup`, `serve`, `ready` and `network` as a
+preview of a branch, with these differences:
+
+- **Hostnames.** Each site answers on its `session_host`. `{session}` is an
+  8-character label that kvarn makes for the chat; `{site}` is the site name;
+  `{domain}` is the base domain. `{ref}` and `{pr}` are refused, because a chat
+  has neither. The pattern must contain `{session}`, so that two chats never
+  claim the same name.
+- **Decided once.** The chat decides at its first boot, from the request and
+  the `kvarn.yml` of its base commit, and keeps the decision for its life. A
+  change the agent makes to `kvarn.yml` does not change it, because the decision
+  also gives the VM the `preview.network` egress.
+- **Egress.** The `preview.network` rules apply to the whole chat VM, and thus
+  to the agent's commands too.
+- **Environment.** `$KVARN_PREVIEW_URL` and `$KVARN_PREVIEW_URL_<SITE>` are in
+  the environment of the agent's shells as well as of the serve steps.
+- **Life.** The preview starts after the chat's setup, in the background, and
+  does not delay the first turn. It stops when the chat ends. While the chat is
+  suspended, its hostnames show a holding page. The preview has no idle timeout
+  or maximum lifetime of its own, and kvarn never stops a chat to make room for
+  another preview.
+- **State.** `preview.state` is not saved or restored for a chat preview.
+- **Resources.** The chat VM keeps the resources of the chat. The preview's
+  resource limits do not apply to it.
 
 ### `preview.setup`
 

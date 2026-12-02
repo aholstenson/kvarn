@@ -156,18 +156,34 @@ func (s *Service) ListPreviews(ctx context.Context, req *v1.ListPreviewsRequest)
 }
 
 // GetPreview returns one preview plus the tail of its output.
+//
+// A request that names a session reads the preview that chat serves. It must
+// still name the chat's project, which is what it is authorized against.
 func (s *Service) GetPreview(ctx context.Context, req *v1.GetPreviewRequest) (*v1.GetPreviewResponse, error) {
 	if err := s.authorizeProject(ctx, req.Project, kvarnv1connect.OrchestratorServiceGetPreviewProcedure); err != nil {
 		return nil, err
 	}
-	if err := validatePreviewTarget(req.Project, req.Ref); err != nil {
-		return nil, err
+	var id string
+	if req.SessionId != "" {
+		if req.Project == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, "project is required")
+		}
+		id = preview.SessionPreviewID(req.SessionId)
+	} else {
+		if err := validatePreviewTarget(req.Project, req.Ref); err != nil {
+			return nil, err
+		}
+		id = preview.ID(req.Project, req.Ref)
 	}
 
-	id := preview.ID(req.Project, req.Ref)
 	p, err := s.previews.Get(ctx, id)
 	if err != nil {
 		return nil, previewConnectError(err)
+	}
+	if p.Project != req.Project {
+		// The key was authorized for the project the request named, not for
+		// the one the chat belongs to.
+		return nil, previewConnectError(preview.ErrNotFound)
 	}
 
 	return &v1.GetPreviewResponse{
@@ -338,6 +354,8 @@ func previewConnectError(err error) error {
 		return connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
 	case errors.Is(err, preview.ErrHostTaken):
 		return connect.NewError(connect.CodeAlreadyExists, err.Error()).WithCause(err)
+	case errors.Is(err, ErrSessionPreview):
+		return connect.NewError(connect.CodeFailedPrecondition, err.Error()).WithCause(err)
 	default:
 		var connectErr *connect.Error
 		if errors.As(err, &connectErr) {
@@ -389,5 +407,6 @@ func previewToProto(p *preview.Preview) *v1.Preview {
 	}
 	out.StateBytes = p.StateBytes
 	out.StateError = p.StateError
+	out.InteractiveSessionId = p.InteractiveSessionID
 	return out
 }

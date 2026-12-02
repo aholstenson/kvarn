@@ -906,6 +906,8 @@ type startJobParams struct {
 	// prompt is the first turn, and nothing is delivered until the user
 	// submits.
 	interactive bool
+	// preview is what a chat submission asked for its preview.
+	preview session.PreviewChoice
 	// procedure names the RPC on whose behalf the submission is authorized, for
 	// the audit log that records a denial.
 	procedure string
@@ -955,6 +957,10 @@ func (s *Service) startJob(ctx context.Context, p startJobParams) (*submissionRe
 		if _, ok := s.agent.(agent.InteractiveAgent); !ok {
 			return nil, connect.NewError(connect.CodeUnimplemented, "the configured agent cannot hold interactive sessions")
 		}
+	}
+	if p.preview != session.PreviewDefault && !p.interactive {
+		return nil, connect.NewError(connect.CodeInvalidArgument,
+			"interactive_preview applies to interactive sessions only")
 	}
 	if len(p.idempotencyKey) > maxIdempotencyKeyLen {
 		return nil, connect.Errorf(connect.CodeInvalidArgument,
@@ -1031,6 +1037,10 @@ func (s *Service) startJob(ctx context.Context, p startJobParams) (*submissionRe
 
 	log.Info("resolved project", "repo", proj.RepoURL, "forge", proj.Forge)
 
+	if err := s.checkPreviewRequest(proj, p.preview); err != nil {
+		return nil, err
+	}
+
 	if p.continues() {
 		return s.startContinuation(ctx, p, proj, choice, specJSON, log)
 	}
@@ -1096,6 +1106,7 @@ func (s *Service) startFresh(
 		Metadata:       p.metadata,
 		Attachments:    p.attachments,
 		Interactive:    p.interactive,
+		PreviewRequest: p.preview,
 	})
 	// Two copies of one retried request can both get past the lookup above; the
 	// store's uniqueness constraint is what decides between them, and the loser
@@ -1156,7 +1167,7 @@ func sameSubmission(claimed *session.Session, p startJobParams, mode, modeSpecJS
 	if claimed.Prompt == p.prompt && claimed.Mode == mode &&
 		claimed.ModeSpecJSON == modeSpecJSON && claimed.ValidationJSON == p.validationJSON &&
 		claimedStartFrom == startFrom && sameAttachments(claimed.Attachments, p.attachments) &&
-		claimed.Interactive == p.interactive {
+		claimed.Interactive == p.interactive && claimed.PreviewRequest == p.preview {
 		return nil
 	}
 	return connect.Errorf(connect.CodeAlreadyExists,
@@ -1182,6 +1193,7 @@ func (s *Service) StartJob(ctx context.Context, msg *v1.StartJobRequest) (*v1.St
 		validation:     validation,
 		attachments:    attachments,
 		interactive:    msg.Interactive,
+		preview:        previewChoiceFromProto(msg.GetInteractivePreview()),
 		procedure:      kvarnv1connect.OrchestratorServiceStartJobProcedure,
 	}
 	// An unset start_from is the project's default branch. A set-but-empty one
@@ -1260,6 +1272,9 @@ type jobSpec struct {
 	// interactive marks a chat session, which runs in runInteractive rather
 	// than runJob.
 	interactive bool
+	// preview is the preview decision that the first boot of a chat stored.
+	// A resume uses this decision and never makes a new one.
+	preview chatPreviewDecision
 }
 
 // resolvedForge carries the forge wiring for a project: its config, the

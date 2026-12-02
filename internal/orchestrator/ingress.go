@@ -146,6 +146,14 @@ func (h *previewIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !mgr.IsLive(p.ID) {
+		if p.IsSession() {
+			// A chat's preview runs on the chat's VM, which the manager
+			// cannot boot. The record is found by its hostname before any
+			// auto-start route is tried, so the name never starts a lookup
+			// of a pull request, whatever state the chat is in.
+			h.sessionHold(w, r, p)
+			return
+		}
 		h.startAndHold(w, r, p)
 		return
 	}
@@ -327,6 +335,36 @@ func (h *previewIngress) startAndHold(w http.ResponseWriter, r *http.Request, p 
 		// one project and much longer for another. The phase below is what tells
 		// somebody it is still moving.
 		fmt.Sprintf("Starting a preview of %s. A first boot has to clone the branch and install its dependencies, so it can take a while.", p.Ref))
+}
+
+// sessionHold answers a request for a chat's preview that does not serve now:
+// the chat is suspended, its VM is still starting, or the bring-up failed.
+// Nothing is started from here.
+func (h *previewIngress) sessionHold(w http.ResponseWriter, r *http.Request, p *preview.Preview) {
+	if p.State == preview.StateFailed {
+		// The reason names guest output, so it is kept for `kvarn preview
+		// logs` and the chat's own events, as for a ref preview.
+		h.log.Warn("serving a chat preview whose bring-up failed", "preview", p.ID, "error", p.Error)
+		w.Header().Set("X-Robots-Tag", "noindex")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(previewStatusHeader, "1")
+		if !wantsHTML(r) {
+			http.Error(w, "the chat's preview failed to start", http.StatusServiceUnavailable)
+			return
+		}
+		writeHTML(w, http.StatusServiceUnavailable, previewErrorPage(
+			"The preview did not start",
+			"The chat that serves this preview could not start it.",
+			"Run kvarn preview logs --session <session> to see why."))
+		return
+	}
+	if p.State == preview.StateBooting {
+		h.unavailable(w, r, "Preparing environment",
+			"The chat that serves this preview is starting it.")
+		return
+	}
+	h.unavailable(w, r, "Preview not running",
+		"The chat that serves this preview is not running right now. The preview comes back when the chat continues.")
 }
 
 // unavailable writes the holding page or a 503, depending on what the client

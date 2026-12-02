@@ -379,6 +379,10 @@ func (s *Service) resolveSpec(ctx context.Context, sess *session.Session) (jobSp
 		agentContext: coding.ContextInput{Task: sess.Prompt},
 		baseBranch:   sess.BaseBranch,
 		interactive:  sess.Interactive,
+		preview: chatPreviewDecision{
+			on:    sess.PreviewDecision == session.PreviewOn,
+			label: sess.PreviewLabel,
+		},
 	}
 
 	if !sess.Continuation {
