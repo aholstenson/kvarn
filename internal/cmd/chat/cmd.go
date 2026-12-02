@@ -6,6 +6,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -32,6 +33,7 @@ type Cmd struct {
 	Resume    ResumeCmd    `cmd:"" help:"Get a suspended interactive session a live VM again."`
 	End       EndCmd       `cmd:"" help:"End an interactive session without delivering anything more."`
 	Diff      DiffCmd      `cmd:"" help:"Print the changes an interactive session has made so far."`
+	File      FileCmd      `cmd:"" help:"Print one file of the work of an interactive session."`
 	Budget    BudgetCmd    `cmd:"" help:"Set the total an interactive session may spend, up to its ceiling."`
 }
 
@@ -302,21 +304,152 @@ type DiffCmd struct {
 
 	MaxBytes int64 `name:"max-bytes" help:"Largest diff to return, in bytes; 0 lets the server decide." default:"0"`
 	NameOnly bool  `name:"name-only" help:"Print only the paths that changed."`
+	Live     bool  `help:"Read the VM's workspace as it is now, with the edits of a running turn, instead of the last checkpoint."`
+	Follow   bool  `help:"Keep running and print the diff again each time the work changes, until the session ends. It reads the live workspace."`
 	JSON     bool  `help:"Emit JSON instead of the diff." name:"json"`
 }
 
 func (c *DiffCmd) Run() error {
-	resp, err := c.client().GetSessionDiff(context.Background(), &v1.GetSessionDiffRequest{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return c.run(ctx, os.Stdout, os.Stderr)
+}
+
+func (c *DiffCmd) run(ctx context.Context, out, errOut io.Writer) error {
+	if c.Follow {
+		return c.follow(ctx, out, errOut)
+	}
+	resp, err := c.client().GetSessionDiff(ctx, &v1.GetSessionDiffRequest{
 		SessionId: c.SessionID,
 		MaxBytes:  c.MaxBytes,
+		Source:    contentSource(c.Live),
 	})
 	if err != nil {
 		return fmt.Errorf("get diff: %w", err)
 	}
 	if c.JSON {
-		return printJSON(os.Stdout, resp)
+		return printJSON(out, resp)
 	}
-	printDiff(os.Stdout, os.Stderr, resp, c.NameOnly)
+	printFallback(errOut, resp.FallbackReason)
+	printDiff(out, errOut, resp, c.NameOnly)
+	return nil
+}
+
+// follow prints each diff WatchSessionDiff sends, with a line before each
+// that says where it came from.
+func (c *DiffCmd) follow(ctx context.Context, out, errOut io.Writer) error {
+	stream, err := c.client().WatchSessionDiff(ctx, &v1.WatchSessionDiffRequest{
+		SessionId: c.SessionID,
+		MaxBytes:  c.MaxBytes,
+	})
+	if err != nil {
+		return fmt.Errorf("watch diff: %w", err)
+	}
+	defer stream.Close()
+	for {
+		resp, err := stream.Receive()
+		switch {
+		case errors.Is(err, io.EOF):
+			fmt.Fprintln(errOut, "The session has ended.")
+			return nil
+		case err != nil && ctx.Err() != nil:
+			return nil
+		case err != nil:
+			return fmt.Errorf("watch diff: %w", err)
+		}
+		if c.JSON {
+			if err := printJSON(out, resp); err != nil {
+				return err
+			}
+			continue
+		}
+		fmt.Fprintf(errOut, "== %s, revision %s ==\n", sourceName(resp.Source), shortRevision(resp.Revision))
+		printFallback(errOut, resp.FallbackReason)
+		printDiff(out, errOut, resp, c.NameOnly)
+	}
+}
+
+// contentSource is the source a command with a --live flag asks for.
+func contentSource(live bool) v1.SessionContentSource {
+	if live {
+		return v1.SessionContentSource_SESSION_CONTENT_SOURCE_LIVE
+	}
+	return v1.SessionContentSource_SESSION_CONTENT_SOURCE_CHECKPOINT
+}
+
+// sourceName names the source an answer came from.
+func sourceName(source v1.SessionContentSource) string {
+	if source == v1.SessionContentSource_SESSION_CONTENT_SOURCE_LIVE {
+		return "live workspace"
+	}
+	return "last checkpoint"
+}
+
+func shortRevision(rev string) string {
+	if len(rev) > 12 {
+		return rev[:12]
+	}
+	return rev
+}
+
+// printFallback says why a live read used the checkpoint.
+func printFallback(errOut io.Writer, reason string) {
+	if reason != "" {
+		fmt.Fprintf(errOut, "Showing the last checkpoint: %s.\n", reason)
+	}
+}
+
+// FileCmd prints one file of the session's work.
+type FileCmd struct {
+	connectFlags
+	sessionArg
+
+	Path     string `arg:"" name:"path" help:"Path of the file, relative to the repository root."`
+	Live     bool   `help:"Read the VM's workspace as it is now, with the edits of a running turn, instead of the last checkpoint."`
+	Base     bool   `help:"Print the file as it is in the commit the session started from."`
+	MaxBytes int64  `name:"max-bytes" help:"Largest content to return, in bytes; 0 lets the server decide." default:"0"`
+	JSON     bool   `help:"Emit JSON instead of the content." name:"json"`
+}
+
+func (c *FileCmd) Run() error {
+	return c.run(context.Background(), os.Stdout, os.Stderr)
+}
+
+func (c *FileCmd) run(ctx context.Context, out, errOut io.Writer) error {
+	resp, err := c.client().GetSessionFile(ctx, &v1.GetSessionFileRequest{
+		SessionId:   c.SessionID,
+		Path:        c.Path,
+		Source:      contentSource(c.Live),
+		MaxBytes:    c.MaxBytes,
+		IncludeBase: c.Base,
+	})
+	if err != nil {
+		return fmt.Errorf("get file: %w", err)
+	}
+	if c.JSON {
+		return printJSON(out, resp)
+	}
+	file, where := resp.File, sourceName(resp.Source)
+	if c.Base {
+		file, where = resp.Base, "base commit"
+	} else {
+		printFallback(errOut, resp.FallbackReason)
+	}
+	if !file.GetExists() {
+		return fmt.Errorf("%s does not exist in the %s", c.Path, where)
+	}
+	switch file.Mode {
+	case v1.FileMode_FILE_MODE_SYMLINK:
+		fmt.Fprintf(errOut, "%s is a symbolic link to:\n", c.Path)
+	case v1.FileMode_FILE_MODE_SUBMODULE:
+		fmt.Fprintf(errOut, "%s is a submodule at commit:\n", c.Path)
+	}
+	if _, err := out.Write(file.Content); err != nil {
+		return err
+	}
+	if file.Truncated {
+		fmt.Fprintf(errOut, "The file was cut short; it has %d bytes in all.\n", file.Size)
+	}
 	return nil
 }
 

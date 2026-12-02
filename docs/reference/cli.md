@@ -223,7 +223,8 @@ script. Every subcommand takes `--addr` and `--api-key`.
 | `attach <session-id>` | Open the chat of a session that exists. `--from` shows only the events after a sequence. A suspended session is resumed when the chat opens; `--no-resume` prevents that. |
 | `send <session-id> [<text>]` | Send one message. `--file` reads it from a file, `--attach` sends files with it, `--json` prints the response. |
 | `interrupt`, `submit`, `suspend`, `resume`, `end <session-id>` | Act on the session. `end` takes `--reason`. |
-| `diff <session-id>` | Print the changes against the starting commit. `--name-only`, `--max-bytes`, `--json`. |
+| `diff <session-id>` | Print the changes against the starting commit. `--live` reads the VM's workspace as it is now, `--follow` prints the diff again each time the work changes. Also `--name-only`, `--max-bytes`, `--json`. See [Changes of a session](#changes-of-a-session). |
+| `file <session-id> <path>` | Print one file of the session's work. `--live` reads the VM's workspace, `--base` prints the file as it is in the starting commit. Also `--max-bytes`, `--json`. |
 | `budget <session-id> <usd>` | Set the total the session may spend. See [Control job costs](../how-to/control-job-costs.md#budget-an-interactive-session). |
 
 ### Messages in the chat
@@ -302,6 +303,36 @@ sets the key, which makes a repeat of the whole command safe as well.
 
 `kvarn chat start` takes `--file` too. The chat reads its lines from stdin, so
 a first message from stdin (`-` or `--file -`) needs `--detach`.
+
+### Changes of a session
+
+`kvarn chat diff` and `kvarn chat file` read the session's work from one of two
+sources:
+
+- **Last checkpoint** (the default) — the commit the orchestrator records at
+  the end of each turn and before a suspend. It needs no VM, so a suspended
+  session is not resumed for it. Edits of a running turn are not in it yet.
+- **Live workspace** (`--live`) — the VM's workspace as it is now, with the
+  edits of a running turn. The agent's own `git status` does not change,
+  because the orchestrator stages into a private copy of the git index. Files
+  that `.gitignore` excludes are not included. When the session has no VM
+  (suspended, not started, or closing), or the VM does not answer, the command
+  shows the last checkpoint and says why on stderr.
+
+`kvarn chat diff --follow` keeps running until the session ends. It prints the
+diff of the live workspace first, then a new full diff each time the work
+changes: after an agent tool call that can change files, at the end of a turn,
+and when the session suspends or resumes. A line on stderr before each diff
+names its source and revision. The revision is the hash of the git tree, so
+the same content always has the same revision. A diff is printed only when the
+revision changed.
+
+```sh
+kvarn chat diff <session-id> --live --name-only
+kvarn chat diff <session-id> --follow
+kvarn chat file <session-id> src/app.go --live
+kvarn chat file <session-id> src/app.go --base
+```
 
 ## `kvarn modes`
 
