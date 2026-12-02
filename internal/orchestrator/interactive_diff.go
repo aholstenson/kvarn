@@ -54,37 +54,21 @@ type sessionWork struct {
 // commands of a read run without it, so a read never holds up the run's loop.
 func (s *Service) sessionWork(ctx context.Context, sess *session.Session, wantLive bool) (sessionWork, error) {
 	var w sessionWork
-	w.liveMissing = "the session has no VM on this host"
 	if run := s.interactiveRunFor(sess.ID); run != nil {
 		run.mu.Lock()
 		if run.started {
 			w.clonePath, w.base, w.checkpoint = run.clonePath, run.baseCommit, run.checkpoint
 		}
-		var sb Sandbox
-		switch {
-		case !run.started:
-			w.liveMissing = "the session has not started yet"
-		case run.suspended:
-			w.liveMissing = "the session is suspended"
-		case run.sandbox == nil:
-			w.liveMissing = "the session has no VM"
-		default:
-			sb = run.sandbox
-		}
 		run.mu.Unlock()
-		if sb != nil && wantLive {
-			if lw, ok := sb.(sandbox.LiveWorkspace); !ok {
-				w.liveMissing = "the session's sandbox cannot read its live workspace"
-			} else if sess.State == session.StateSuspending {
-				// The suspend holds new guest commands until the VM is back,
-				// so a read now would only wait.
-				w.liveMissing = "the session is suspending"
-			} else {
-				w.live, w.liveMissing = lw, ""
-			}
+	}
+	sb, missing := s.liveSandbox(sess)
+	w.liveMissing = missing
+	if sb != nil && wantLive {
+		if lw, ok := sb.(sandbox.LiveWorkspace); !ok {
+			w.liveMissing = "the session's sandbox cannot read its live workspace"
+		} else {
+			w.live, w.liveMissing = lw, ""
 		}
-	} else if sess.State == session.StateSuspended {
-		w.liveMissing = "the session is suspended"
 	}
 	if w.clonePath == "" {
 		info, err := s.sessionMgr.GetSuspendInfo(ctx, sess.ID)
@@ -106,6 +90,34 @@ func (s *Service) sessionWork(ctx context.Context, sess *session.Session, wantLi
 		w.checkpoint = w.base
 	}
 	return w, nil
+}
+
+// liveSandbox returns the sandbox of the session's VM when a guest command can
+// run in it now, or nil and why not. The run's lock is held only to copy the
+// sandbox, never across a guest command.
+func (s *Service) liveSandbox(sess *session.Session) (Sandbox, string) {
+	run := s.interactiveRunFor(sess.ID)
+	if run == nil {
+		if sess.State == session.StateSuspended {
+			return nil, "the session is suspended"
+		}
+		return nil, "the session has no VM on this host"
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	switch {
+	case !run.started:
+		return nil, "the session has not started yet"
+	case run.suspended:
+		return nil, "the session is suspended"
+	case run.sandbox == nil:
+		return nil, "the session has no VM"
+	case sess.State == session.StateSuspending:
+		// The suspend holds new guest commands until the VM is back, so a
+		// command now would only wait.
+		return nil, "the session is suspending"
+	}
+	return run.sandbox, ""
 }
 
 // wantsLive reports whether a request asks for the live workspace.

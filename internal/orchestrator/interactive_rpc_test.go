@@ -66,6 +66,7 @@ var _ = Describe("Interactive session RPCs", func() {
 		_, out["EndSession"] = oc.EndSession(ctx, &v1.EndSessionRequest{SessionId: id})
 		_, out["GetSessionDiff"] = oc.GetSessionDiff(ctx, &v1.GetSessionDiffRequest{SessionId: id})
 		_, out["GetSessionFile"] = oc.GetSessionFile(ctx, &v1.GetSessionFileRequest{SessionId: id, Path: "a.txt"})
+		_, out["GetSessionArtifact"] = oc.GetSessionArtifact(ctx, &v1.GetSessionArtifactRequest{SessionId: id, Path: "a.txt"})
 		_, out["GetSessionPreview"] = oc.GetSessionPreview(ctx, &v1.GetSessionPreviewRequest{SessionId: id})
 		_, out["RestartSessionPreview"] = oc.RestartSessionPreview(ctx, &v1.RestartSessionPreviewRequest{SessionId: id})
 		return out
@@ -108,7 +109,7 @@ var _ = Describe("Interactive session RPCs", func() {
 		out := calls(client.NewOrchestrator(addr, scopedToken), allowedSession)
 		for _, name := range []string{
 			"SendMessage", "InterruptSession", "SubmitSession", "SuspendSession", "ResumeSession",
-			"GetSessionDiff", "GetSessionFile", "GetSessionPreview", "RestartSessionPreview",
+			"GetSessionDiff", "GetSessionFile", "GetSessionArtifact", "GetSessionPreview", "RestartSessionPreview",
 		} {
 			Expect(connect.CodeOf(out[name])).To(Equal(connect.CodeFailedPrecondition), name)
 		}

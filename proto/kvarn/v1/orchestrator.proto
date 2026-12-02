@@ -1269,6 +1269,47 @@ message GetSessionFileResponse {
   SessionFile base = 8;
 }
 
+// GetSessionArtifactRequest reads one file from the scratch directory of an
+// interactive session's VM (/home/kvarn/scratch). The agent writes its
+// throwaway output there: a rendered image, a converted document, a log. A
+// client uses this call to show such a file to the person in the chat.
+//
+// The scratch directory is outside the repository, so no checkpoint or submit
+// contains it, and it can be read only while the session has a running VM. A
+// session without one (not started yet, suspending, suspended or closing) is
+// refused with FAILED_PRECONDITION; the call does not resume it. A resume
+// from a memory snapshot keeps the scratch directory; a cold resume starts
+// with an empty one.
+//
+// The file is read as the agent's own user. A symlink is followed only while
+// its target stays inside the scratch directory; one that leads out of it is
+// refused with PERMISSION_DENIED.
+message GetSessionArtifactRequest {
+  string session_id = 1;
+  // Path of the file relative to the scratch directory, with "/" between
+  // parts. The absolute path in the VM, as the agent names it
+  // (/home/kvarn/scratch/out/chart.png), is also accepted. Any other
+  // absolute path, an empty part, or a "." or ".." part is refused with
+  // INVALID_ARGUMENT.
+  string path = 2;
+  // Upper bound on the size of the returned content in bytes; 0 lets the
+  // server pick a default.
+  int64 max_bytes = 3;
+}
+
+message GetSessionArtifactResponse {
+  // The path that was read, relative to the scratch directory.
+  string path = 1;
+  // The file. exists is false when there is no regular file at the path: it
+  // does not exist, or it is a directory or a special file. mode is
+  // FILE_MODE_REGULAR or FILE_MODE_EXECUTABLE.
+  SessionFile file = 2;
+  // The media type detected from the start of the content, such as
+  // "image/png", "application/pdf" or "text/plain". Empty when the file does
+  // not exist.
+  string media_type = 3;
+}
+
 // RaiseSessionBudgetRequest sets the session total of an interactive session:
 // the most all its turns together may spend. A client uses it when the
 // session reports BUDGET_EVENT_KIND_REACHED, so the next message can start a
@@ -1526,6 +1567,7 @@ service OrchestratorService {
   rpc GetSessionDiff(GetSessionDiffRequest) returns (GetSessionDiffResponse);
   rpc WatchSessionDiff(WatchSessionDiffRequest) returns (stream GetSessionDiffResponse);
   rpc GetSessionFile(GetSessionFileRequest) returns (GetSessionFileResponse);
+  rpc GetSessionArtifact(GetSessionArtifactRequest) returns (GetSessionArtifactResponse);
   rpc RaiseSessionBudget(RaiseSessionBudgetRequest) returns (RaiseSessionBudgetResponse);
   rpc GetSessionPreview(GetSessionPreviewRequest) returns (GetSessionPreviewResponse);
   rpc RestartSessionPreview(RestartSessionPreviewRequest) returns (RestartSessionPreviewResponse);

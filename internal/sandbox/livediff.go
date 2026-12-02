@@ -291,23 +291,33 @@ var ErrInvalidRepoPath = errors.New("invalid repository path")
 // ValidateRepoPath checks that path names an entry inside the repository: a
 // relative, clean path with forward slashes and no "." or ".." part.
 func ValidateRepoPath(path string) error {
+	if problem := relPathProblem(path, "the repository root"); problem != "" {
+		return fmt.Errorf("%w: %s", ErrInvalidRepoPath, problem)
+	}
+	return nil
+}
+
+// relPathProblem says what is wrong with path as a relative, clean path below
+// root, or returns "" when nothing is. root only names the directory in the
+// message.
+func relPathProblem(path, root string) string {
 	switch {
 	case path == "":
-		return fmt.Errorf("%w: the path is empty", ErrInvalidRepoPath)
+		return "the path is empty"
 	case strings.ContainsRune(path, 0):
-		return fmt.Errorf("%w: the path contains a NUL byte", ErrInvalidRepoPath)
+		return "the path contains a NUL byte"
 	case strings.HasPrefix(path, "/"):
-		return fmt.Errorf("%w: %q is absolute; give a path relative to the repository root", ErrInvalidRepoPath, path)
+		return fmt.Sprintf("%q is absolute; give a path relative to %s", path, root)
 	}
 	for _, part := range strings.Split(path, "/") {
 		switch part {
 		case "":
-			return fmt.Errorf("%w: %q has an empty part", ErrInvalidRepoPath, path)
+			return fmt.Sprintf("%q has an empty part", path)
 		case ".", "..":
-			return fmt.Errorf("%w: %q has a %q part", ErrInvalidRepoPath, path, part)
+			return fmt.Sprintf("%q has a %q part", path, part)
 		}
 	}
-	return nil
+	return ""
 }
 
 // objectIDRe matches a full object id in either hash format git supports.

@@ -226,7 +226,10 @@ func (m *testSandbox) GetRunner() sandbox.RunnerProxy    { return m.runner }
 func (m *testSandbox) GetShellSessionID() string         { return m.shellSessionID }
 func (m *testSandbox) GetWorkingDir() string             { return m.workingDir }
 func (m *testSandbox) SaveCache(_ context.Context) error { return nil }
-func (m *testSandbox) Close()                            { _ = os.RemoveAll(m.workingDir) }
+func (m *testSandbox) Close() {
+	_ = os.RemoveAll(m.workingDir)
+	_ = os.RemoveAll(testScratchDir(m.workingDir))
+}
 
 func (m *testSandbox) RunSetup(ctx context.Context, cfg *projconfig.Config, onDone sandbox.OnStepDone, onOutput sandbox.OnOutput) (*sandbox.SetupResult, error) {
 	if cfg == nil {
@@ -264,6 +267,14 @@ func (m *testSandbox) DiffWorkspace(ctx context.Context, base, tree string, maxB
 
 func (m *testSandbox) ReadWorkspaceFile(ctx context.Context, tree, path string, maxBytes int) (sandbox.TreeFile, error) {
 	return sandbox.ReadWorkspaceFile(ctx, m.runner, m.workingDir, tree, path, maxBytes)
+}
+
+// testScratchDir is the scratch directory of the test sandbox on workingDir.
+// It sits beside the workspace, as the real one does in the guest.
+func testScratchDir(workingDir string) string { return workingDir + ".scratch" }
+
+func (m *testSandbox) ReadScratchFile(ctx context.Context, rel string, maxBytes int) (sandbox.ScratchFile, error) {
+	return sandbox.ReadScratchFile(ctx, m.runner, testScratchDir(m.workingDir), rel, maxBytes)
 }
 
 // mockSCM records clone calls and performs a real local clone.

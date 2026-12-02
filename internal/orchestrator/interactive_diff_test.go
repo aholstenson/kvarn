@@ -241,6 +241,84 @@ var _ = Describe("Interactive session diffs and files", func() {
 		})
 	})
 
+	Describe("GetSessionArtifact", func() {
+		png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0x0d, 'I', 'H', 'D', 'R', 0xff}
+
+		BeforeEach(func() {
+			env.chat.onTurn = func(dir string, _ agent.UserMessage) {
+				scratch := testScratchDir(dir)
+				_ = os.MkdirAll(filepath.Join(scratch, "out"), 0o755)
+				_ = os.WriteFile(filepath.Join(scratch, "out", "chart.png"), png, 0o644)
+				_ = os.WriteFile(filepath.Join(scratch, "notes.txt"), []byte(strings.Repeat("n", 500)), 0o644)
+				_ = os.Symlink(filepath.Join(dir, ".git", "HEAD"), filepath.Join(scratch, "leak"))
+			}
+		})
+
+		artifact := func(id, path string, maxBytes int64) (*v1.GetSessionArtifactResponse, error) {
+			return svc.GetSessionArtifact(ctx, &v1.GetSessionArtifactRequest{SessionId: id, Path: path, MaxBytes: maxBytes})
+		}
+
+		It("reads a scratch file from the running VM", func() {
+			svc = env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := start()
+			settlesAs(id, session.StateAwaitingInput)
+
+			resp, err := artifact(id, "out/chart.png", 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.Path).To(Equal("out/chart.png"))
+			Expect(resp.File.Exists).To(BeTrue())
+			Expect(resp.File.Mode).To(Equal(v1.FileMode_FILE_MODE_REGULAR))
+			Expect(resp.File.Content).To(Equal(png))
+			Expect(resp.MediaType).To(Equal("image/png"))
+
+			By("accepting the absolute path the agent names")
+			resp, err = artifact(id, "/home/kvarn/scratch/out/chart.png", 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.Path).To(Equal("out/chart.png"))
+			Expect(resp.File.Content).To(Equal(png))
+
+			By("cutting the content at the limit")
+			resp, err = artifact(id, "notes.txt", 100)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.File.Content).To(HaveLen(100))
+			Expect(resp.File.Size).To(Equal(int64(500)))
+			Expect(resp.File.Truncated).To(BeTrue())
+			Expect(resp.MediaType).To(Equal("text/plain"))
+
+			By("reporting a missing file without an error")
+			resp, err = artifact(id, "nope.txt", 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.File.Exists).To(BeFalse())
+			Expect(resp.MediaType).To(BeEmpty())
+
+			By("refusing a symlink out of the scratch directory")
+			_, err = artifact(id, "leak", 0)
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodePermissionDenied))
+		})
+
+		It("refuses a path outside the scratch directory", func() {
+			svc = env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := start()
+			settlesAs(id, session.StateAwaitingInput)
+			for _, path := range []string{"", "/etc/passwd", "../workspace/turn1.txt", "/home/kvarn/attachments/a.txt", "a//b"} {
+				_, err := artifact(id, path, 0)
+				Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument), "path %q", path)
+			}
+		})
+
+		It("refuses a session without a running VM and does not resume it", func() {
+			svc = env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := start()
+			settlesAs(id, session.StateAwaitingInput)
+			suspendNow(id)
+
+			_, err := artifact(id, "out/chart.png", 0)
+			Expect(connect.CodeOf(err)).To(Equal(connect.CodeFailedPrecondition))
+			Expect(err.Error()).To(ContainSubstring("suspended"))
+			Consistently(stateOf(id), "300ms").Should(Equal(session.StateSuspended))
+		})
+	})
+
 	Describe("WatchSessionDiff", func() {
 		type received struct {
 			msg *v1.GetSessionDiffResponse
