@@ -357,6 +357,12 @@ func (s *Service) resolveSpec(ctx context.Context, sess *session.Session) (jobSp
 		return jobSpec{}, err
 	}
 
+	// Background restores (answerPendingChats, a preview visit) can reach this
+	// on a service that has no project store, so this is an error and not a
+	// panic.
+	if s.projectStore == nil {
+		return jobSpec{}, errors.New("no project store is configured")
+	}
 	proj, err := s.projectStore.Get(ctx, sess.ProjectName)
 	if err != nil {
 		return jobSpec{}, fmt.Errorf("project %q: %w", sess.ProjectName, err)
