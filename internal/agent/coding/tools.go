@@ -37,6 +37,9 @@ var fileSafeTools = map[string]bool{
 	"list_tasks":     true,
 	"ask_user":       true,
 	"activate_skill": true,
+	// preview starts the serve steps again; what they write while they run
+	// is not a change this tool makes.
+	"preview": true,
 }
 
 // ToolMayChangeFiles reports whether a call of the named tool can change files
@@ -72,6 +75,10 @@ type CodingToolkit struct {
 	// sub-agent cannot end the parent's turn, and an autonomous run has
 	// nobody to ask.
 	ask *askState
+
+	// preview reads and restarts the session's preview. Only the parent loop
+	// of an interactive conversation that serves a preview sets it.
+	preview agent.PreviewControl
 
 	// viewModel is the model of the agent these tools serve. view_file checks
 	// a file against it before it adds the file to the conversation. Nil
@@ -257,6 +264,9 @@ func (t *CodingToolkit) Tools() []llms.ToolDef {
 	if t.ask != nil {
 		tools = append(tools, llms.NewToolDef(&askUserTool{state: t.ask}))
 	}
+	if t.preview != nil {
+		tools = append(tools, llms.NewToolDef(&previewTool{control: t.preview}))
+	}
 	return t.guard(tools)
 }
 
@@ -282,6 +292,9 @@ func (t *CodingToolkit) ReadOnlyTools() []llms.ToolDef {
 	}
 	if t.ask != nil {
 		tools = append(tools, llms.NewToolDef(&askUserTool{state: t.ask}))
+	}
+	if t.preview != nil {
+		tools = append(tools, llms.NewToolDef(&previewTool{control: t.preview}))
 	}
 	return t.guard(tools)
 }

@@ -196,6 +196,10 @@ type Context struct {
 	// PromptAttachmentPlanner chose them. The task message in Prompt already
 	// lists them.
 	PromptAttachments []attachment.File
+	// Preview is the preview an interactive session serves from its VM, or
+	// nil when it serves none. Only the parent of an interactive
+	// conversation uses it.
+	Preview *ChatPreview
 }
 
 // PromptAttachmentPlanner is implemented by an agent that can put files into

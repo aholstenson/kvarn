@@ -192,11 +192,21 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 		toolkit.ask = &askState{}
 		c.interactive = &interactiveState{}
 	}
+	preview := agentCtx.Preview
+	if !interactive || preview == nil || preview.Control == nil {
+		preview = nil
+	}
+	if preview != nil {
+		toolkit.preview = preview.Control
+	}
 	c.toolkit = toolkit
 
 	systemPrompt := mode.SystemPrompt(agentCtx.ProjectName, agentCtx.RepoURL, agentCtx.Branch, agentCtx.RepoContext, subAgents, agentCtx.PullRequest)
 	if mergeTarget != nil {
 		systemPrompt += MergeInstructions(mergeTarget.Branch)
+	}
+	if preview != nil {
+		systemPrompt += PreviewInstructions(preview.Sites)
 	}
 
 	maxOut := mainCfg.MaxOutputTokens
