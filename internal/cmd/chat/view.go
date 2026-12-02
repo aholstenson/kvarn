@@ -342,7 +342,11 @@ A message with more than one line:
   /interrupt           Stop the running turn. The session stays open.
   /suspend             Save the VM to disk and give back its capacity now.
   /resume              Get a live VM again for a suspended session.
-  /diff [MAX-BYTES]    Show the changes against the starting commit.
+  /diff [MAX-BYTES]    Show the changes against the starting commit, as of
+                       the last checkpoint.
+  /diff live [MAX]     Show the changes in the VM's workspace now, with the
+                       edits of a running turn. It says when it shows the
+                       last checkpoint instead, and why.
   /budget USD          Set the total the session may spend, up to its ceiling.
   /attach [D=]PATH...  Stage files for the next message (D: auto, vm, prompt,
                        both). Put a path with spaces in quotes.
@@ -380,19 +384,25 @@ func (v *view) command(ctx context.Context, line string) bool {
 	case "/resume":
 		v.report("Resume", wrap(v.oc.ResumeSession(callCtx, &v1.ResumeSessionRequest{SessionId: id})))
 	case "/diff":
-		var maxBytes int64
-		if arg != "" {
-			n, err := strconv.ParseInt(arg, 10, 64)
-			if err != nil || n < 0 {
-				fmt.Fprintln(v.term.errOut, "Usage: /diff [MAX-BYTES]")
-				break
-			}
-			maxBytes = n
+		live, maxBytes, err := parseDiffArgs(arg)
+		if err != nil {
+			fmt.Fprintln(v.term.errOut, "Usage: /diff [live] [MAX-BYTES]")
+			break
 		}
-		resp, err := v.oc.GetSessionDiff(callCtx, &v1.GetSessionDiffRequest{SessionId: id, MaxBytes: maxBytes})
+		resp, err := v.oc.GetSessionDiff(callCtx, &v1.GetSessionDiffRequest{
+			SessionId: id,
+			MaxBytes:  maxBytes,
+			Source:    contentSource(live),
+		})
 		if err != nil {
 			fmt.Fprintf(v.term.errOut, "Diff failed: %v\n", err)
 			break
+		}
+		if live {
+			// Say where the diff came from, because a live read can fall
+			// back to the checkpoint.
+			fmt.Fprintf(v.term.errOut, "== %s, revision %s ==\n", sourceName(resp.Source), shortRevision(resp.Revision))
+			printFallback(v.term.errOut, resp.FallbackReason)
 		}
 		printDiff(v.term.out, v.term.errOut, resp, false)
 	case "/budget":
@@ -438,6 +448,24 @@ func (v *view) command(ctx context.Context, line string) bool {
 		fmt.Fprintf(v.term.errOut, "Unknown command %s. Type /help for the commands, or start the line with // to send it as a message.\n", name)
 	}
 	return false
+}
+
+// parseDiffArgs reads the arguments of /diff: the word "live" and a largest
+// size in bytes, both optional and in any order.
+func parseDiffArgs(arg string) (live bool, maxBytes int64, err error) {
+	sized := false
+	for _, field := range strings.Fields(arg) {
+		if strings.EqualFold(field, "live") && !live {
+			live = true
+			continue
+		}
+		n, perr := strconv.ParseInt(field, 10, 64)
+		if perr != nil || n < 0 || sized {
+			return false, 0, fmt.Errorf("unexpected argument %q", field)
+		}
+		maxBytes, sized = n, true
+	}
+	return live, maxBytes, nil
 }
 
 // attach stages files for the next message. The files are checked together

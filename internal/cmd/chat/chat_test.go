@@ -42,6 +42,7 @@ type fakeOrchestrator struct {
 	sendRejections int
 	watchScripts   []func(kvarnv1connect.OrchestratorServiceWatchSessionServerStream) error
 	diff           *v1.GetSessionDiffResponse
+	diffReqs       []*v1.GetSessionDiffRequest
 	budgets        []float64
 
 	events chan *v1.SessionUpdate
@@ -171,7 +172,16 @@ func (f *fakeOrchestrator) raised() []float64 {
 
 func (f *fakeOrchestrator) GetSessionDiff(_ context.Context, req *v1.GetSessionDiffRequest) (*v1.GetSessionDiffResponse, error) {
 	f.record("diff")
+	f.mu.Lock()
+	f.diffReqs = append(f.diffReqs, req)
+	f.mu.Unlock()
 	return f.diff, nil
+}
+
+func (f *fakeOrchestrator) diffRequests() []*v1.GetSessionDiffRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*v1.GetSessionDiffRequest(nil), f.diffReqs...)
 }
 
 func (f *fakeOrchestrator) sent() []*v1.SendMessageRequest {
@@ -379,6 +389,35 @@ var _ = Describe("kvarn chat", func() {
 			Expect(s.output()).To(ContainSubstring("Submit requested (the session was awaiting_input)."))
 			Expect(s.output()).To(ContainSubstring("diff --git a/main.go b/main.go\n+fixed\n"))
 			Expect(fake.sent()).To(BeEmpty())
+		})
+
+		It("shows the live diff with /diff live and says where it came from", func() {
+			fake.diff = &v1.GetSessionDiffResponse{
+				Diff:           "diff --git a/main.go b/main.go\n+fixed\n",
+				ChangedPaths:   []string{"main.go"},
+				Source:         v1.SessionContentSource_SESSION_CONTENT_SOURCE_CHECKPOINT,
+				Revision:       "0123456789abcdef",
+				FallbackReason: "the session is suspended",
+			}
+			s := attach(false)
+			Eventually(s.out).Should(gbytes.Say("Chat with session s1"))
+
+			s.lines <- "/diff live 500"
+			s.lines <- "/diff"
+			s.lines <- "/diff live lots"
+			s.lines <- "/quit"
+			Eventually(s.done).Should(Receive(BeNil()))
+
+			reqs := fake.diffRequests()
+			Expect(reqs).To(HaveLen(2), "a /diff with a wrong argument asks for nothing")
+			Expect(reqs[0].Source).To(Equal(v1.SessionContentSource_SESSION_CONTENT_SOURCE_LIVE))
+			Expect(reqs[0].MaxBytes).To(Equal(int64(500)))
+			Expect(reqs[1].Source).To(Equal(v1.SessionContentSource_SESSION_CONTENT_SOURCE_CHECKPOINT))
+			Expect(s.errors()).To(ContainSubstring("== last checkpoint, revision 0123456789ab =="))
+			Expect(s.errors()).To(ContainSubstring("Showing the last checkpoint: the session is suspended."))
+			Expect(strings.Count(s.errors(), "== last checkpoint")).To(Equal(1), "only /diff live says where the diff came from")
+			Expect(s.errors()).To(ContainSubstring("Usage: /diff [live] [MAX-BYTES]"))
+			Expect(strings.Count(s.output(), "+fixed")).To(Equal(2))
 		})
 
 		It("sets the budget with /budget and reports a refusal", func() {

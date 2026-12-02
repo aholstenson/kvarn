@@ -336,6 +336,11 @@ kvarn chat file <session-id> src/app.go --live
 kvarn chat file <session-id> src/app.go --base
 ```
 
+In the chat, `/diff` shows the diff of the last checkpoint and `/diff live` the
+diff of the live workspace. `/diff live` writes a line before the diff that
+names its source and revision, and says why when it shows the last checkpoint
+instead. Both take a largest size in bytes, such as `/diff live 50000`.
+
 ## `kvarn modes`
 
 Lists the agent modes a job can run in. It talks to no orchestrator: the
