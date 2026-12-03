@@ -1,5 +1,91 @@
 # Changelog
 
+## [0.10.0](https://github.com/aholstenson/kvarn/compare/v0.9.0...v0.10.0) (2026-12-03)
+
+
+### Features
+
+* Add a timeline that measures sandbox boot phases ([02cbbe6](https://github.com/aholstenson/kvarn/commit/02cbbe661e107eea13b9cfb997903fadddd3b3e1))
+* Add an API to raise the budget of a chat session ([977d851](https://github.com/aholstenson/kvarn/commit/977d8514a949abc501b71b46ff4c2f7ca0bd26f7))
+* Add an interactive mode that asks the user when unsure ([83751f4](https://github.com/aholstenson/kvarn/commit/83751f4a28002be0a6193682dfd2ca886d3b8a7a))
+* Add the interactive session API and its events ([4741cce](https://github.com/aholstenson/kvarn/commit/4741cce883bb4cf3233eb64fc1c29df665d64117))
+* Bring a chat's preview back after resume and on visit ([d9d99f2](https://github.com/aholstenson/kvarn/commit/d9d99f20a3f49861edce3fdae7b92ca06fa34704))
+* Cap the spend of one chat turn and allow raising a cap ([a27e64d](https://github.com/aholstenson/kvarn/commit/a27e64d0f605a835769e4bf074fba4a57d79b3dc))
+* Chat with an interactive session from the CLI ([f9f4804](https://github.com/aholstenson/kvarn/commit/f9f480425db0a494250e1345bfdefb45bc0ea1a3))
+* Configure idle suspend and snapshot limits for chats ([c31211e](https://github.com/aholstenson/kvarn/commit/c31211efee16aa513a05cd1a4849240ccc91f2ff))
+* Delete a forge branch only while it holds a known commit ([f79acc3](https://github.com/aholstenson/kvarn/commit/f79acc3d7956330b6c4f206403345d6f2e2d1b00))
+* Delete abandoned delivery branches from the forge ([5e404ed](https://github.com/aholstenson/kvarn/commit/5e404ed0fe4eb3977579d215c390e49094e35558))
+* Follow a chat's diff and read its files in the CLI ([58db0b9](https://github.com/aholstenson/kvarn/commit/58db0b9f32144bfd86eeff09e2dddce42f770e01))
+* Give interactive sessions their own budget config ([f7a9860](https://github.com/aholstenson/kvarn/commit/f7a9860832af89f594c7db6bbc90a4d02b505b26))
+* Keep a sandbox usable across a VM suspend and resume ([61a74a5](https://github.com/aholstenson/kvarn/commit/61a74a5d725351291981025ce8ca27c2f9c3b3bf))
+* Keep interactive sessions, transcripts and messages ([cfaa996](https://github.com/aholstenson/kvarn/commit/cfaa996eb48cceb8bb9628061256afb9b506559d))
+* Let a chat serve a preview of its work ([551e3a9](https://github.com/aholstenson/kvarn/commit/551e3a98319ca9d8f8c05fdcff538283ec7f6acc))
+* Let a cost budget include spend from earlier turns ([7488d37](https://github.com/aholstenson/kvarn/commit/7488d37c06905b65ea5a9b1af07f6c2d0d47efb8))
+* Let a runner register again with its reconnect secret ([73d2e82](https://github.com/aholstenson/kvarn/commit/73d2e825a02eea64c1a1d4b7a92dc9be3d86e033))
+* Let clients read files from a chat's scratch dir ([57198b0](https://github.com/aholstenson/kvarn/commit/57198b006d2a8ef7e3a9417a8969e34c488d9365))
+* Let kvarn.yml name preview hosts for chats ([bc58b33](https://github.com/aholstenson/kvarn/commit/bc58b3323c4d623ed51b5e51dc9b912ceb84b360))
+* Let later messages ship files and record turn commits ([52bfe16](https://github.com/aholstenson/kvarn/commit/52bfe1630dc1eb64bbc6ca75d4ccb1dc5b128e8a))
+* Let operators set how long abandoned branches stay ([cc7d450](https://github.com/aholstenson/kvarn/commit/cc7d450bb7f7521cdf4548822d93b3f65aff4226))
+* Let the agent check and restart its chat preview ([5af1037](https://github.com/aholstenson/kvarn/commit/5af1037ec20ad94e39396048e45f31459cd70c1f))
+* Let the agent hold a multi-turn chat that survives restarts ([547b504](https://github.com/aholstenson/kvarn/commit/547b504f857d0a799fc248a6dbef4eed4189af5f))
+* Let the chat agent run on its own model slot ([04d69fa](https://github.com/aholstenson/kvarn/commit/04d69fac9f7f85cab540c015dae9a8318222506e))
+* Let the egress proxy CA be saved and loaded again ([f969e15](https://github.com/aholstenson/kvarn/commit/f969e158e8ec8bc96e3db25e5dfdadcec6c2a4c1))
+* Let users check and restart a chat's preview ([a973512](https://github.com/aholstenson/kvarn/commit/a97351221378facf2758e357bc922b6ddcd7e8b1))
+* Let VM providers offer pause and suspend ([05827d3](https://github.com/aholstenson/kvarn/commit/05827d3d7389ab8a151dc68d4483ae7d171f06a9))
+* Measure each boot phase inside the sandbox ([d745775](https://github.com/aholstenson/kvarn/commit/d745775108d6cdca26fe298c6fc6f17f6fa8b43e))
+* Move and copy VM disks without filling their holes ([3159e0b](https://github.com/aholstenson/kvarn/commit/3159e0bb1de9d39669067d2f8565d430a0f9a7f4))
+* Raise a chat budget with kvarn chat budget and /budget ([6b339c5](https://github.com/aholstenson/kvarn/commit/6b339c5c83fc75b838a5c6b967162998aabb3190))
+* Raise the budget of a chat session over the API ([09f03eb](https://github.com/aholstenson/kvarn/commit/09f03eb19871465eda4084ab9217aa3bd9fbb284))
+* Record raised chat budgets and budget events ([a956083](https://github.com/aholstenson/kvarn/commit/a956083e82bbe5063ee9995189a119c998320c20))
+* Record VM work as plain commits in a host clone ([12a248d](https://github.com/aholstenson/kvarn/commit/12a248d3414d1e288e5fef2524087c03a474d73c))
+* Remember branches a failed delivery left on the forge ([b53d73c](https://github.com/aholstenson/kvarn/commit/b53d73c33dd3006d7f297ee977c4703b54fe9537))
+* Renew the proxy CA of long-lived chat VMs ([dcafdd9](https://github.com/aholstenson/kvarn/commit/dcafdd9fc8578c4e0db8d00b8daf45f826a9f1e0))
+* Report each chat submit outcome as a typed event ([d044f1b](https://github.com/aholstenson/kvarn/commit/d044f1b5db6e3574cf4aeee7561a4d59ec3c411c))
+* Report how long each sandbox boot phase takes ([53b9225](https://github.com/aholstenson/kvarn/commit/53b92257d1ce2f5b1e7ffbeb68dc228c26f4071a))
+* Run interactive chat sessions with turns and submits ([ab2de47](https://github.com/aholstenson/kvarn/commit/ab2de473c9b6c55630355596014c271c3a513d02))
+* **runner:** Reconnect to the host when the bridge breaks ([86fccf7](https://github.com/aholstenson/kvarn/commit/86fccf71ce6bb7144edebe90d962f59455d80844))
+* Send boot timing to session watchers ([c4a9bf8](https://github.com/aholstenson/kvarn/commit/c4a9bf80cdcf13160eac0a35b62021c30499e438))
+* Send multi-line messages and files in kvarn chat ([176bca3](https://github.com/aholstenson/kvarn/commit/176bca3565fdf3674b1d2de8585268a6971ee0ac))
+* Show a chat's changes live while the agent works ([01b02ab](https://github.com/aholstenson/kvarn/commit/01b02ab5f4f9c4ff351dda0abc163d804a3639c4))
+* Show how long a sandbox boot took in session events ([5d96af5](https://github.com/aholstenson/kvarn/commit/5d96af50c449364e34fa7368fb3c3890cfe87931))
+* Show interactive session events when watching ([66f0614](https://github.com/aholstenson/kvarn/commit/66f0614f2a0a94402c034b3234d1124fec43cd5b))
+* Show the live diff in the chat view ([a6d9017](https://github.com/aholstenson/kvarn/commit/a6d90177d54b5c6fa671f0d82bbb66cdf7329455))
+* Stop chat turns at the turn cap and the session total ([e1e39ad](https://github.com/aholstenson/kvarn/commit/e1e39ad43069f676740fb778258812d513a455b7))
+* Store chat preview decisions and records ([8823ec8](https://github.com/aholstenson/kvarn/commit/8823ec85e4d9c01b0eb3269b0d871d39f1456a0e))
+* Suspend and resume interactive sessions ([9416fe9](https://github.com/aholstenson/kvarn/commit/9416fe94ba0422fc86ca41b39c866452acbb122a))
+* Suspend Linux VMs to disk and resume them ([54feb19](https://github.com/aholstenson/kvarn/commit/54feb199899937a2dadbe35a84c27dfb2476920f))
+* Suspend macOS VMs to disk and resume them ([3167cc8](https://github.com/aholstenson/kvarn/commit/3167cc875c5ae2102fbd0184a0d12fb71e5d972a))
+
+
+### Bug Fixes
+
+* Answer chat messages that waited when the host stopped ([9d2b79c](https://github.com/aholstenson/kvarn/commit/9d2b79c2ac539379a63f6dc696bc5693286974c1))
+* Apply operator preview limits to the preview VM ([3b56db7](https://github.com/aholstenson/kvarn/commit/3b56db7b91547c128c023ba5c4ce09cf662c6a66))
+* Check chat attachments against the chat's own model ([7f858f8](https://github.com/aholstenson/kvarn/commit/7f858f888379b5be9ba1cd1be5af90eedaacfde1))
+* Close the old preview shell when a chat resumes ([2e09575](https://github.com/aholstenson/kvarn/commit/2e0957553d19b3e1df70ddc835e0b89e97af4c34))
+* Deliver the chat workspace that passed validation ([e282d37](https://github.com/aholstenson/kvarn/commit/e282d37c101021daacf3985d9df4b071c2c01bf4))
+* Fail a chat restore cleanly without a project store ([03b1177](https://github.com/aholstenson/kvarn/commit/03b11779ce8aaaab7300161f85809f65733a5712))
+* Finish a chat delivery when the chat is cancelled ([9363132](https://github.com/aholstenson/kvarn/commit/936313220337ab3cf54e6297beb3d59091ecdfe2))
+* Keep /detach as leave and clear chat files with /unattach ([9a1d43a](https://github.com/aholstenson/kvarn/commit/9a1d43a5715999a0a04407bf34c000868271a113))
+* Keep chat deliveries and chats intact across a restart ([1ed324c](https://github.com/aholstenson/kvarn/commit/1ed324ce22f34b9fa3d6dc7f36c5fd629d877178))
+* Keep preview server workers alive through prompt checks ([ad150dd](https://github.com/aholstenson/kvarn/commit/ad150dd3cf0fb62d0bbaa6ffdbd07ffd8bd8ddb9))
+* Keep suspended chats asleep while the host drains ([371c576](https://github.com/aholstenson/kvarn/commit/371c57615aa9f52ad81bad1f126e619f8e6c13ce))
+* Let a chat submit again after a delivery failed midway ([fb54406](https://github.com/aholstenson/kvarn/commit/fb54406b3c6e365d6d63910386ddea804e960943))
+* Let a chat submit its work after the budget is spent ([6e9f583](https://github.com/aholstenson/kvarn/commit/6e9f5839ea439c68b4a084c452c40be8523281c4))
+* Pick VM vsock CIDs and ports at random ([00598d7](https://github.com/aholstenson/kvarn/commit/00598d7c6c052f188f670c6d1eb8f828df35f89c))
+* Quote chat messages sent during a delivery in the next submit ([17f6e70](https://github.com/aholstenson/kvarn/commit/17f6e70f15701c1b7fc88cc249eeb38f849bbe61))
+* Replace proxy leaf certificates before they expire ([befd27e](https://github.com/aholstenson/kvarn/commit/befd27edcf6f69a4fd23a1b5a97f8cba951f3b36))
+* Say why a chat submit is refused when one is running ([d3c7d26](https://github.com/aholstenson/kvarn/commit/d3c7d26e62f704792c2d213fa0ae5dac9215e0ef))
+* Stop a chat closed while the dispatcher claims it ([884009f](https://github.com/aholstenson/kvarn/commit/884009f65f51961899eea92a9d6a84c1102828b5))
+* Stop kvarn local from killing the orchestrator's VMs ([74d0263](https://github.com/aholstenson/kvarn/commit/74d0263a3f28adcffbfb85c0bfb6924e19a3410a))
+* Suspend a delivering chat session after a restart ([d0d8cba](https://github.com/aholstenson/kvarn/commit/d0d8cba22c87a976a2d1059ea876f7b8aa1ecf59))
+
+
+### Performance Improvements
+
+* Clone VM disks with reflinks on Btrfs and XFS ([be72c75](https://github.com/aholstenson/kvarn/commit/be72c75dbece9f01609472a4f9b06cbf33c20190))
+* Read only the asked part of a chat diff ([17194e6](https://github.com/aholstenson/kvarn/commit/17194e688891701d41cd88b294b5b3d7fcd7b6bc))
+
 ## [0.9.0](https://github.com/aholstenson/kvarn/compare/v0.8.0...v0.9.0) (2026-11-17)
 
 
