@@ -219,10 +219,11 @@ func (s *Service) SubmitSession(ctx context.Context, req *v1.SubmitSessionReques
 	if err != nil {
 		return nil, err
 	}
-	if err := run.requestSubmit(); err != nil {
+	submitID, err := run.requestSubmit()
+	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err.Error())
 	}
-	return &v1.SubmitSessionResponse{PreviousState: string(sess.State)}, nil
+	return &v1.SubmitSessionResponse{PreviousState: string(sess.State), SubmitId: submitID}, nil
 }
 
 // SuspendSession suspends a session that waits for input now, instead of
@@ -455,6 +456,8 @@ func interactiveEventToUpdate(e session.Event) *v1.SessionUpdate {
 		}
 	case session.BudgetEvent:
 		return budgetEventToUpdate(e)
+	case session.SubmitResultEvent:
+		return submitResultToUpdate(e)
 	case session.PreviewEvent:
 		sites := make([]*v1.SessionPreviewSite, 0, len(e.Sites))
 		for _, site := range e.Sites {

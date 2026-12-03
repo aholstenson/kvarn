@@ -35,8 +35,8 @@ const (
 	kindLifecycle       = "lifecycle"
 	kindCheckpoint      = "checkpoint"
 	kindBudget          = "budget"
-	// kindBootTiming is declared in boottiming.go and kindPreview in
-	// preview.go, each with its event.
+	// kindBootTiming is declared in boottiming.go, kindPreview in
+	// preview.go and kindSubmitResult in submit.go, each with its event.
 )
 
 // TurnEventKind is the durable kind of a TurnEvent. Exported for stores that
@@ -699,6 +699,9 @@ func encodeEvent(e Event) (kind string, payload []byte, durable bool, err error)
 	case PreviewEvent:
 		b, err := encodePreview(ev)
 		return kindPreview, b, true, err
+	case SubmitResultEvent:
+		b, err := encodeSubmitResult(ev)
+		return kindSubmitResult, b, true, err
 	default:
 		return "", nil, false, nil
 	}
@@ -905,6 +908,8 @@ func decodeEvent(kind string, payload []byte) (Event, error) {
 		return decodeBootTiming(payload)
 	case kindPreview:
 		return decodePreview(payload)
+	case kindSubmitResult:
+		return decodeSubmitResult(payload)
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", kind)
 	}
@@ -961,6 +966,8 @@ func trimmableLen(v any) int {
 		return len(p.Error)
 	case *lifecyclePayload:
 		return len(p.Error)
+	case *submitResultPayload:
+		return len(p.Message)
 	default:
 		return 0
 	}

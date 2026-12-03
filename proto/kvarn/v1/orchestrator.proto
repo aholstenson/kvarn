@@ -431,6 +431,7 @@ message SessionUpdate {
     BudgetEvent budget = 30;
     BootTiming boot_timing = 31;
     SessionPreview preview = 32;
+    SubmitResult submit_result = 33;
   }
 }
 
@@ -569,6 +570,92 @@ message SessionPreview {
 message SessionPreviewSite {
   string name = 1;
   string url = 2;
+}
+
+enum SubmitOutcome {
+  SUBMIT_OUTCOME_UNSPECIFIED = 0;
+  // The delivery landed: the commit is on the forge, and the pull request is
+  // open or has the new commit. Final.
+  SUBMIT_OUTCOME_DELIVERED = 1;
+  // The work did not change since the last submit, so nothing was delivered.
+  // Final.
+  SUBMIT_OUTCOME_NOTHING_NEW = 2;
+  // The session's mode delivers nowhere, or the project has no forge to
+  // deliver to, so nothing was delivered. Final.
+  SUBMIT_OUTCOME_NOTHING_DELIVERED = 3;
+  // A delivery attempt failed in a way that can pass later, such as a forge
+  // outage or a rate limit, and the next attempt is scheduled. Also sent
+  // when the host stopped during the first attempt; the next process
+  // continues the delivery. Not final: one final result follows.
+  SUBMIT_OUTCOME_RETRY_SCHEDULED = 4;
+  // The validation stopped the submit before the delivery: required steps
+  // still failed, or the turn that fixes them did not finish (a question, an
+  // interrupt, an error or the budget). Nothing was delivered. Final.
+  SUBMIT_OUTCOME_STOPPED = 5;
+  // The submit failed before the delivery started: the session had no VM or
+  // could not resume, a validation step could not run, the newest work could
+  // not be stored, or the delivery could not be prepared. Nothing was
+  // delivered. Final.
+  SUBMIT_OUTCOME_FAILED = 6;
+  // The delivery failed for good: the forge refused a step, the retry window
+  // ran out, or a stored delivery could not be read after a restart. Some
+  // steps can have landed; message says what the next submit does about a
+  // commit that reached the forge. Final.
+  SUBMIT_OUTCOME_DELIVERY_FAILED = 7;
+  // The delivery was cancelled. Steps that landed stay. Final.
+  SUBMIT_OUTCOME_CANCELLED = 8;
+  // The session closed, or its host stopped, before the submit handed its
+  // work to the delivery. Nothing was delivered. After a restart the session
+  // is suspended, and a new SubmitSession starts the submit again. Final.
+  SUBMIT_OUTCOME_INTERRUPTED = 9;
+}
+
+// SubmitResult reports how a SubmitSession of an interactive session ended,
+// so a client does not have to read the state message. The event comes before
+// the StateChange whose message shows the same text; a session that has
+// ended gets the event but no StateChange.
+//
+// Each accepted SubmitSession gets exactly one final result (final is true).
+// Before it, the submit can send any number of RETRY_SCHEDULED results while
+// its delivery waits to try again. The session goes back to
+// "awaiting_input" as soon as the delivery has the work, which is before the
+// push lands, so the state does not tell when a submit is done; the final
+// result does. A delivery goes on after the session ends and across a
+// restart of the orchestrator, so the final result can come after the
+// session is "completed" or "cancelled". A WatchSession stream ends with the
+// terminal state, so a client reads such a late result with
+// ListSessionEvents, or with a new WatchSession, which replays the history.
+// The event is durable, so a client that connects again with from_sequence
+// finds it in the history.
+message SubmitResult {
+  // The submit_id that SubmitSessionResponse returned for the submit. Empty
+  // only when the orchestrator could not tell which submit a result belongs
+  // to: a stored delivery that could not be read after a restart.
+  string submit_id = 1;
+  SubmitOutcome outcome = 2;
+  // True for the one result that ends the submit. Only RETRY_SCHEDULED is
+  // not final. A client that does not know an outcome uses this field.
+  bool final = 3;
+  // The text the session shows for the outcome, such as
+  // "Submitted: <url>" or "Submit stopped: required validation steps failed".
+  string message = 4;
+  // The pull request the submit delivered to. Set for DELIVERED when the
+  // mode delivers to a pull request, and for DELIVERY_FAILED when the commit
+  // reached that pull request before the failure.
+  string pull_request_url = 5;
+  // True when this submit opened the pull request. The first submit of a
+  // session opens it (unless the session started from a pull request); later
+  // submits add a commit to it.
+  bool pull_request_created = 6;
+  // The branch and the commit the delivery pushed. Set once the push landed:
+  // for DELIVERED, and for DELIVERY_FAILED after a push.
+  string branch = 7;
+  string commit = 8;
+  // For RETRY_SCHEDULED: the attempts made so far, when the next one starts,
+  // and when the delivery stops trying.
+  int32 attempts = 9;
+  google.protobuf.Timestamp next_attempt_at = 10;
+  google.protobuf.Timestamp retry_deadline = 11;
 }
 
 enum BootKind {
@@ -1060,7 +1147,10 @@ message InterruptSessionResponse {
 // FAILED_PRECONDITION; interrupt it or wait for the turn to end.
 //
 // The call returns once the submission is accepted. Its progress and the pull
-// request it opens arrive on WatchSession.
+// request it opens arrive on WatchSession. The session goes back to
+// "awaiting_input" when the delivery has the work, before the push lands.
+// The outcome arrives as a SubmitResult event with the submit_id of the
+// response; exactly one of them per submit is final.
 message SubmitSessionRequest {
   string session_id = 1;
 }
@@ -1068,6 +1158,9 @@ message SubmitSessionRequest {
 message SubmitSessionResponse {
   // State the session was in when the submission was accepted.
   string previous_state = 1;
+  // Identifies this submit. Every SubmitResult event of the submit carries
+  // it.
+  string submit_id = 2;
 }
 
 // SuspendSessionRequest suspends an interactive session now instead of when

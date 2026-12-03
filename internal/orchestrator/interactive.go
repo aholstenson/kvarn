@@ -281,6 +281,8 @@ type runCommand struct {
 	delivered *deliveredWork
 	// reason is why a suspend or a resume was asked for.
 	reason string
+	// submitID identifies a submit in the SubmitResult events it reports.
+	submitID string
 	// done, when set, is closed after the loop has handled the command.
 	done chan struct{}
 }
@@ -721,9 +723,9 @@ func (r *interactiveRun) loop() {
 			}
 		case commandSubmit:
 			if err := r.ensureLive(resumeReasonSubmit); err != nil {
-				r.setNote("Submit failed: the session could not resume: " + err.Error())
+				r.endSubmit(cmd.submitID, session.SubmitFailed, "Submit failed: the session could not resume: "+err.Error())
 			} else {
-				r.submit()
+				r.submit(cmd.submitID)
 			}
 		case commandSuspend:
 			r.suspend(cmd.reason)
@@ -1244,32 +1246,34 @@ func (r *interactiveRun) interrupt() bool {
 }
 
 // requestSubmit puts a submit in the mailbox when the session waits for input
-// with nothing else to do. It returns why it refused otherwise.
-func (r *interactiveRun) requestSubmit() error {
+// with nothing else to do, and returns the ID its SubmitResult events carry.
+// It returns why it refused otherwise.
+func (r *interactiveRun) requestSubmit() (string, error) {
 	if r.s.deliveries.owns(r.id) {
-		return errors.New("the previous submit is still being delivered; wait for it to finish")
+		return "", errors.New("the previous submit is still being delivered; wait for it to finish")
 	}
 	r.mu.Lock()
 	switch {
 	case !r.started:
 		r.mu.Unlock()
-		return errors.New("the session is still starting; submit once it waits for input")
+		return "", errors.New("the session is still starting; submit once it waits for input")
 	case r.busy == activitySubmit:
 		r.mu.Unlock()
-		return errors.New("a submit is running already")
+		return "", errors.New("a submit is running already")
 	case r.busy != activityIdle || r.hasWork():
 		r.mu.Unlock()
-		return errors.New("a turn is running; interrupt it or wait for it to end")
+		return "", errors.New("a turn is running; interrupt it or wait for it to end")
 	}
 	r.busy = activitySubmit
 	r.mu.Unlock()
-	if err := r.push(runCommand{kind: commandSubmit}); err != nil {
+	id := newSubmitID()
+	if err := r.push(runCommand{kind: commandSubmit, submitID: id}); err != nil {
 		r.mu.Lock()
 		r.busy = activityIdle
 		r.mu.Unlock()
-		return err
+		return "", err
 	}
-	return nil
+	return id, nil
 }
 
 // teardown ends the run after its context was cancelled. A close by the user
@@ -1280,6 +1284,7 @@ func (r *interactiveRun) requestSubmit() error {
 func (r *interactiveRun) teardown() {
 	s := r.s
 	cause := context.Cause(r.ctx)
+	r.interruptWaitingSubmits()
 	if !errors.Is(cause, errSessionEnded) && !errors.Is(cause, errJobCancelled) {
 		// The orchestrator is stopping with the session live, perhaps in the
 		// middle of a turn. The work so far becomes the checkpoint a later

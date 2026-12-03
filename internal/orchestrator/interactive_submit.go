@@ -8,6 +8,9 @@ import (
 	"os"
 	"strings"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/agent/cost"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
@@ -47,19 +50,20 @@ const (
 // keep working after the submit, and the host clone stays, because the next
 // submit builds on it. The delivery works on a copy of the clone, so the
 // delivery worker can keep that copy for as long as its retries take.
-func (r *interactiveRun) submit() {
+//
+// Every way out of submit reports one SubmitResult for submitID, except a
+// hand-off to the delivery worker, which then reports the outcome itself.
+func (r *interactiveRun) submit(submitID string) {
 	s, log := r.s, r.log
-	note := func(msg string) {
-		r.mu.Lock()
-		r.note = msg
-		r.mu.Unlock()
+	end := func(outcome session.SubmitOutcome, msg string) {
+		r.endSubmit(submitID, outcome, msg)
 	}
 
 	r.mu.Lock()
 	conv, sb := r.conv, r.sandbox
 	r.mu.Unlock()
 	if conv == nil || sb == nil {
-		note("Submit failed: the session has no VM")
+		end(session.SubmitFailed, "Submit failed: the session has no VM")
 		return
 	}
 	overBudget := r.tracker.OverBudget()
@@ -94,24 +98,25 @@ func (r *interactiveRun) submit() {
 	}
 	outcome, err := loop.run(r.ctx, s)
 	if r.ctx.Err() != nil {
+		r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
 		return
 	}
 	var runErr *validationRunError
 	switch {
 	case errors.Is(err, errSubmitStopped), errors.Is(err, errSubmitBudget):
-		note("Submit stopped: " + err.Error())
+		end(session.SubmitStopped, "Submit stopped: "+err.Error())
 		return
 	case errors.As(err, &runErr):
-		note("Submit failed: " + runErr.Error())
+		end(session.SubmitFailed, "Submit failed: "+runErr.Error())
 		return
 	case overBudget && errors.Is(err, errValidationExhausted):
-		note("Submit stopped: required validation steps failed, and the session's budget is spent, so the agent cannot fix them; raise the budget and submit again")
+		end(session.SubmitStopped, "Submit stopped: required validation steps failed, and the session's budget is spent, so the agent cannot fix them; raise the budget and submit again")
 		return
 	case err != nil:
-		note("Submit stopped: " + err.Error())
+		end(session.SubmitStopped, "Submit stopped: "+err.Error())
 		return
 	case outcome.requiredFailed:
-		note("Submit stopped: required validation steps failed")
+		end(session.SubmitStopped, "Submit stopped: required validation steps failed")
 		return
 	}
 
@@ -123,7 +128,7 @@ func (r *interactiveRun) submit() {
 	r.mu.Unlock()
 	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
 	if err != nil {
-		note("Submit failed: the newest work could not be stored: " + err.Error())
+		end(session.SubmitFailed, "Submit failed: the newest work could not be stored: "+err.Error())
 		return
 	}
 	if sha != previous {
@@ -142,11 +147,76 @@ func (r *interactiveRun) submit() {
 		}
 	}
 
-	if err := r.deliver(conv, result, outcome); err != nil {
+	if err := r.deliver(submitID, conv, result, outcome); err != nil {
 		log.Error("submit failed", "error", err)
-		note("Submit failed: " + err.Error())
+		end(session.SubmitFailed, "Submit failed: "+err.Error())
 	}
 }
+
+// endSubmit records how a submit ended before the delivery worker had it:
+// the session shows msg when it next waits, and a SubmitResult reports the
+// outcome. A submit that failed because the session is closing reports
+// SubmitInterrupted, because the failure only follows from the close.
+func (r *interactiveRun) endSubmit(submitID string, outcome session.SubmitOutcome, msg string) {
+	r.setNote(msg)
+	if outcome == session.SubmitFailed && r.ctx.Err() != nil {
+		outcome, msg = session.SubmitInterrupted, r.interruptedSubmitMessage()
+	}
+	r.emitSubmitResult(submitID, outcome, msg)
+}
+
+// emitSubmitResult reports an outcome of a submit that has no delivery
+// details.
+func (r *interactiveRun) emitSubmitResult(submitID string, outcome session.SubmitOutcome, msg string) {
+	r.s.emitSubmitResult(session.SubmitResultEvent{SessionID: r.id, SubmitID: submitID, Outcome: outcome, Message: msg})
+}
+
+// interruptedSubmitMessage says why a submit ended without a delivery when
+// the run's context ended under it.
+func (r *interactiveRun) interruptedSubmitMessage() string {
+	cause := context.Cause(r.ctx)
+	if errors.Is(cause, errSessionEnded) || errors.Is(cause, errJobCancelled) {
+		return "Submit interrupted: the session closed before the delivery started"
+	}
+	return "Submit interrupted: the host stopped before the delivery started; submit again once the session resumes"
+}
+
+// interruptWaitingSubmits reports the submits that are still in the mailbox,
+// or held for a drain, when the run ends. No later process runs them, so
+// without this their clients would wait for a result that never comes.
+func (r *interactiveRun) interruptWaitingSubmits() {
+	r.mu.Lock()
+	var ids []string
+	for _, cmds := range [][]runCommand{r.queue, r.held} {
+		for _, cmd := range cmds {
+			if cmd.kind == commandSubmit {
+				ids = append(ids, cmd.submitID)
+			}
+		}
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		r.emitSubmitResult(id, session.SubmitInterrupted, r.interruptedSubmitMessage())
+	}
+}
+
+// emitSubmitResult records a SubmitResult. A failure is only logged: the
+// session's state message says the same thing.
+func (s *Service) emitSubmitResult(ev session.SubmitResultEvent) {
+	if err := s.sessionMgr.EmitEvent(context.Background(), ev.SessionID, ev); err != nil {
+		slog.Warn("could not record the submit result",
+			"session_id", ev.SessionID, "submit_id", ev.SubmitID, "outcome", ev.Outcome, "error", err)
+	}
+}
+
+// newSubmitID makes the ID of one submit.
+func newSubmitID() string {
+	return newRunToken()
+}
+
+// submitWaitsNote is what the session shows when the first attempt of a
+// delivery did not land and the delivery goes on after the submit.
+const submitWaitsNote = "Submitted; the delivery waits to try again"
 
 // summarize writes the title and description of the submit. A summary that
 // fails gives the default text; one the budget stopped says so.
@@ -171,7 +241,7 @@ func (r *interactiveRun) summarize(conv agent.InteractiveConversation) *agent.Re
 // deliver hands the work since the last submit to the delivery path. It
 // returns an error only for a failure before the delivery worker has it; the
 // worker reports its own outcome through noteInteractiveDelivery.
-func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome) error {
+func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome) error {
 	s, log := r.s, r.log
 	parent, pr, err := r.submitBase()
 	if err != nil {
@@ -195,9 +265,7 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 			return fmt.Errorf("compare with the last submit: %w", err)
 		}
 		if len(paths) == 0 {
-			r.mu.Lock()
-			r.note = "Nothing new to submit"
-			r.mu.Unlock()
+			r.endSubmit(submitID, session.SubmitNothingNew, "Nothing new to submit")
 			return nil
 		}
 	}
@@ -261,12 +329,11 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 		return err
 	}
 	if plan == nil {
-		r.mu.Lock()
-		r.note = "Submit delivered nothing: the mode delivers nowhere, or the project has no forge to deliver to"
-		r.mu.Unlock()
+		r.endSubmit(submitID, session.SubmitNothingDelivered, "Submit delivered nothing: the mode delivers nowhere, or the project has no forge to deliver to")
 		return nil
 	}
 	plan.Interactive = true
+	plan.SubmitID = submitID
 	plan.ClonePath = r.clonePath
 	plan.RequestsThrough = requestsThrough
 	plan.WorklogEntries = len(worklog)
@@ -286,10 +353,9 @@ func (r *interactiveRun) deliver(conv agent.InteractiveConversation, result *age
 	}
 	extras.jobCtx = r.ctx
 	handedOff = true
+	// From here the delivery worker reports the results of the submit.
 	if s.deliveries.start(plan, copyDir, extras, log) {
-		r.mu.Lock()
-		r.note = "Submitted; the delivery waits to try again"
-		r.mu.Unlock()
+		r.setNote(submitWaitsNote)
 	}
 	return nil
 }
@@ -343,8 +409,10 @@ func (c *commitChanges) ExtractChanges(context.Context, string) error { return n
 func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult, deliverErr error) {
 	ctx := context.Background()
 	var msg string
+	var outcome session.SubmitOutcome
 	switch res {
 	case attemptDelivered:
+		outcome = session.SubmitDelivered
 		// The clone is gone when the session ended while its delivery was
 		// under way; nothing builds on it then.
 		if plan.Push != nil && plan.ClonePath != "" && dirExists(plan.ClonePath) {
@@ -361,13 +429,16 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 			msg = "Submitted: " + url
 		}
 	case attemptCancelled:
+		outcome = session.SubmitCancelled
 		msg = "Delivery cancelled"
 	default:
+		outcome = session.SubmitDeliveryFailed
 		msg = "Delivery failed: " + describeDeliveryError(deliverErr)
 		if plan.Push != nil && plan.Progress.Pushed {
 			msg += recoverPushedDelivery(ctx, plan)
 		}
 	}
+	s.emitSubmitResult(deliveryResult(plan, outcome, msg))
 	var delivered *deliveredWork
 	if res == attemptDelivered {
 		delivered = &deliveredWork{
@@ -377,6 +448,32 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 		}
 	}
 	s.noteInteractive(plan.SessionID, msg, delivered)
+}
+
+// deliveryResult is the SubmitResult of an interactive delivery, with what
+// its progress says about the forge: the commit once it is pushed, and the
+// pull request once the commit is on it.
+func deliveryResult(plan *deliveryPlan, outcome session.SubmitOutcome, msg string) session.SubmitResultEvent {
+	ev := session.SubmitResultEvent{
+		SessionID: plan.SessionID,
+		SubmitID:  plan.SubmitID,
+		Outcome:   outcome,
+		Message:   msg,
+	}
+	p := plan.Progress
+	ev.PullRequestCreated = plan.PullRequest != nil && p.PRRef != ""
+	if plan.Push != nil && p.Pushed {
+		ev.Branch, ev.Commit = plan.Push.Branch, plan.Push.Commit
+	}
+	switch {
+	case p.PRURL != "":
+		ev.PullRequestURL = p.PRURL
+	case plan.Push != nil && plan.Push.PRURL != "" && p.Pushed:
+		// A follow-up commit names its pull request from the start, so the
+		// URL counts only once the commit is on it.
+		ev.PullRequestURL = plan.Push.PRURL
+	}
+	return ev
 }
 
 // recoverPushedDelivery makes the next submit of a session work after a
@@ -430,4 +527,54 @@ func (s *Service) noteInteractive(sessionID, msg string, delivered *deliveredWor
 		return
 	}
 	_ = s.sessionMgr.UpdateState(ctx, sessionID, sess.State, msg)
+}
+
+// submitResultToUpdate converts a SubmitResultEvent into its wire form.
+func submitResultToUpdate(e session.SubmitResultEvent) *v1.SessionUpdate {
+	res := &v1.SubmitResult{
+		SubmitId:           e.SubmitID,
+		Outcome:            submitOutcomeToProto(e.Outcome),
+		Final:              e.Outcome.Final(),
+		Message:            e.Message,
+		PullRequestUrl:     e.PullRequestURL,
+		PullRequestCreated: e.PullRequestCreated,
+		Branch:             e.Branch,
+		Commit:             e.Commit,
+		Attempts:           int32(e.Attempts),
+	}
+	if !e.NextAttemptAt.IsZero() {
+		res.NextAttemptAt = timestamppb.New(e.NextAttemptAt)
+	}
+	if !e.Deadline.IsZero() {
+		res.RetryDeadline = timestamppb.New(e.Deadline)
+	}
+	return &v1.SessionUpdate{
+		SessionId: e.SessionID,
+		Event:     &v1.SessionUpdate_SubmitResult{SubmitResult: res},
+	}
+}
+
+func submitOutcomeToProto(o session.SubmitOutcome) v1.SubmitOutcome {
+	switch o {
+	case session.SubmitDelivered:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_DELIVERED
+	case session.SubmitNothingNew:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_NOTHING_NEW
+	case session.SubmitNothingDelivered:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_NOTHING_DELIVERED
+	case session.SubmitRetryScheduled:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_RETRY_SCHEDULED
+	case session.SubmitStopped:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_STOPPED
+	case session.SubmitFailed:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_FAILED
+	case session.SubmitDeliveryFailed:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_DELIVERY_FAILED
+	case session.SubmitCancelled:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_CANCELLED
+	case session.SubmitInterrupted:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_INTERRUPTED
+	default:
+		return v1.SubmitOutcome_SUBMIT_OUTCOME_UNSPECIFIED
+	}
 }

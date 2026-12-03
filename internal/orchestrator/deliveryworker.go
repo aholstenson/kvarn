@@ -211,6 +211,12 @@ func (w *deliveryWorker) start(plan *deliveryPlan, cloneDir string, extras *deli
 		}()
 		return true
 	case attemptStopped:
+		if plan.Interactive {
+			// The next process makes the attempt this one could not finish.
+			ev := deliveryResult(plan, session.SubmitRetryScheduled, submitWaitsNote)
+			ev.Attempts, ev.NextAttemptAt, ev.Deadline = d.Attempts, d.NextAttemptAt, d.Deadline
+			w.s.emitSubmitResult(ev)
+		}
 		w.release(plan.SessionID, od)
 		return true
 	default:
@@ -254,12 +260,19 @@ func (w *deliveryWorker) resume() {
 		var plan deliveryPlan
 		if err := json.Unmarshal(d.Plan, &plan); err != nil {
 			w.drop(d.SessionID)
+			const droppedMsg = "Delivery dropped: the stored delivery could not be read after a restart; submit again"
+			if sess.Interactive {
+				// The submit ends here, also for a session that has ended.
+				// Only the plan names the submit, so the result cannot.
+				w.s.emitSubmitResult(session.SubmitResultEvent{
+					SessionID: d.SessionID, Outcome: session.SubmitDeliveryFailed, Message: droppedMsg,
+				})
+			}
 			switch {
 			case sess.State.IsTerminal():
 			case sess.Interactive:
 				log.Error("stored delivery of an interactive session cannot be read; dropping it", "error", err)
-				_ = mgr.UpdateState(ctx, d.SessionID, sess.State,
-					"Delivery dropped: the stored delivery could not be read after a restart; submit again")
+				_ = mgr.UpdateState(ctx, d.SessionID, sess.State, droppedMsg)
 			default:
 				log.Error("stored delivery cannot be read; failing the run", "error", err)
 				_ = mgr.Fail(ctx, d.SessionID, fmt.Errorf("deliver: stored delivery cannot be read: %w", err))
@@ -425,6 +438,9 @@ func (w *deliveryWorker) attempt(
 	msg := fmt.Sprintf("Delivery failed (%s); retrying in %s (attempt %d), until %s",
 		describeDeliveryError(err), wait.Round(time.Second), d.Attempts+1, d.Deadline.Format("15:04 MST"))
 	if plan.Interactive {
+		ev := deliveryResult(plan, session.SubmitRetryScheduled, msg)
+		ev.Attempts, ev.NextAttemptAt, ev.Deadline = d.Attempts, d.NextAttemptAt, d.Deadline
+		w.s.emitSubmitResult(ev)
 		// The session goes on while its delivery waits, so its state is the
 		// run's to set.
 		w.s.noteInteractive(plan.SessionID, msg, nil)

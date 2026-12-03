@@ -342,6 +342,39 @@ diff of the live workspace. `/diff live` writes a line before the diff that
 names its source and revision, and says why when it shows the last checkpoint
 instead. Both take a largest size in bytes, such as `/diff live 50000`.
 
+### Results of a submit
+
+`kvarn chat submit` and `/submit` return when the orchestrator accepts the
+submit. The submit then validates the work, writes a summary and hands the
+work to the delivery. The session waits for input again as soon as the
+delivery has the work, which is before the push lands. The session's message
+says how the submit ended, such as `Submitted: <url>` or
+`Submit stopped: required validation steps failed`.
+
+A program that follows a session over the API reads the outcome from the
+`SubmitResult` event of `WatchSession` instead of from that message.
+`SubmitSession` returns a `submit_id`, and every `SubmitResult` of the submit
+carries it. Each submit gets exactly one result with `final` set. Before it, a
+delivery that waits to try again sends results with the outcome
+`RETRY_SCHEDULED`, which say when the next attempt starts. The outcomes are:
+
+| Outcome | Final | Meaning |
+| --- | --- | --- |
+| `DELIVERED` | yes | The commit is on the forge. `pull_request_url`, `branch` and `commit` are set; `pull_request_created` says whether this submit opened the pull request or added a commit to it. |
+| `NOTHING_NEW` | yes | Nothing changed since the last submit. |
+| `NOTHING_DELIVERED` | yes | The mode delivers nowhere, or the project has no forge. |
+| `RETRY_SCHEDULED` | no | A delivery attempt failed in a way that can pass later. `attempts`, `next_attempt_at` and `retry_deadline` are set. |
+| `STOPPED` | yes | The validation stopped the submit. Nothing was delivered. |
+| `FAILED` | yes | The submit failed before the delivery started. Nothing was delivered. |
+| `DELIVERY_FAILED` | yes | The delivery failed for good. Steps that landed stay; the message says what the next submit does about them. |
+| `CANCELLED` | yes | The delivery was cancelled. |
+| `INTERRUPTED` | yes | The session ended, or the orchestrator stopped, before the delivery had the work. |
+
+A delivery goes on when the session ends and when the orchestrator restarts,
+so the final result can come after the session is `completed`. The event is
+recorded, so `ListSessionEvents` and a `WatchSession` from an earlier
+sequence return it.
+
 ## `kvarn modes`
 
 Lists the agent modes a job can run in. It talks to no orchestrator: the

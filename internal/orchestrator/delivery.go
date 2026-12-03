@@ -54,6 +54,9 @@ type deliveryPlan struct {
 	RequestsThrough int64  `json:"requests_through,omitempty"`
 	WorklogEntries  int    `json:"worklog_entries,omitempty"`
 	RunToken        string `json:"run_token,omitempty"`
+	// SubmitID is the interactive submit the delivery carries. Every
+	// SubmitResult the delivery reports names it.
+	SubmitID string `json:"submit_id,omitempty"`
 
 	Push        *pushStep        `json:"push,omitempty"`
 	PullRequest *pullRequestStep `json:"pull_request,omitempty"`
