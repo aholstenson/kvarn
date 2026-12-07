@@ -131,10 +131,17 @@ func DetachHead(ctx context.Context, repoDir, rev string) error {
 }
 
 // CopyRepo makes dest a copy of the local repository src with no files
-// checked out. The objects are hard-linked where the filesystem allows it, so
-// a copy costs little, and the copy does not depend on src afterwards: src can
-// be deleted while the copy is still in use. The copy has no remote, for the
-// reason SanitizeClone gives.
+// checked out. The copy has every ref of src and every commit those refs
+// reach, and it does not depend on src afterwards: src can be deleted while
+// the copy is still in use. The copy has no remote, for the reason
+// SanitizeClone gives.
+//
+// The objects are hard-linked where the filesystem allows it, so a copy costs
+// little. A shallow src is the exception: git then ignores --local and
+// transfers a pack, which carries only the commits that the branches reach.
+// The fetch after the clone brings the other refs and their commits, such as
+// a commit recorded only under refs/kvarn/. For a src that is not shallow the
+// objects are already there, and the fetch only writes the refs.
 func CopyRepo(ctx context.Context, src, dest string) error {
 	if _, err := Run(ctx, Cmd{
 		Sub:      "clone",
@@ -142,6 +149,17 @@ func CopyRepo(ctx context.Context, src, dest string) error {
 		Operands: []string{src, dest},
 	}); err != nil {
 		return fmt.Errorf("copy repository: %w", err)
+	}
+	// --update-head-ok because the clone has the branch HEAD names, and the
+	// refspec writes it again with the same commit. --update-shallow because
+	// a ref of a shallow src can reach a shallow boundary the branches do not.
+	if _, err := Run(ctx, Cmd{
+		Dir:      dest,
+		Sub:      "fetch",
+		Flags:    []string{"--no-tags", "--quiet", "--update-head-ok", "--update-shallow"},
+		Operands: []string{src, "+refs/*:refs/*"},
+	}); err != nil {
+		return fmt.Errorf("copy the refs of the repository: %w", err)
 	}
 	return SanitizeClone(ctx, dest)
 }

@@ -93,6 +93,40 @@ var _ = Describe("Snapshot commits", func() {
 		Expect(diff).To(ContainSubstring("+b"))
 	})
 
+	It("copies a shallow repository with commits that no branch reaches", func() {
+		// Two commits, so a depth-1 clone has a shallow boundary.
+		Expect(os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a2\n"), 0o644)).To(Succeed())
+		snapshot("second")
+		shallow := filepath.Join(GinkgoT().TempDir(), "shallow")
+		runGit(repo, "clone", "--quiet", "--no-local", "--depth", "1", "--single-branch", "file://"+repo, shallow)
+		shallowBase := runGit(shallow, "rev-parse", "HEAD")
+
+		// A commit off the branch that only a kvarn ref names, as the last
+		// submitted squash is, and a checkpoint on the branch.
+		Expect(os.WriteFile(filepath.Join(shallow, "s.txt"), []byte("s\n"), 0o644)).To(Succeed())
+		runGit(shallow, "add", "-A")
+		tree := runGit(shallow, "write-tree")
+		squash := runGit(shallow, "-c", "user.name=T", "-c", "user.email=t@t", "commit-tree", tree, "-p", shallowBase, "-m", "squash")
+		runGit(shallow, "update-ref", "refs/kvarn/submitted", squash)
+		Expect(os.WriteFile(filepath.Join(shallow, "c.txt"), []byte("c\n"), 0o644)).To(Succeed())
+		checkpoint, _, err := scmgit.SnapshotCommit(ctx, scmgit.SnapshotCommitOpts{
+			RepoDir: shallow, Message: "checkpoint", AuthorName: "kvarn", AuthorEmail: "kvarn@example.com",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		dest := filepath.Join(GinkgoT().TempDir(), "copy")
+		Expect(scmgit.CopyRepo(ctx, shallow, dest)).To(Succeed())
+		Expect(scmgit.ResetWorktree(ctx, dest, checkpoint)).To(Succeed())
+		Expect(scmgit.DetachHead(ctx, dest, squash)).To(Succeed())
+		Expect(runGit(dest, "rev-parse", "HEAD")).To(Equal(squash))
+		Expect(runGit(dest, "remote")).To(BeEmpty())
+
+		// The copy must not depend on its source.
+		Expect(os.RemoveAll(shallow)).To(Succeed())
+		Expect(runGit(dest, "cat-file", "-t", squash)).To(Equal("commit"))
+		Expect(runGit(dest, "cat-file", "-t", checkpoint)).To(Equal("commit"))
+	})
+
 	It("cuts a diff at a limit and still lists every path", func() {
 		Expect(os.WriteFile(filepath.Join(repo, "big.txt"), []byte(strings.Repeat("line of text\n", 20000)), 0o644)).To(Succeed())
 		Expect(os.WriteFile(filepath.Join(repo, "z.txt"), []byte("z\n"), 0o644)).To(Succeed())
