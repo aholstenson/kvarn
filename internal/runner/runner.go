@@ -279,43 +279,50 @@ func (h *Handler) Exec(ctx context.Context, msg *v1.ExecRequest) (*v1.ExecRespon
 // the one it resolves to — so a symlinked workspace still recognizes its own
 // files. Anything genuinely outside is still rejected.
 func safePath(workingDir, path string) (string, error) {
+	_, joined, err := resolveBeneath(workingDir, path)
+	return joined, err
+}
+
+// resolveBeneath is safePath that also returns the working directory with its
+// symlinks resolved, which is the directory the joined path is inside.
+func resolveBeneath(workingDir, path string) (dir, joined string, err error) {
 	if path == "" {
-		return "", connect.NewError(connect.CodeInvalidArgument, "path must not be empty")
+		return "", "", connect.NewError(connect.CodeInvalidArgument, "path must not be empty")
 	}
 
 	// Resolve the working directory fully (handles symlinks like macOS /tmp -> /private/tmp)
 	absDir, err := filepath.Abs(workingDir)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	resolvedDir, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	rel := path
 	if filepath.IsAbs(rel) {
 		inside, ok := relativeToAny(rel, resolvedDir, absDir)
 		if !ok {
-			return "", connect.Errorf(connect.CodeInvalidArgument,
+			return "", "", connect.Errorf(connect.CodeInvalidArgument,
 				"absolute path %s is outside the working directory %s; pass a path relative to it", path, absDir)
 		}
 		rel = inside
 	}
 
 	// Clean the joined path without following symlinks first
-	joined := filepath.Clean(filepath.Join(resolvedDir, rel))
+	joined = filepath.Clean(filepath.Join(resolvedDir, rel))
 
 	// Check the cleaned path stays within the working directory
 	if joined == resolvedDir {
-		return "", connect.Errorf(connect.CodeInvalidArgument,
+		return "", "", connect.Errorf(connect.CodeInvalidArgument,
 			"path %s is the working directory itself, not a file", path)
 	}
 	if !strings.HasPrefix(joined, withSeparator(resolvedDir)) {
-		return "", connect.NewError(connect.CodeInvalidArgument, "path escapes working directory")
+		return "", "", connect.NewError(connect.CodeInvalidArgument, "path escapes working directory")
 	}
 
-	return joined, nil
+	return resolvedDir, joined, nil
 }
 
 // relativeToAny returns path relative to the first of dirs that contains it,
@@ -435,21 +442,15 @@ func (h *Handler) ReadFile(ctx context.Context, msg *v1.ReadFileRequest) (*v1.Re
 		return nil, connect.NewError(connect.CodeInvalidArgument, "working_dir is required")
 	}
 
-	resolved, err := safePath(msg.WorkingDir, msg.Path)
+	b, err := openBeneath(msg.WorkingDir, msg.Path)
 	if err != nil {
 		return nil, err
 	}
+	defer b.Close()
 
-	content, err := readAnchorableFile(resolved)
+	content, err := readAnchorableFile(b.root, b.rel)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, connect.Errorf(connect.CodeNotFound, "file not found: %s", msg.Path)
-		}
-		var ae *AnchoredError
-		if errors.As(err, &ae) {
-			return nil, ae.toConnectError()
-		}
-		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+		return nil, fileError(err, msg.Path)
 	}
 
 	resp, anchoredErr := buildReadResponse(content, int(msg.StartLine), int(msg.EndLine))
@@ -523,30 +524,24 @@ func (h *Handler) EditFile(ctx context.Context, msg *v1.EditFileRequest) (*v1.Ed
 		return nil, connect.NewError(connect.CodeInvalidArgument, "operations must not be empty")
 	}
 
-	resolved, err := safePath(msg.WorkingDir, msg.Path)
+	b, err := openBeneath(msg.WorkingDir, msg.Path)
 	if err != nil {
 		return nil, err
 	}
+	defer b.Close()
 
-	mu := pathMutex(resolved)
+	mu := pathMutex(b.resolved)
 	mu.Lock()
 	defer mu.Unlock()
 
-	info, err := os.Stat(resolved)
+	info, err := b.root.Stat(b.rel)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, connect.Errorf(connect.CodeNotFound, "file not found: %s", msg.Path)
-		}
-		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+		return nil, fileError(err, msg.Path)
 	}
 
-	content, err := readAnchorableFile(resolved)
+	content, err := readAnchorableFile(b.root, b.rel)
 	if err != nil {
-		var ae *AnchoredError
-		if errors.As(err, &ae) {
-			return nil, ae.toConnectError()
-		}
-		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+		return nil, fileError(err, msg.Path)
 	}
 
 	if vErr := validateFileContent(content); vErr != nil {
@@ -715,12 +710,12 @@ func (h *Handler) EditFile(ctx context.Context, msg *v1.EditFileRequest) (*v1.Ed
 		updated = joinLines(newLines, newline, false)
 	}
 
-	if err := writeFileAtomic(resolved, updated, info.Mode()); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+	if err := writeFileAtomic(b.root, b.rel, updated, info.Mode()); err != nil {
+		return nil, fileError(err, msg.Path)
 	}
 	// The atomic write replaces the file with one the runner created, so the
 	// edit would otherwise hand a workspace file to root.
-	h.chownToKvarn(resolved, "")
+	h.chownBeneath(b, "")
 
 	contextLines := int(msg.ContextLines)
 	if contextLines <= 0 {
@@ -780,12 +775,13 @@ func (h *Handler) WriteFile(ctx context.Context, msg *v1.WriteFileRequest) (*v1.
 		return nil, connect.NewError(connect.CodeInvalidArgument, "working_dir is required")
 	}
 
-	resolved, err := safePath(msg.WorkingDir, msg.Path)
+	b, err := openBeneath(msg.WorkingDir, msg.Path)
 	if err != nil {
 		return nil, err
 	}
+	defer b.Close()
 
-	mu := pathMutex(resolved)
+	mu := pathMutex(b.resolved)
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -808,30 +804,27 @@ func (h *Handler) WriteFile(ctx context.Context, msg *v1.WriteFileRequest) (*v1.
 		mode = 0o644
 	}
 
-	dir := filepath.Dir(resolved)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+	dir := filepath.Dir(b.rel)
+	if err := b.root.MkdirAll(dir, 0o755); err != nil {
+		return nil, fileError(err, msg.Path)
 	}
 
-	existing, statErr := os.Stat(resolved)
+	existing, statErr := b.root.Stat(b.rel)
 	if msg.ExpectedVersion == "" {
 		if statErr == nil {
 			ae := &AnchoredError{Code: ErrInvalidOperation, Detail: "file exists; pass expected_version to overwrite"}
 			return nil, ae.toConnectError()
 		}
 		if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, connect.NewError(connect.CodeInternal, statErr.Error()).WithCause(statErr)
+			return nil, fileError(statErr, msg.Path)
 		}
 	} else {
 		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return nil, connect.Errorf(connect.CodeNotFound, "file not found: %s", msg.Path)
-			}
-			return nil, connect.NewError(connect.CodeInternal, statErr.Error()).WithCause(statErr)
+			return nil, fileError(statErr, msg.Path)
 		}
-		existingContent, readErr := os.ReadFile(resolved)
+		existingContent, readErr := b.root.ReadFile(b.rel)
 		if readErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, readErr.Error()).WithCause(readErr)
+			return nil, fileError(readErr, msg.Path)
 		}
 		current := hashFile(existingContent)
 		if current != msg.ExpectedVersion {
@@ -849,10 +842,10 @@ func (h *Handler) WriteFile(ctx context.Context, msg *v1.WriteFileRequest) (*v1.
 		}
 	}
 
-	if err := writeFileAtomic(resolved, msg.Content, mode); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+	if err := writeFileAtomic(b.root, b.rel, msg.Content, mode); err != nil {
+		return nil, fileError(err, msg.Path)
 	}
-	h.chownToKvarn(resolved, dir)
+	h.chownBeneath(b, dir)
 
 	return &v1.WriteFileResponse{
 		Version:    hashFile(msg.Content),

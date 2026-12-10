@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"io/fs"
@@ -86,8 +88,8 @@ const maxAnchoredFileBytes = 8 * 1024 * 1024
 //
 // It returns an *AnchoredError for the size refusal and the raw os error
 // otherwise, leaving the caller to classify a missing or unreadable file.
-func readAnchorableFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+func readAnchorableFile(root *os.Root, name string) ([]byte, error) {
+	info, err := root.Stat(name)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +101,7 @@ func readAnchorableFile(path string) ([]byte, error) {
 				formatBytes(info.Size()), formatBytes(maxAnchoredFileBytes)),
 		}
 	}
-	return os.ReadFile(path)
+	return root.ReadFile(name)
 }
 
 // toConnectError marshals an AnchoredError to a connect.Error with an
@@ -353,20 +355,32 @@ func joinLines(lines [][]byte, newline string, trailingNewline bool) []byte {
 	return out
 }
 
-// writeFileAtomic writes content to path via a temp-file + rename, so an
-// interrupted write never leaves the target half-overwritten.
-func writeFileAtomic(path string, content []byte, mode fs.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".kvarn-edit-*")
+// writeFileAtomic writes content to name in root via a temp-file + rename, so
+// an interrupted write never leaves the target half-overwritten. The rename
+// replaces a symlink at name instead of writing through it, and root keeps the
+// temp file and every directory on the way inside the working directory.
+func writeFileAtomic(root *os.Root, name string, content []byte, mode fs.FileMode) error {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmpName := filepath.Join(filepath.Dir(name), ".kvarn-edit-"+hex.EncodeToString(suffix[:]))
+	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 	cleanup := func() {
-		_ = os.Remove(tmpPath)
+		_ = root.Remove(tmpName)
 	}
 
 	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		cleanup()
+		return err
+	}
+	// The mode is set on the open file, not by name, so nothing can swap the
+	// name for a symlink in between.
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		cleanup()
 		return err
@@ -380,11 +394,7 @@ func writeFileAtomic(path string, content []byte, mode fs.FileMode) error {
 		cleanup()
 		return err
 	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := root.Rename(tmpName, name); err != nil {
 		cleanup()
 		return err
 	}
