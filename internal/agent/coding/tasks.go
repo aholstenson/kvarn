@@ -3,6 +3,7 @@ package coding
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +15,43 @@ import (
 type Task struct {
 	ID          string `json:"id"`
 	Description string `json:"description"`
-	Status      string `json:"status"` // "todo", "in_progress", "completed", "failed"
+	Status      string `json:"status"` // one of taskStatuses
+}
+
+// taskStatuses are the statuses a task can have, in the spelling stored in the
+// agent state and shown in the list.
+var taskStatuses = []string{"todo", "in_progress", "completed", "failed"}
+
+// taskStatusAliases are other words models use for a status. Models reach for
+// "done" or "pending" often enough that refusing them only costs a retry, and
+// each of these means one status without doubt. A word that could mean two,
+// such as "blocked" or "skipped", is not here and is refused.
+var taskStatusAliases = map[string]string{
+	"pending":     "todo",
+	"not_started": "todo",
+	"open":        "todo",
+	"started":     "in_progress",
+	"doing":       "in_progress",
+	"active":      "in_progress",
+	"inprogress":  "in_progress",
+	"done":        "completed",
+	"complete":    "completed",
+	"finished":    "completed",
+	"fail":        "failed",
+}
+
+// normalizeTaskStatus returns the stored spelling of status. Case, spaces and
+// dashes are ignored, so "In Progress" and "in-progress" are in_progress.
+func normalizeTaskStatus(status string) (string, error) {
+	key := strings.ToLower(strings.TrimSpace(status))
+	key = strings.NewReplacer("-", "_", " ", "_").Replace(key)
+	if slices.Contains(taskStatuses, key) {
+		return key, nil
+	}
+	if canonical, ok := taskStatusAliases[key]; ok {
+		return canonical, nil
+	}
+	return "", fmt.Errorf("invalid status %q; use one of: %s", status, strings.Join(taskStatuses, ", "))
 }
 
 // TaskList holds the thread-safe list of internal tasks/todos for the agent.
@@ -123,7 +160,7 @@ func (t *addTaskTool) Render(o *AddTaskOutput) llms.ToolResult {
 
 type UpdateTaskInput struct {
 	ID          string  `json:"id" jsonschema:"description=The ID of the task to update (e.g. '1'). This is completely internal and invisible to the user."`
-	Status      string  `json:"status" jsonschema:"description=The new status of the task. Allowed values are: 'todo', 'in_progress', 'completed', 'failed'. This is completely internal and invisible to the user."`
+	Status      string  `json:"status,omitempty" jsonschema:"enum=todo,enum=in_progress,enum=completed,enum=failed,description=The new status of the task: todo, in_progress, completed (finished) or failed. Omit it to change only the description."`
 	Description *string `json:"description,omitempty" jsonschema:"description=Optional new description for the task. This is completely internal and invisible to the user."`
 }
 
@@ -137,17 +174,24 @@ type updateTaskTool struct {
 
 func (t *updateTaskTool) Name() string { return "update_task" }
 func (t *updateTaskTool) Description() string {
-	return "Update the status and/or description of an existing task on your internal task list. This tool is strictly internal, and the user cannot see it or its results."
+	return "Update the status and/or description of an existing task on your internal task list. Set status to in_progress when you start a task and to completed when it is finished. This tool is strictly internal, and the user cannot see it or its results."
 }
 func (t *updateTaskTool) Schema() *UpdateTaskInput { return &UpdateTaskInput{} }
 func (t *updateTaskTool) Execute(ctx context.Context, input *UpdateTaskInput) (*UpdateTaskOutput, error) {
 	if input.ID == "" {
 		return nil, fmt.Errorf("task ID cannot be empty")
 	}
-	if input.Status != "" && input.Status != "todo" && input.Status != "in_progress" && input.Status != "completed" && input.Status != "failed" {
-		return nil, fmt.Errorf("invalid status: %q. Allowed statuses: 'todo', 'in_progress', 'completed', 'failed'", input.Status)
+	if input.Status == "" && input.Description == nil {
+		return nil, fmt.Errorf("nothing to update; give a status, a description or both")
 	}
-	task, err := t.toolkit.tasks.Update(input.ID, input.Status, input.Description)
+	status := ""
+	if input.Status != "" {
+		var err error
+		if status, err = normalizeTaskStatus(input.Status); err != nil {
+			return nil, err
+		}
+	}
+	task, err := t.toolkit.tasks.Update(input.ID, status, input.Description)
 	if err != nil {
 		return nil, err
 	}

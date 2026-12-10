@@ -1156,6 +1156,53 @@ var _ = Describe("CodingToolkit", func() {
 			})
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("invalid status"))
+			Expect(err.Error()).To(ContainSubstring("todo, in_progress, completed, failed"))
+		})
+
+		DescribeTable("accepts the other words models use for a status",
+			func(given, want string) {
+				_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{Description: "Write tests"})
+				Expect(err).NotTo(HaveOccurred())
+
+				result, err := tools["update_task"].Execute(ctx, &coding.UpdateTaskInput{ID: "1", Status: given})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(tools["update_task"].Render(result).Text).To(ContainSubstring("- [" + want + "] ID 1: Write tests"))
+			},
+			Entry("done", "done", "completed"),
+			Entry("Done", "Done", "completed"),
+			Entry("complete", "complete", "completed"),
+			Entry("finished", "finished", "completed"),
+			Entry("in-progress", "in-progress", "in_progress"),
+			Entry("In Progress", "In Progress", "in_progress"),
+			Entry("started", "started", "in_progress"),
+			Entry("pending", "pending", "todo"),
+			Entry("fail", "fail", "failed"),
+		)
+
+		It("refuses a word that could mean more than one status", func() {
+			_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{Description: "Write tests"})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = tools["update_task"].Execute(ctx, &coding.UpdateTaskInput{ID: "1", Status: "blocked"})
+			Expect(err).To(MatchError(ContainSubstring(`invalid status "blocked"`)))
+		})
+
+		It("changes only the description when no status is given", func() {
+			_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{Description: "Write tests"})
+			Expect(err).NotTo(HaveOccurred())
+
+			newDesc := "Write table tests"
+			result, err := tools["update_task"].Execute(ctx, &coding.UpdateTaskInput{ID: "1", Description: &newDesc})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tools["update_task"].Render(result).Text).To(ContainSubstring("- [todo] ID 1: Write table tests"))
+		})
+
+		It("refuses an update that changes nothing", func() {
+			_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{Description: "Write tests"})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = tools["update_task"].Execute(ctx, &coding.UpdateTaskInput{ID: "1"})
+			Expect(err).To(MatchError(ContainSubstring("nothing to update")))
 		})
 	})
 })
