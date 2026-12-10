@@ -536,10 +536,24 @@ func isClosed(ch <-chan struct{}) bool {
 // commandResult unwraps the runner's own error out of a delivered result.
 func commandResult(result *v1.CommandResult) (*v1.CommandResult, error) {
 	if result.Error != "" {
-		return nil, fmt.Errorf("runner error: %s", result.Error)
+		msg := "runner error: " + result.Error
+		if result.ErrorSnapshot != nil {
+			return nil, &SnapshotError{Message: msg, Snapshot: result.ErrorSnapshot}
+		}
+		return nil, errors.New(msg)
 	}
 	return result, nil
 }
+
+// SnapshotError is a runner error that carries the file as it is now: an edit
+// or a write that failed because the caller's anchors or version were stale.
+// The caller re-anchors from Snapshot without another read.
+type SnapshotError struct {
+	Message  string
+	Snapshot *v1.ReadFileResponse
+}
+
+func (e *SnapshotError) Error() string { return e.Message }
 
 func (p *BridgeProxy) CreateSession(ctx context.Context, req *v1.CreateSessionRequest) (*v1.CreateSessionResponse, error) {
 	result, err := p.sendAndWait(ctx, &v1.RunnerCommand{

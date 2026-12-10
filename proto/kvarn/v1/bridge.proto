@@ -121,6 +121,11 @@ message CommandResult {
   }
   reserved 8;
   string error = 7;
+  // The file as it is now, set beside error when an edit or a write failed
+  // because the caller's anchors or version are stale. The agent re-anchors
+  // from it without another read. It travels here, not in error, because the
+  // bridge carries an error only as text.
+  ReadFileResponse error_snapshot = 20;
 }
 
 message ReportResultResponse {}

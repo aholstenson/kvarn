@@ -496,21 +496,21 @@ func handleCommand(ctx context.Context, b *bridge, cmd *v1.RunnerCommand) *v1.Co
 	case *v1.RunnerCommand_ReadFile:
 		resp, execErr := h.ReadFile(ctx, c.ReadFile)
 		if execErr != nil {
-			result.Error = execErr.Error()
+			setFileError(result, execErr)
 		} else {
 			result.Result = &v1.CommandResult_ReadFile{ReadFile: resp}
 		}
 	case *v1.RunnerCommand_EditFile:
 		resp, execErr := h.EditFile(ctx, c.EditFile)
 		if execErr != nil {
-			result.Error = execErr.Error()
+			setFileError(result, execErr)
 		} else {
 			result.Result = &v1.CommandResult_EditFile{EditFile: resp}
 		}
 	case *v1.RunnerCommand_WriteFile:
 		resp, execErr := h.WriteFile(ctx, c.WriteFile)
 		if execErr != nil {
-			result.Error = execErr.Error()
+			setFileError(result, execErr)
 		} else {
 			result.Result = &v1.CommandResult_WriteFile{WriteFile: resp}
 		}
@@ -782,4 +782,16 @@ func chownToKvarn(path string) {
 	uid, _ := strconv.Atoi(u.Uid)
 	gid, _ := strconv.Atoi(u.Gid)
 	os.Chown(path, uid, gid)
+}
+
+// setFileError reports a failed file command. An anchored failure that carries
+// a fresh read of the file sends that read with the error, because the bridge
+// carries the error itself only as text and the connect error detail the
+// runner attaches it to would be lost.
+func setFileError(result *v1.CommandResult, err error) {
+	result.Error = err.Error()
+	var ae *AnchoredError
+	if errors.As(err, &ae) && ae.Snapshot != nil {
+		result.ErrorSnapshot = ae.Snapshot
+	}
 }

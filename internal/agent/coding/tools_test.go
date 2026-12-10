@@ -443,6 +443,27 @@ var _ = Describe("CodingToolkit", func() {
 			rendered := tools["edit_file"].Render(output).Text
 			Expect(rendered).To(ContainSubstring("Re-read the file to get fresh anchors"))
 		})
+
+		It("renders the file as it is now when the bridge sends it with the failure", func() {
+			runner.editFileFunc = func(_ context.Context, _ *v1.EditFileRequest) (*v1.EditFileResponse, error) {
+				return nil, &sandbox.SnapshotError{
+					Message: "runner error: failed_precondition: anchor_mismatch: anchor \"cedar\" matches no line",
+					Snapshot: &v1.ReadFileResponse{
+						Version:    "v9",
+						TotalLines: 1,
+						Lines:      []*v1.TaggedLine{{Line: 1, Hash: "maple", Content: "package main"}},
+					},
+				}
+			}
+			result, err := tools["edit_file"].Execute(ctx, &coding.EditFileInput{
+				Path:       "main.go",
+				Operations: []coding.EditOperationInput{{Op: "replace", Hash: "cedar", Lines: []string{"x"}}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			rendered := tools["edit_file"].Render(result.(*coding.EditFileOutput)).Text
+			Expect(rendered).To(ContainSubstring("fresh version: v9"))
+			Expect(rendered).To(ContainSubstring("1:maple|package main"))
+		})
 	})
 
 	Describe("write_file", func() {

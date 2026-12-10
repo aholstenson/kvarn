@@ -737,9 +737,14 @@ func parseEditOp(s string) (v1.EditOp, error) {
 	return v1.EditOp_EDIT_OP_UNSPECIFIED, fmt.Errorf("unknown edit op %q", s)
 }
 
-// extractSnapshot pulls a ReadFileResponse out of a connect error's details, if
-// present. The runner attaches one to version_conflict / anchor_mismatch.
+// extractSnapshot pulls the fresh read the runner attaches to
+// version_conflict / anchor_mismatch out of err, if present. Over the bridge it
+// arrives as a sandbox.SnapshotError; a runner called directly attaches it as a
+// connect error detail.
 func extractSnapshot(err error) *v1.ReadFileResponse {
+	if serr, ok := errors.AsType[*sandbox.SnapshotError](err); ok {
+		return serr.Snapshot
+	}
 	var cerr *connect.Error
 	if !errors.As(err, &cerr) {
 		return nil
