@@ -1106,6 +1106,41 @@ var _ = Describe("CodingToolkit", func() {
 			Expect(listStr).To(ContainSubstring("- [todo] ID 1: Fix the build script"))
 		})
 
+		It("adds a whole plan in one call, in order", func() {
+			result, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{
+				Descriptions: []string{"Read the code", "Write the fix", "Run the tests"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			text := tools["add_task"].Render(result).Text
+			Expect(text).To(ContainSubstring("Added 3 tasks, IDs 1 to 3."))
+			Expect(text).To(ContainSubstring("- [todo] ID 1: Read the code\n- [todo] ID 2: Write the fix\n- [todo] ID 3: Run the tests\n"))
+		})
+
+		It("adds description before descriptions when both are given", func() {
+			result, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{
+				Description:  "Read the code",
+				Descriptions: []string{"Write the fix"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tools["add_task"].Render(result).Text).To(ContainSubstring("- [todo] ID 1: Read the code\n- [todo] ID 2: Write the fix\n"))
+		})
+
+		It("adds nothing when one of several tasks is blank", func() {
+			_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{
+				Descriptions: []string{"Read the code", "  "},
+			})
+			Expect(err).To(MatchError(ContainSubstring("task 2 of 2 has an empty description; nothing was added")))
+
+			result, err := tools["list_tasks"].Execute(ctx, &coding.ListTasksInput{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tools["list_tasks"].Render(result).Text).To(ContainSubstring("Internal task list is empty."))
+		})
+
+		It("refuses a call with no task", func() {
+			_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{})
+			Expect(err).To(MatchError(ContainSubstring("give a task in description, or several in descriptions")))
+		})
+
 		It("can update a task's status and description", func() {
 			_, err := tools["add_task"].Execute(ctx, &coding.AddTaskInput{
 				Description: "Write tests",

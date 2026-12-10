@@ -71,17 +71,27 @@ func NewTaskList() *TaskList {
 
 // Add appends a new task to the list and returns it.
 func (l *TaskList) Add(description string) Task {
+	return l.AddAll([]string{description})[0]
+}
+
+// AddAll appends a task for each description, in order, and returns them. The
+// tasks get consecutive IDs, because no other add can come between them.
+func (l *TaskList) AddAll(descriptions []string) []Task {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	task := Task{
-		ID:          strconv.Itoa(l.nextID),
-		Description: description,
-		Status:      "todo",
+	added := make([]Task, 0, len(descriptions))
+	for _, description := range descriptions {
+		task := Task{
+			ID:          strconv.Itoa(l.nextID),
+			Description: description,
+			Status:      "todo",
+		}
+		l.nextID++
+		l.tasks = append(l.tasks, task)
+		added = append(added, task)
 	}
-	l.nextID++
-	l.tasks = append(l.tasks, task)
-	return task
+	return added
 }
 
 // Update updates an existing task's status and/or description and returns the updated task.
@@ -127,8 +137,12 @@ func formatTaskList(tasks []Task) string {
 
 // add_task tool
 
+// AddTaskInput takes one task or a whole plan. A plan is usually written at
+// once, and one call per step would spend a model step on each before any work
+// starts.
 type AddTaskInput struct {
-	Description string `json:"description" jsonschema:"description=The description of the task to add to your internal todo list. This is completely internal and invisible to the user."`
+	Description  string   `json:"description,omitempty" jsonschema:"description=One task to add."`
+	Descriptions []string `json:"descriptions,omitempty" jsonschema:"description=Several tasks to add at once, in order, such as the steps of a plan."`
 }
 
 type AddTaskOutput struct {
@@ -141,15 +155,34 @@ type addTaskTool struct {
 
 func (t *addTaskTool) Name() string { return "add_task" }
 func (t *addTaskTool) Description() string {
-	return "Add a new task to your internal task list. This tool is strictly internal, and the user cannot see it or its results. Use it to plan, track, and manage your progress through complex jobs."
+	return "Add tasks to your internal task list: one with description, or a whole plan at once with descriptions. New tasks start as todo. This tool is strictly internal, and the user cannot see it or its results. Use it to plan, track, and manage your progress through complex jobs."
 }
 func (t *addTaskTool) Schema() *AddTaskInput { return &AddTaskInput{} }
 func (t *addTaskTool) Execute(ctx context.Context, input *AddTaskInput) (*AddTaskOutput, error) {
-	if input.Description == "" {
-		return nil, fmt.Errorf("description cannot be empty")
+	var descriptions []string
+	if input.Description != "" {
+		descriptions = append(descriptions, input.Description)
 	}
-	task := t.toolkit.tasks.Add(input.Description)
-	msg := fmt.Sprintf("Added task ID %s: %q.\n\n%s", task.ID, task.Description, formatTaskList(t.toolkit.tasks.List()))
+	descriptions = append(descriptions, input.Descriptions...)
+	if len(descriptions) == 0 {
+		return nil, fmt.Errorf("give a task in description, or several in descriptions")
+	}
+	// A blank entry refuses the whole call, so a retry does not add the
+	// other tasks a second time.
+	for i, d := range descriptions {
+		if strings.TrimSpace(d) == "" {
+			return nil, fmt.Errorf("task %d of %d has an empty description; nothing was added", i+1, len(descriptions))
+		}
+	}
+
+	added := t.toolkit.tasks.AddAll(descriptions)
+	var msg string
+	if len(added) == 1 {
+		msg = fmt.Sprintf("Added task ID %s: %q.", added[0].ID, added[0].Description)
+	} else {
+		msg = fmt.Sprintf("Added %d tasks, IDs %s to %s.", len(added), added[0].ID, added[len(added)-1].ID)
+	}
+	msg += "\n\n" + formatTaskList(t.toolkit.tasks.List())
 	return &AddTaskOutput{Message: msg}, nil
 }
 func (t *addTaskTool) Render(o *AddTaskOutput) llms.ToolResult {
