@@ -513,26 +513,41 @@ func (t *readFileTool) Execute(ctx context.Context, input *ReadFileInput) (*Read
 
 // extraReadRoots are the directories outside the workspace that read_file
 // reads: the files the requester sent, and the scratch directory the agent
-// writes throwaway output to. Edits keep the workspace as their only root, so
-// the agent can read both but changes only the repository.
+// writes throwaway output to.
 var extraReadRoots = []string{sandbox.AttachmentsDir, sandbox.ScratchDir}
 
-// readTarget returns the working directory and path a read of p is sent
-// with. The runner refuses a path outside the working directory it is given,
-// so a path inside one of extraReadRoots is sent as an absolute path with that
+// extraWriteRoots are the directories outside the workspace that edit_file and
+// write_file change. The attachments directory is not one: the agent is not
+// meant to change what it was sent.
+var extraWriteRoots = []string{sandbox.ScratchDir}
+
+// readTarget returns the working directory and path a read of p is sent with.
+func (tk *CodingToolkit) readTarget(p string) (root, target string) {
+	return tk.targetIn(p, extraReadRoots)
+}
+
+// writeTarget returns the working directory and path an edit or a write of p
+// is sent with.
+func (tk *CodingToolkit) writeTarget(p string) (root, target string) {
+	return tk.targetIn(p, extraWriteRoots)
+}
+
+// targetIn returns the working directory and path a file tool call for p is
+// sent with. The runner refuses a path outside the working directory it is
+// given, so a path inside one of roots is sent as an absolute path with that
 // root instead of the workspace. A relative path is joined with the workspace
-// first, so "../scratch/out.txt" reads the scratch directory the same way
+// first, so "../scratch/out.txt" reaches the scratch directory the same way
 // list_files and search_files list it. The path is cleaned first, so "../"
 // cannot climb out of a root and still be sent with it; the runner checks the
 // path again either way.
-func (tk *CodingToolkit) readTarget(p string) (root, target string) {
+func (tk *CodingToolkit) targetIn(p string, roots []string) (root, target string) {
 	abs := p
 	if !path.IsAbs(abs) {
 		abs = path.Join(tk.workingDir, p)
 	}
 	if path.IsAbs(abs) {
 		clean := path.Clean(abs)
-		for _, root := range extraReadRoots {
+		for _, root := range roots {
 			if strings.HasPrefix(clean, root+"/") {
 				return root, clean
 			}
@@ -556,11 +571,12 @@ func (tk *CodingToolkit) outsideWorkspace(p string) bool {
 }
 
 // outsideWorkspaceFailure is the failure edit_file and write_file report for a
-// refused path outside the workspace. It says where throwaway output goes
-// instead, because that is usually what such a write was for.
+// refused path outside the workspace and the scratch directory. It names the
+// scratch directory, because throwaway output is usually what such a write
+// was for.
 func (tk *CodingToolkit) outsideWorkspaceFailure(tool, p string) string {
-	return fmt.Sprintf("%s is outside the workspace (%s); %s changes only files in the workspace. Write throwaway files to the scratch directory (%s) with exec_command.",
-		p, tk.workingDir, tool, sandbox.ScratchDir)
+	return fmt.Sprintf("%s is outside the directories %s changes: the workspace (%s) and the scratch directory (%s, for throwaway files).",
+		p, tool, tk.workingDir, sandbox.ScratchDir)
 }
 
 // readWindow resolves the window a read actually asks the runner for. An
@@ -626,7 +642,7 @@ type EditOperationInput struct {
 }
 
 type EditFileInput struct {
-	Path            string               `json:"path" jsonschema:"description=Path to the file. Relative to the workspace root; an absolute path inside the workspace also works."`
+	Path            string               `json:"path" jsonschema:"description=Path to the file. Relative to the workspace root, such as src/main.go or ../scratch/notes.md; an absolute path inside the workspace or the scratch directory also works. Files in the scratch directory never become part of your changes."`
 	ExpectedVersion string               `json:"expected_version,omitempty" jsonschema:"description=Optional/advisory version from the most recent read_file. If supplied and stale the edit still applies when every anchor resolves, and version_drift is reported."`
 	Operations      []EditOperationInput `json:"operations" jsonschema:"description=Ordered list of anchor-resolved edits to apply atomically"`
 	ContextLines    int                  `json:"context_lines,omitempty" jsonschema:"description=Fresh tagged context lines around each edit in the response. Default 5."`
@@ -688,16 +704,17 @@ func (t *editFileTool) Execute(ctx context.Context, input *EditFileInput) (*Edit
 		}
 	}
 
+	root, target := t.toolkit.writeTarget(input.Path)
 	resp, err := t.toolkit.runner.EditFile(ctx, &v1.EditFileRequest{
-		WorkingDir:      t.toolkit.workingDir,
-		Path:            input.Path,
+		WorkingDir:      root,
+		Path:            target,
 		ExpectedVersion: input.ExpectedVersion,
 		Operations:      ops,
 		ContextLines:    int32(input.ContextLines),
 	})
 	if err != nil {
 		out := &EditFileOutput{Failure: err.Error()}
-		if extractSnapshot(err) == nil && t.toolkit.outsideWorkspace(input.Path) {
+		if root == t.toolkit.workingDir && extractSnapshot(err) == nil && t.toolkit.outsideWorkspace(input.Path) {
 			out.Failure = t.toolkit.outsideWorkspaceFailure(t.Name(), input.Path)
 			return out, nil
 		}
@@ -807,7 +824,7 @@ func extractSnapshot(err error) *v1.ReadFileResponse {
 // write_file
 
 type WriteFileInput struct {
-	Path            string `json:"path" jsonschema:"description=Path to the file. Relative to the workspace root; an absolute path inside the workspace also works."`
+	Path            string `json:"path" jsonschema:"description=Path to the file. Relative to the workspace root, such as src/main.go or ../scratch/notes.md; an absolute path inside the workspace or the scratch directory also works. Files in the scratch directory never become part of your changes."`
 	Content         string `json:"content" jsonschema:"description=The full content to write to the file"`
 	ExpectedVersion string `json:"expected_version,omitempty" jsonschema:"description=Version from the most recent read_file. Omit when creating a new file; required when overwriting."`
 }
@@ -830,15 +847,16 @@ func (t *writeFileTool) Description() string {
 func (t *writeFileTool) Schema() *WriteFileInput { return &WriteFileInput{} }
 
 func (t *writeFileTool) Execute(ctx context.Context, input *WriteFileInput) (*WriteFileOutput, error) {
+	root, target := t.toolkit.writeTarget(input.Path)
 	resp, err := t.toolkit.runner.WriteFile(ctx, &v1.WriteFileRequest{
-		WorkingDir:      t.toolkit.workingDir,
-		Path:            input.Path,
+		WorkingDir:      root,
+		Path:            target,
 		Content:         []byte(input.Content),
 		ExpectedVersion: input.ExpectedVersion,
 	})
 	if err != nil {
 		out := &WriteFileOutput{Failure: err.Error()}
-		if extractSnapshot(err) == nil && t.toolkit.outsideWorkspace(input.Path) {
+		if root == t.toolkit.workingDir && extractSnapshot(err) == nil && t.toolkit.outsideWorkspace(input.Path) {
 			out.Failure = t.toolkit.outsideWorkspaceFailure(t.Name(), input.Path)
 			return out, nil
 		}

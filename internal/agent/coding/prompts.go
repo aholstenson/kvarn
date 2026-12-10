@@ -131,7 +131,7 @@ func (m *Mode) SystemPrompt(projectName, repoURL, branch string, rc *repocontext
 - Repository: %s
 - Branch: %s
 - Working directory: /home/kvarn/workspace (the repository is cloned here)
-- Scratch directory: %s (for throwaway files such as converted inputs, rendered images or logs; nothing in it becomes part of your changes; read_file reads text there and view_file shows images and PDFs)
+- Scratch directory: %s (for throwaway files such as converted inputs, rendered images or logs; nothing in it becomes part of your changes; read_file, write_file and edit_file work there, and view_file shows images and PDFs)
 
 `, m.role, opening, projectName, repoURL, branch, sandbox.ScratchDir)
 	if m.interactive {

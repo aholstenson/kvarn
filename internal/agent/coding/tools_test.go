@@ -501,18 +501,33 @@ var _ = Describe("CodingToolkit", func() {
 			Expect(rendered).NotTo(ContainSubstring("Re-read"))
 		})
 
-		It("says where throwaway files go when the path is outside the workspace", func() {
+		It("says where throwaway files go when the path is outside the directories it changes", func() {
 			runner.editFileFunc = func(_ context.Context, _ *v1.EditFileRequest) (*v1.EditFileResponse, error) {
 				return nil, errors.New("runner error: invalid_argument: path escapes working directory")
 			}
 			result, err := tools["edit_file"].Execute(ctx, &coding.EditFileInput{
-				Path:       "../scratch/notes.md",
+				Path:       "../attachments/spec.md",
 				Operations: []coding.EditOperationInput{{Op: "replace", Hash: "cedar", Lines: []string{"x"}}},
 			})
 			Expect(err).NotTo(HaveOccurred())
 			failure := result.(*coding.EditFileOutput).Failure
-			Expect(failure).To(ContainSubstring("../scratch/notes.md is outside the workspace (/home/kvarn/workspace)"))
-			Expect(failure).To(ContainSubstring("scratch directory (/home/kvarn/scratch) with exec_command"))
+			Expect(failure).To(ContainSubstring("../attachments/spec.md is outside the directories edit_file changes"))
+			Expect(failure).To(ContainSubstring("the workspace (/home/kvarn/workspace) and the scratch directory (/home/kvarn/scratch"))
+		})
+
+		It("edits a scratch file with the scratch directory as the root", func() {
+			var got *v1.EditFileRequest
+			runner.editFileFunc = func(_ context.Context, req *v1.EditFileRequest) (*v1.EditFileResponse, error) {
+				got = req
+				return &v1.EditFileResponse{Version: "v2", TotalLines: 1}, nil
+			}
+			_, err := tools["edit_file"].Execute(ctx, &coding.EditFileInput{
+				Path:       "../scratch/notes.md",
+				Operations: []coding.EditOperationInput{{Op: "replace", Hash: "cedar", Lines: []string{"x"}}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.WorkingDir).To(Equal(sandbox.ScratchDir))
+			Expect(got.Path).To(Equal("/home/kvarn/scratch/notes.md"))
 		})
 	})
 
@@ -524,9 +539,30 @@ var _ = Describe("CodingToolkit", func() {
 			result, err := tools["write_file"].Execute(ctx, &coding.WriteFileInput{Path: "/tmp/out.txt", Content: "x"})
 			Expect(err).NotTo(HaveOccurred())
 			failure := result.(*coding.WriteFileOutput).Failure
-			Expect(failure).To(ContainSubstring("/tmp/out.txt is outside the workspace"))
-			Expect(failure).To(ContainSubstring("write_file changes only files in the workspace"))
+			Expect(failure).To(ContainSubstring("/tmp/out.txt is outside the directories write_file changes"))
 		})
+
+		DescribeTable("writes the scratch directory with that directory as the root, and nothing else outside the workspace",
+			func(path, wantRoot, wantPath string) {
+				var got *v1.WriteFileRequest
+				runner.writeFileFunc = func(_ context.Context, req *v1.WriteFileRequest) (*v1.WriteFileResponse, error) {
+					got = req
+					return &v1.WriteFileResponse{}, nil
+				}
+
+				_, err := tools["write_file"].Execute(ctx, &coding.WriteFileInput{Path: path, Content: "x\n"})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got.WorkingDir).To(Equal(wantRoot))
+				Expect(got.Path).To(Equal(wantPath))
+			},
+			Entry("a scratch file relative to the workspace", "../scratch/out/notes.md", sandbox.ScratchDir, "/home/kvarn/scratch/out/notes.md"),
+			Entry("an absolute scratch file", "/home/kvarn/scratch/notes.md", sandbox.ScratchDir, "/home/kvarn/scratch/notes.md"),
+			Entry("a workspace file", "notes.md", "/home/kvarn/workspace", "notes.md"),
+			// Sent with the workspace as the root, so the runner refuses it:
+			// the agent does not change what it was sent.
+			Entry("an attachment", "../attachments/spec.md", "/home/kvarn/workspace", "../attachments/spec.md"),
+			Entry("a path that climbs out of scratch", "../scratch/../.profile", "/home/kvarn/workspace", "../scratch/../.profile"),
+		)
 
 		It("keeps the runner's failure for a path inside the workspace", func() {
 			runner.writeFileFunc = func(_ context.Context, _ *v1.WriteFileRequest) (*v1.WriteFileResponse, error) {
