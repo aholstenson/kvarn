@@ -223,28 +223,34 @@ var _ = Describe("CodingToolkit", func() {
 		})
 
 		DescribeTable("reads the attachments and scratch directories with that directory as the root",
-			func(path, wantRoot string) {
-				var got string
+			func(path, wantRoot, wantPath string) {
+				var got *v1.ReadFileRequest
 				runner.readFileFunc = func(_ context.Context, req *v1.ReadFileRequest) (*v1.ReadFileResponse, error) {
-					got = req.WorkingDir
-					Expect(req.Path).To(Equal(path))
+					got = req
 					return &v1.ReadFileResponse{}, nil
 				}
 
 				_, err := tools["read_file"].Execute(ctx, &coding.ReadFileInput{Path: path})
 				Expect(err).NotTo(HaveOccurred())
-				Expect(got).To(Equal(wantRoot))
+				Expect(got.WorkingDir).To(Equal(wantRoot))
+				Expect(got.Path).To(Equal(wantPath))
 			},
-			Entry("an attachment", "/home/kvarn/attachments/spec.md", sandbox.AttachmentsDir),
-			Entry("a scratch file", "/home/kvarn/scratch/out/page-1.txt", sandbox.ScratchDir),
-			Entry("a relative path", "spec.md", "/home/kvarn/workspace"),
-			Entry("an absolute workspace path", "/home/kvarn/workspace/main.go", "/home/kvarn/workspace"),
+			Entry("an attachment", "/home/kvarn/attachments/spec.md", sandbox.AttachmentsDir, "/home/kvarn/attachments/spec.md"),
+			Entry("a scratch file", "/home/kvarn/scratch/out/page-1.txt", sandbox.ScratchDir, "/home/kvarn/scratch/out/page-1.txt"),
+			// The model reaches these directories with the same relative path
+			// that list_files and search_files accept.
+			Entry("an attachment relative to the workspace", "../attachments/spec.md", sandbox.AttachmentsDir, "/home/kvarn/attachments/spec.md"),
+			Entry("a scratch file relative to the workspace", "../scratch/refs", sandbox.ScratchDir, "/home/kvarn/scratch/refs"),
+			Entry("a relative path", "spec.md", "/home/kvarn/workspace", "spec.md"),
+			Entry("an absolute workspace path", "/home/kvarn/workspace/main.go", "/home/kvarn/workspace", "/home/kvarn/workspace/main.go"),
 			// Cleaned before it is matched, so it cannot be sent with a root
 			// it climbs out of; the runner then refuses it as outside the
 			// workspace.
-			Entry("a path that climbs out of a root", "/home/kvarn/attachments/../.profile", "/home/kvarn/workspace"),
-			Entry("a name that only starts like a root", "/home/kvarn/attachments-old/a.txt", "/home/kvarn/workspace"),
-			Entry("the root itself", "/home/kvarn/scratch", "/home/kvarn/workspace"),
+			Entry("a path that climbs out of a root", "/home/kvarn/attachments/../.profile", "/home/kvarn/workspace", "/home/kvarn/attachments/../.profile"),
+			Entry("a relative path that climbs out of a root", "../scratch/../../../etc/passwd", "/home/kvarn/workspace", "../scratch/../../../etc/passwd"),
+			Entry("a name that only starts like a root", "/home/kvarn/attachments-old/a.txt", "/home/kvarn/workspace", "/home/kvarn/attachments-old/a.txt"),
+			Entry("the root itself", "/home/kvarn/scratch", "/home/kvarn/workspace", "/home/kvarn/scratch"),
+			Entry("the root itself, relative", "../scratch", "/home/kvarn/workspace", "../scratch"),
 		)
 
 		It("bounds a read that asks for no particular window", func() {

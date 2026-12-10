@@ -444,7 +444,7 @@ func (t *execCommandTool) Render(o *ExecCommandOutput) llms.ToolResult {
 const defaultReadLines = 2000
 
 type ReadFileInput struct {
-	Path      string `json:"path" jsonschema:"description=Path to the file. Relative to the workspace root; an absolute path inside the workspace, the attachments directory or the scratch directory also works."`
+	Path      string `json:"path" jsonschema:"description=Path to the file. Relative to the workspace root, such as src/main.go or ../scratch/out.txt; an absolute path inside the workspace, the attachments directory or the scratch directory also works."`
 	StartLine int    `json:"start_line,omitempty" jsonschema:"description=1-indexed start line. Omit or set to 0 to start at the top of the file."`
 	EndLine   int    `json:"end_line,omitempty" jsonschema:"description=1-indexed inclusive end line. Omit or set to 0 for the rest of the window."`
 }
@@ -484,9 +484,10 @@ func (t *readFileTool) Schema() *ReadFileInput { return &ReadFileInput{} }
 func (t *readFileTool) Execute(ctx context.Context, input *ReadFileInput) (*ReadFileOutput, error) {
 	start, end := readWindow(input.StartLine, input.EndLine)
 
+	root, target := t.toolkit.readTarget(input.Path)
 	resp, err := t.toolkit.runner.ReadFile(ctx, &v1.ReadFileRequest{
-		WorkingDir: t.toolkit.readRoot(input.Path),
-		Path:       input.Path,
+		WorkingDir: root,
+		Path:       target,
 		StartLine:  int32(start),
 		EndLine:    int32(end),
 	})
@@ -512,21 +513,28 @@ func (t *readFileTool) Execute(ctx context.Context, input *ReadFileInput) (*Read
 // the agent can read both but changes only the repository.
 var extraReadRoots = []string{sandbox.AttachmentsDir, sandbox.ScratchDir}
 
-// readRoot returns the working directory a read of p is sent with. The runner
-// refuses a path outside the working directory it is given, so an absolute
-// path inside one of extraReadRoots is sent with that root instead of the
-// workspace. The path is cleaned first, so "../" cannot climb out of a root
-// and still be sent with it; the runner checks the path again either way.
-func (tk *CodingToolkit) readRoot(p string) string {
-	if path.IsAbs(p) {
-		clean := path.Clean(p)
+// readTarget returns the working directory and path a read of p is sent
+// with. The runner refuses a path outside the working directory it is given,
+// so a path inside one of extraReadRoots is sent as an absolute path with that
+// root instead of the workspace. A relative path is joined with the workspace
+// first, so "../scratch/out.txt" reads the scratch directory the same way
+// list_files and search_files list it. The path is cleaned first, so "../"
+// cannot climb out of a root and still be sent with it; the runner checks the
+// path again either way.
+func (tk *CodingToolkit) readTarget(p string) (root, target string) {
+	abs := p
+	if !path.IsAbs(abs) {
+		abs = path.Join(tk.workingDir, p)
+	}
+	if path.IsAbs(abs) {
+		clean := path.Clean(abs)
 		for _, root := range extraReadRoots {
 			if strings.HasPrefix(clean, root+"/") {
-				return root
+				return root, clean
 			}
 		}
 	}
-	return tk.workingDir
+	return tk.workingDir, p
 }
 
 // readWindow resolves the window a read actually asks the runner for. An
