@@ -253,6 +253,26 @@ var _ = Describe("CodingToolkit", func() {
 			Entry("the root itself, relative", "../scratch", "/home/kvarn/workspace", "../scratch"),
 		)
 
+		It("names the directories it reads when a path is outside all of them", func() {
+			runner.readFileFunc = func(_ context.Context, _ *v1.ReadFileRequest) (*v1.ReadFileResponse, error) {
+				return nil, errors.New("runner error: invalid_argument: path escapes working directory")
+			}
+
+			_, err := tools["read_file"].Execute(ctx, &coding.ReadFileInput{Path: "../.profile"})
+			Expect(err).To(MatchError(ContainSubstring("../.profile is outside the directories read_file reads")))
+			Expect(err).To(MatchError(ContainSubstring("/home/kvarn/attachments")))
+			Expect(err).To(MatchError(ContainSubstring("read other files with exec_command")))
+		})
+
+		It("keeps the runner's error for a path inside the workspace", func() {
+			runner.readFileFunc = func(_ context.Context, _ *v1.ReadFileRequest) (*v1.ReadFileResponse, error) {
+				return nil, errors.New("runner error: not_found: file not found: missing.go")
+			}
+
+			_, err := tools["read_file"].Execute(ctx, &coding.ReadFileInput{Path: "missing.go"})
+			Expect(err).To(MatchError("runner error: not_found: file not found: missing.go"))
+		})
+
 		It("bounds a read that asks for no particular window", func() {
 			runner.readFileFunc = func(_ context.Context, req *v1.ReadFileRequest) (*v1.ReadFileResponse, error) {
 				Expect(req.StartLine).To(Equal(int32(1)))
@@ -461,12 +481,62 @@ var _ = Describe("CodingToolkit", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 			rendered := tools["edit_file"].Render(result.(*coding.EditFileOutput)).Text
+			Expect(rendered).To(ContainSubstring("retry with these anchors"))
 			Expect(rendered).To(ContainSubstring("fresh version: v9"))
 			Expect(rendered).To(ContainSubstring("1:maple|package main"))
+			Expect(rendered).NotTo(ContainSubstring("Re-read"))
+		})
+
+		It("gives no re-read hint for a failure a fresh read does not fix", func() {
+			runner.editFileFunc = func(_ context.Context, _ *v1.EditFileRequest) (*v1.EditFileResponse, error) {
+				return nil, errors.New("runner error: invalid_argument: invalid_operation: replace needs lines")
+			}
+			result, err := tools["edit_file"].Execute(ctx, &coding.EditFileInput{
+				Path:       "main.go",
+				Operations: []coding.EditOperationInput{{Op: "replace", Hash: "cedar"}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			rendered := tools["edit_file"].Render(result.(*coding.EditFileOutput)).Text
+			Expect(rendered).To(ContainSubstring("invalid_operation"))
+			Expect(rendered).NotTo(ContainSubstring("Re-read"))
+		})
+
+		It("says where throwaway files go when the path is outside the workspace", func() {
+			runner.editFileFunc = func(_ context.Context, _ *v1.EditFileRequest) (*v1.EditFileResponse, error) {
+				return nil, errors.New("runner error: invalid_argument: path escapes working directory")
+			}
+			result, err := tools["edit_file"].Execute(ctx, &coding.EditFileInput{
+				Path:       "../scratch/notes.md",
+				Operations: []coding.EditOperationInput{{Op: "replace", Hash: "cedar", Lines: []string{"x"}}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			failure := result.(*coding.EditFileOutput).Failure
+			Expect(failure).To(ContainSubstring("../scratch/notes.md is outside the workspace (/home/kvarn/workspace)"))
+			Expect(failure).To(ContainSubstring("scratch directory (/home/kvarn/scratch) with exec_command"))
 		})
 	})
 
 	Describe("write_file", func() {
+		It("says where throwaway files go when the path is outside the workspace", func() {
+			runner.writeFileFunc = func(_ context.Context, _ *v1.WriteFileRequest) (*v1.WriteFileResponse, error) {
+				return nil, errors.New("runner error: invalid_argument: absolute path /tmp/out.txt is outside the working directory")
+			}
+			result, err := tools["write_file"].Execute(ctx, &coding.WriteFileInput{Path: "/tmp/out.txt", Content: "x"})
+			Expect(err).NotTo(HaveOccurred())
+			failure := result.(*coding.WriteFileOutput).Failure
+			Expect(failure).To(ContainSubstring("/tmp/out.txt is outside the workspace"))
+			Expect(failure).To(ContainSubstring("write_file changes only files in the workspace"))
+		})
+
+		It("keeps the runner's failure for a path inside the workspace", func() {
+			runner.writeFileFunc = func(_ context.Context, _ *v1.WriteFileRequest) (*v1.WriteFileResponse, error) {
+				return nil, errors.New("runner error: permission denied")
+			}
+			result, err := tools["write_file"].Execute(ctx, &coding.WriteFileInput{Path: "a.txt", Content: "x"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.(*coding.WriteFileOutput).Failure).To(Equal("runner error: permission denied"))
+		})
+
 		It("forwards create request to runner", func() {
 			runner.writeFileFunc = func(_ context.Context, req *v1.WriteFileRequest) (*v1.WriteFileResponse, error) {
 				Expect(req.WorkingDir).To(Equal("/home/kvarn/workspace"))

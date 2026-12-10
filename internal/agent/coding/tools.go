@@ -492,6 +492,10 @@ func (t *readFileTool) Execute(ctx context.Context, input *ReadFileInput) (*Read
 		EndLine:    int32(end),
 	})
 	if err != nil {
+		if root == t.toolkit.workingDir && t.toolkit.outsideWorkspace(input.Path) {
+			return nil, fmt.Errorf("%s is outside the directories read_file reads: the workspace (%s), the attachments directory (%s) and the scratch directory (%s); read other files with exec_command",
+				input.Path, t.toolkit.workingDir, sandbox.AttachmentsDir, sandbox.ScratchDir)
+		}
 		return nil, err
 	}
 
@@ -535,6 +539,28 @@ func (tk *CodingToolkit) readTarget(p string) (root, target string) {
 		}
 	}
 	return tk.workingDir, p
+}
+
+// outsideWorkspace reports whether p, taken relative to the workspace, names
+// a path outside it. It is a check on the spelling alone, so it only explains a
+// path the runner already refused and never refuses one itself: the runner also
+// accepts the workspace's symlink-resolved spelling, which this does not know.
+func (tk *CodingToolkit) outsideWorkspace(p string) bool {
+	ws := path.Clean(tk.workingDir)
+	abs := p
+	if !path.IsAbs(abs) {
+		abs = path.Join(ws, p)
+	}
+	clean := path.Clean(abs)
+	return clean != ws && !strings.HasPrefix(clean, ws+"/")
+}
+
+// outsideWorkspaceFailure is the failure edit_file and write_file report for a
+// refused path outside the workspace. It says where throwaway output goes
+// instead, because that is usually what such a write was for.
+func (tk *CodingToolkit) outsideWorkspaceFailure(tool, p string) string {
+	return fmt.Sprintf("%s is outside the workspace (%s); %s changes only files in the workspace. Write throwaway files to the scratch directory (%s) with exec_command.",
+		p, tk.workingDir, tool, sandbox.ScratchDir)
 }
 
 // readWindow resolves the window a read actually asks the runner for. An
@@ -671,6 +697,10 @@ func (t *editFileTool) Execute(ctx context.Context, input *EditFileInput) (*Edit
 	})
 	if err != nil {
 		out := &EditFileOutput{Failure: err.Error()}
+		if extractSnapshot(err) == nil && t.toolkit.outsideWorkspace(input.Path) {
+			out.Failure = t.toolkit.outsideWorkspaceFailure(t.Name(), input.Path)
+			return out, nil
+		}
 		if snap := extractSnapshot(err); snap != nil {
 			out.Snapshot = make([]TaggedLineView, len(snap.Lines))
 			for i, l := range snap.Lines {
@@ -699,7 +729,12 @@ func (t *editFileTool) Render(o *EditFileOutput) llms.ToolResult {
 		var sb strings.Builder
 		sb.WriteString("edit_file failed: ")
 		sb.WriteString(o.Failure)
-		sb.WriteString("\nRe-read the file to get fresh anchors before retrying.")
+		switch {
+		case len(o.Snapshot) > 0:
+			sb.WriteString("\nNothing was applied. The file as it is now follows; retry with these anchors.")
+		case staleAnchors(o.Failure):
+			sb.WriteString("\nNothing was applied. Re-read the file to get fresh anchors before retrying.")
+		}
 		if len(o.Snapshot) > 0 {
 			fmt.Fprintf(&sb, "\nfresh version: %s\ntotal_lines: %d\n", o.Version, o.TotalLines)
 			for _, l := range o.Snapshot {
@@ -717,6 +752,14 @@ func (t *editFileTool) Render(o *EditFileOutput) llms.ToolResult {
 		fmt.Fprintf(&sb, "%d:%s|%s\n", l.Line, l.Hash, l.Content)
 	}
 	return llms.TextToolResult(sb.String())
+}
+
+// staleAnchors reports whether an edit failed because the file changed under
+// the caller's anchors or version, which a fresh read fixes. Other failures,
+// such as a malformed operation or a path outside the workspace, are not helped
+// by one, so they get no hint to re-read.
+func staleAnchors(failure string) bool {
+	return strings.Contains(failure, "anchor_mismatch") || strings.Contains(failure, "version_conflict")
 }
 
 func parseEditOp(s string) (v1.EditOp, error) {
@@ -795,6 +838,10 @@ func (t *writeFileTool) Execute(ctx context.Context, input *WriteFileInput) (*Wr
 	})
 	if err != nil {
 		out := &WriteFileOutput{Failure: err.Error()}
+		if extractSnapshot(err) == nil && t.toolkit.outsideWorkspace(input.Path) {
+			out.Failure = t.toolkit.outsideWorkspaceFailure(t.Name(), input.Path)
+			return out, nil
+		}
 		if snap := extractSnapshot(err); snap != nil {
 			out.Version = snap.Version
 			out.TotalLines = snap.TotalLines
@@ -861,7 +908,7 @@ var prunedDirs = []string{
 }
 
 type ListFilesInput struct {
-	Path       string `json:"path,omitempty" jsonschema:"description=Directory path relative to workspace root. Defaults to the workspace root."`
+	Path       string `json:"path,omitempty" jsonschema:"description=Directory path relative to the workspace root, or absolute. The attachments and scratch directories are ../attachments and ../scratch. Defaults to the workspace root."`
 	MaxDepth   int    `json:"max_depth,omitempty" jsonschema:"description=How many directory levels to descend. Defaults to 1, which lists just the given directory."`
 	MaxEntries int    `json:"max_entries,omitempty" jsonschema:"description=Maximum entries to return. Defaults to 500 and is capped at 2000."`
 }
@@ -1092,7 +1139,7 @@ const (
 
 type SearchFilesInput struct {
 	Pattern    string `json:"pattern" jsonschema:"description=Regex pattern to search for. Ripgrep syntax."`
-	Path       string `json:"path,omitempty" jsonschema:"description=Directory or file path to search in relative to workspace root. Defaults to the whole workspace."`
+	Path       string `json:"path,omitempty" jsonschema:"description=Directory or file path to search in, relative to the workspace root or absolute. The attachments and scratch directories are ../attachments and ../scratch. Defaults to the whole workspace."`
 	Glob       string `json:"glob,omitempty" jsonschema:"description=Glob filter (e.g. *.go or **/testdata/*). A glob without a slash matches by file name at any depth."`
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"description=Maximum matches to return. Defaults to 100 and is capped at 1000."`
 	FilesOnly  bool   `json:"files_only,omitempty" jsonschema:"description=Return just the paths of files containing a match instead of the matching lines. Use this to find where something lives."`
