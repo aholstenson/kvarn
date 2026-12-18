@@ -244,7 +244,7 @@ type restoringAgent struct {
 	mu       sync.Mutex
 	restored []string
 	// restoredGit is the git context of each restored conversation.
-	restoredGit []*agent.ChatGit
+	restoredGit []*agent.GitWork
 }
 
 func (a *restoringAgent) StartInteractive(ctx context.Context, actx *agent.Context, opts agent.InteractiveOptions) (agent.InteractiveConversation, error) {
@@ -255,7 +255,7 @@ func (a *restoringAgent) StartInteractive(ctx context.Context, actx *agent.Conte
 func (a *restoringAgent) RestoreInteractive(_ context.Context, actx *agent.Context, state []byte, _ agent.InteractiveOptions) (agent.InteractiveConversation, error) {
 	a.mu.Lock()
 	a.restored = append(a.restored, string(state))
-	a.restoredGit = append(a.restoredGit, actx.ChatGit)
+	a.restoredGit = append(a.restoredGit, actx.GitWork)
 	a.mu.Unlock()
 	var st struct {
 		Turns int `json:"turns"`
@@ -266,10 +266,10 @@ func (a *restoringAgent) RestoreInteractive(_ context.Context, actx *agent.Conte
 	return &stubbornConversation{chatConversation: &chatConversation{a: a.chatAgent, actx: actx, turns: st.Turns}, a: a}, nil
 }
 
-func (a *restoringAgent) restoredGitContexts() []*agent.ChatGit {
+func (a *restoringAgent) restoredGitContexts() []*agent.GitWork {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return append([]*agent.ChatGit(nil), a.restoredGit...)
+	return append([]*agent.GitWork(nil), a.restoredGit...)
 }
 
 func (a *restoringAgent) restores() []string {

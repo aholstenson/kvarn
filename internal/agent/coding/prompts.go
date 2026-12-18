@@ -123,11 +123,12 @@ func (m *Mode) SystemPrompt(projectName, repoURL, branch string, rc *repocontext
 }
 
 // systemPrompt is SystemPrompt for a run whose agent may commit with git.
-// git has an effect only on an interactive mode that writes changes: there it
-// replaces the rule against git writes with how to commit. Every other mode
-// renders as if git were nil.
-func (m *Mode) systemPrompt(projectName, repoURL, branch string, rc *repocontext.RepoContext, subAgents SubAgents, content forgeconfig.Content, git *agent.ChatGit) string {
-	commits := git != nil && m.interactive && !m.ReadOnly()
+// git has an effect only on a mode that writes changes (see commitsWith):
+// there it replaces the rule against git writes with how to commit, and the
+// text about merges and about what becomes of the work with its git form.
+// Every other mode renders as if git were nil.
+func (m *Mode) systemPrompt(projectName, repoURL, branch string, rc *repocontext.RepoContext, subAgents SubAgents, content forgeconfig.Content, git *agent.GitWork) string {
+	commits := m.commitsWith(git)
 	var sb strings.Builder
 	opening := "There is no interactive user. You receive a single task message (separate from this system prompt)."
 	if m.interactive {
@@ -147,11 +148,13 @@ func (m *Mode) systemPrompt(projectName, repoURL, branch string, rc *repocontext
 	if m.interactive {
 		body := interactiveBody(m.body)
 		if commits {
-			body = chatBody(body, git)
+			body = gitBody(body, git, chatVersionControl(git))
 		}
 		sb.WriteString(body)
 		sb.WriteString("\n\n")
 		sb.WriteString(m.conversationRules(commits))
+	} else if commits {
+		sb.WriteString(gitBody(strings.ReplaceAll(m.body, outputRules, gitOutputRules), git, batchVersionControl(git)))
 	} else {
 		sb.WriteString(m.body)
 	}
@@ -169,10 +172,23 @@ func interactiveBody(body string) string {
 	return strings.ReplaceAll(body, outputRules, conversationReplies)
 }
 
-// chatBody puts the git rules of an agent that commits into an interactive
-// body, in the place of the rule against git writes.
-func chatBody(body string, git *agent.ChatGit) string {
-	section := chatVersionControl(git)
+// commitsWith reports whether the agent of a run in this mode commits its
+// own work when the run carries git. Only a mode that writes changes does:
+// a read-only mode has nothing to commit.
+func (m *Mode) commitsWith(git *agent.GitWork) bool {
+	return git != nil && m.WritesChanges()
+}
+
+// gitBody adapts a mode body to an agent that commits its own work. The
+// version control section (section) takes the place of the rule against git
+// writes, resolve-conflicts merges with git, and the feedback text says that
+// the agent's commits land on the branch. A body without the rule (a custom
+// mode can only add to a body, so this is a safeguard) gets the section at
+// the end.
+func gitBody(body string, git *agent.GitWork, section string) string {
+	body = strings.ReplaceAll(body, resolveConflictsIntro, gitResolveConflictsIntro(git.BaseBranch))
+	body = strings.ReplaceAll(body, feedbackLandsAsFollowUp, gitFeedbackLandsOnBranch)
+	body = strings.ReplaceAll(body, feedbackSummaryUse, gitFeedbackSummaryUse)
 	if !strings.Contains(body, versionControl) {
 		return body + "\n\n" + section
 	}
@@ -217,28 +233,6 @@ func (m *Mode) appendCommentConventions(sb *strings.Builder, content forgeconfig
 		sb.WriteString("\n\nStructure the result under these level-2 headings, in this order:\n")
 		writeSectionRequests(sb, content.CommentSections)
 	}
-}
-
-// MergeInstructions is the block appended to a run's system prompt when the
-// merge tools are present. It is separate from any mode's body because the
-// tools are offered by circumstance — a write mode on a pull request whose base
-// branch was shipped into the guest — rather than by the mode a run asked for.
-//
-// The ordering rule it states is load-bearing rather than stylistic: the merge
-// is a commit boundary, so anything done before finish_merge is folded into the
-// merge commit, and a reader of the pull request can no longer tell what the
-// merge brought in from what the agent decided.
-func MergeInstructions(baseBranch string) string {
-	return fmt.Sprintf(`
-
-## Merging the base branch
-
-This pull request's base branch, %s, is available in the checkout, and merge_branch merges it. Nothing else is: no other branch was shipped into this VM, and there is no network access to fetch one.
-
-- The merge is its own commit. Call merge_branch and then finish_merge before you do anything else the task asks for; work done in between lands inside the merge commit, where nobody can tell it apart from the merge.
-- Anything you change after finish_merge lands as a second commit on top. That is how a task that asks for a merge *and* a change delivers both.
-- One merge per run. There is no way to undo one, so resolve what it produces rather than starting over.
-- These tools are the only way to merge. A merge you run yourself with git is not recorded as a merge at all: it arrives as one ordinary commit holding the whole base branch, on a pull request nobody can review. If merge_branch or finish_merge fails, report the failure in your summary and stop — the run is better ended than merged by hand.`, baseBranch)
 }
 
 // builtin declares one of the modes kvarn ships with. Built-ins are their own
@@ -310,8 +304,7 @@ var ModeFeedback = builtin(&Mode{
 })
 
 // ModeResolveConflicts merges a pull request's base branch into it and resolves
-// whatever conflicts that produces. The merge lands as its own commit; anything
-// the run does afterwards lands in a second one.
+// whatever conflicts that produces. The merge lands as its own commit.
 //
 // Validation is `run` rather than `require`, because a merge can legitimately
 // surface a build that neither branch broke on its own: the agent gets its
@@ -496,6 +489,14 @@ const outputRules = `## Output
 - After completing all work and verifying it passes, provide a clear summary of what you changed and why.
 - This summary will be used for the commit message and pull request description, so be specific about what changed.`
 
+// gitOutputRules replaces outputRules for an agent that commits its own work:
+// its commits carry their own messages, so the summary describes the pull
+// request.
+const gitOutputRules = `## Output
+
+- After completing all work, committing it and verifying it passes, provide a clear summary of what you changed and why.
+- This summary will be used for the pull request description, so be specific about what changed.`
+
 // operatingPrinciples is the cross-cutting "how you work" block shared by every
 // mode. It states task persistence, round-trip economy, and context discipline
 // in one place so the guidance stays consistent. Mode-specific mechanics (the
@@ -562,7 +563,17 @@ const fixIntro = `The task message describes a bug — a reported failure, error
 
 If you cannot reproduce the bug with a test (e.g. it requires manual interaction, external infrastructure, or environment not available in the sandbox), state that explicitly, then make the smallest justified change and verify with whatever signals the project does provide.`
 
-const feedbackIntro = `The task message describes feedback on a pull request that already exists. The working tree is checked out at that pull request's head branch, so the changes under discussion are already in place — your job is to revise them, not to redo them. Anything you change lands as a follow-up commit on the same branch.
+// feedbackLandsAsFollowUp and feedbackSummaryUse are the sentences of
+// feedbackIntro that say how the host commits the work. An agent that
+// commits its own work gets their git forms in their place.
+const (
+	feedbackLandsAsFollowUp  = "Anything you change lands as a follow-up commit on the same branch."
+	feedbackSummaryUse       = "This summary becomes the follow-up commit message and the comment posted back on the pull request."
+	gitFeedbackLandsOnBranch = "Your commits land on the same branch, after the commits that are already on it."
+	gitFeedbackSummaryUse    = "This summary becomes the comment posted back on the pull request."
+)
+
+const feedbackIntro = `The task message describes feedback on a pull request that already exists. The working tree is checked out at that pull request's head branch, so the changes under discussion are already in place — your job is to revise them, not to redo them. ` + feedbackLandsAsFollowUp + `
 
 The task message carries the original task the pull request came from, the pull request's title and body, its diff, and the feedback to address.
 
@@ -578,7 +589,7 @@ If you disagree with a feedback item, or it rests on a misreading of the code, s
 
 ## Output
 
-Summarize what you changed per feedback item, and note any item you did not act on along with the reason. This summary becomes the follow-up commit message and the comment posted back on the pull request.`
+Summarize what you changed per feedback item, and note any item you did not act on along with the reason. ` + feedbackSummaryUse
 
 const resolveConflictsIntro = `The pull request this run is checked out on has fallen behind its base branch. Your job is to merge the base branch in and resolve whatever conflicts that produces — nothing else.
 
@@ -595,6 +606,27 @@ Do not take on work the merge did not force. If the merged result reveals a pre-
 ## Output
 
 Say what conflicted, how you resolved each one, and what the build and tests did afterwards. If you had to guess at an intention, say which one and why.`
+
+// gitResolveConflictsIntro takes the place of resolveConflictsIntro for an
+// agent that commits its own work: it merges with git from the host's
+// endpoint and commits the merge itself.
+func gitResolveConflictsIntro(baseBranch string) string {
+	return fmt.Sprintf(`The pull request this run is checked out on has fallen behind its base branch, %[1]s. Your job is to merge the base branch in and resolve whatever conflicts that produces — nothing else.
+
+## Workflow
+
+1. Run `+"`git fetch origin`"+`, then `+"`git merge origin/%[1]s`"+`. git lists the paths that conflict. If it says that the branch is already up to date, there is nothing to merge: say so in your summary and stop.
+2. For each conflicting path, read the file and understand both sides before editing. A conflict is two intentions meeting: keep both unless they genuinely contradict, and when they do, keep the one the pull request is for.
+3. Remove every conflict marker. A file that still holds one is not resolved.
+4. Run the project's build and tests. A merge can break something neither side broke on its own; fix what the merge caused, and say so in your summary.
+5. Stage the files by name and commit the merge with `+"`git commit --no-edit`"+`, which keeps git's merge message.
+
+Do not take on work the merge did not force. If the merged result reveals a pre-existing problem that is not a conflict, note it in your summary and leave it alone.
+
+## Output
+
+Say what conflicted, how you resolved each one, and what the build and tests did afterwards. If you had to guess at an intention, say which one and why.`, baseBranch)
+}
 
 const interactiveIntro = `The user asks for changes to this repository, or asks about it, one message at a time. Each message can be a new request, an answer to your question, or a correction of what you did before.
 

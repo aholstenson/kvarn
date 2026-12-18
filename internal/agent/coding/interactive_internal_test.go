@@ -124,7 +124,7 @@ func newInteractiveConversation(script *[]turnStep, sessions *[]*turnSession) *c
 		textBufs:    make(map[string]*strings.Builder),
 		turns:       make(map[string]*turnState),
 		subModels:   make(map[string]string),
-		toolkit:     &CodingToolkit{ask: &askState{}, tasks: NewTaskList(), merge: &mergeState{}},
+		toolkit:     &CodingToolkit{ask: &askState{}, tasks: NewTaskList()},
 		interactive: &interactiveState{},
 	}
 	c.start = func(_ context.Context, msgs ...*llms.Message) (agentSession, error) {

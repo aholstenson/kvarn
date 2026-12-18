@@ -1124,11 +1124,11 @@ preview:
 			serveGit = true
 			DeferCleanup(orchestrator.SetChatGitRefreshIntervalForTest(0))
 			var mu sync.Mutex
-			var chatGit *agent.ChatGit
+			var chatGit *agent.GitWork
 			chat.inTurn = func(_ context.Context, actx *agent.Context) {
 				mu.Lock()
 				defer mu.Unlock()
-				chatGit = actx.ChatGit
+				chatGit = actx.GitWork
 			}
 			boot()
 			otherTip := pushTo("other", "other.txt")
@@ -1173,7 +1173,7 @@ preview:
 			Expect(bootOpts).To(HaveLen(1))
 			Expect(bootOpts[0].GitHandler).To(BeNil())
 			Expect(chat.batchContext()).NotTo(BeNil())
-			Expect(chat.batchContext().ChatGit).To(BeNil())
+			Expect(chat.batchContext().GitWork).To(BeNil())
 		})
 	})
 

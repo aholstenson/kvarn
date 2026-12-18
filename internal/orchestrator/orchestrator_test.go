@@ -38,6 +38,16 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+// gitIn runs a git command in dir and fails the spec if it does not succeed.
+func gitIn(dir string, args ...string) string {
+	GinkgoHelper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	Expect(err).NotTo(HaveOccurred(), "git %v: %s", args, out)
+	return strings.TrimSpace(string(out))
+}
+
 // memCredentialStore is an in-memory credential.Store for tests.
 type memCredentialStore struct {
 	creds map[string]*credential.Credential

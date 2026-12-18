@@ -73,8 +73,7 @@ type SubAgentDeps struct {
 type SubAgents map[string]*SubAgent
 
 // fullTools returns the tools shared by General and Worker: the parent's own
-// tools without spawn_agent and the merge tools, and without the edit tools in
-// a read-only run.
+// tools without spawn_agent, and without the edit tools in a read-only run.
 func fullTools(deps SubAgentDeps) []llms.ToolDef {
 	tk := &CodingToolkit{
 		runner:     deps.Runner,
@@ -84,8 +83,8 @@ func fullTools(deps SubAgentDeps) []llms.ToolDef {
 		tasks:      NewTaskList(),
 		viewModel:  deps.Model,
 	}
-	// The toolkit has no sub-agents and no merge target, so neither
-	// spawn_agent nor the merge tools are in the set it returns.
+	// The toolkit has no sub-agents, so spawn_agent is not in the set it
+	// returns.
 	if deps.ReadOnly {
 		return tk.ReadOnlyTools()
 	}

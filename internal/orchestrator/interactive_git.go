@@ -560,13 +560,13 @@ func (r *interactiveRun) initGitRemote() {
 	r.git = r.s.newChatGitRemote(r.ctx, r.spec, r.clonePath, r.chatHeadBranch, r.log)
 }
 
-// chatGit describes the chat's branches to an agent that commits, or is nil
+// gitWork describes the chat's branches to an agent that commits, or is nil
 // when the chat's mode does not write changes.
-func (r *interactiveRun) chatGit() *agent.ChatGit {
+func (r *interactiveRun) gitWork() *agent.GitWork {
 	if r.mode == nil || !r.mode.WritesChanges() {
 		return nil
 	}
-	cg := &agent.ChatGit{BaseBranch: r.spec.baseBranch}
+	cg := &agent.GitWork{BaseBranch: r.spec.baseBranch}
 	head, err := r.chatHeadBranch(r.termCtx)
 	if err != nil {
 		r.log.Warn("could not read the chat's head branch", "error", err)

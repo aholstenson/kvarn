@@ -513,10 +513,10 @@ func (r *interactiveRun) detach() {
 func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []attachment.File) *agent.Context {
 	worklog := r.worklog
 	progress := r.s.makeProgressHandler(r.ctx, r.id, worklog)
-	chatGit := r.chatGit()
-	if chatGit != nil {
+	gitWork := r.gitWork()
+	if gitWork != nil {
 		r.mu.Lock()
-		r.convHeadBranch = chatGit.HeadBranch
+		r.convHeadBranch = gitWork.HeadBranch
 		r.mu.Unlock()
 	}
 	return &agent.Context{
@@ -533,7 +533,7 @@ func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []a
 		Cost:              r.tracker,
 		PromptAttachments: promptFiles,
 		Preview:           r.agentPreview(),
-		ChatGit:           chatGit,
+		GitWork:           gitWork,
 		OnProgress: func(event agent.ProgressEvent) {
 			if e, ok := event.(agent.ProgressTextMessage); ok && e.AgentID == "" && e.Final {
 				r.sawFinal.Store(true)

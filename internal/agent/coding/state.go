@@ -38,18 +38,10 @@ type conversationState struct {
 
 	Tasks      []Task `json:"tasks,omitempty"`
 	NextTaskID int    `json:"next_task_id,omitempty"`
-	// Merge is the merge the conversation has open or has finished.
-	Merge *mergeSnapshot `json:"merge,omitempty"`
 	// Validator holds the findings of earlier prompt checks, keyed per
 	// check, so a check after a restore can say what changed since the last
 	// one.
 	Validator map[string][]string `json:"validator,omitempty"`
-}
-
-type mergeSnapshot struct {
-	Started   bool     `json:"started"`
-	Finished  bool     `json:"finished"`
-	Conflicts []string `json:"conflicts,omitempty"`
 }
 
 // ExportState returns the conversation state. During a turn it returns the
@@ -85,17 +77,6 @@ func (c *codingConversation) ExportState() ([]byte, error) {
 	}
 	if tk := c.toolkit; tk != nil {
 		state.Tasks, state.NextTaskID = tk.tasks.snapshot()
-		if tk.merge != nil {
-			tk.merge.mu.Lock()
-			if tk.merge.started || tk.merge.finished {
-				state.Merge = &mergeSnapshot{
-					Started:   tk.merge.started,
-					Finished:  tk.merge.finished,
-					Conflicts: slices.Clone(tk.merge.conflicts),
-				}
-			}
-			tk.merge.mu.Unlock()
-		}
 	}
 	state.Validator = c.validator.snapshot()
 
@@ -152,13 +133,6 @@ func (c *codingConversation) applyState(state *conversationState) {
 
 	if tk := c.toolkit; tk != nil {
 		tk.tasks.restore(state.Tasks, state.NextTaskID)
-		if state.Merge != nil && tk.merge != nil {
-			tk.merge.mu.Lock()
-			tk.merge.started = state.Merge.Started
-			tk.merge.finished = state.Merge.Finished
-			tk.merge.conflicts = slices.Clone(state.Merge.Conflicts)
-			tk.merge.mu.Unlock()
-		}
 	}
 	c.validator.restore(state.Validator)
 }

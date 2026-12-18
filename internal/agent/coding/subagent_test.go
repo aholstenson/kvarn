@@ -574,12 +574,10 @@ var _ = Describe("SubAgent definitions", func() {
 			Expect(names).NotTo(HaveKey("write_file"))
 		})
 
-		It("cannot spawn sub-agents or merge", func() {
+		It("cannot spawn sub-agents", func() {
 			for _, readOnly := range []bool{false, true} {
 				names := toolNames(readOnly)
 				Expect(names).NotTo(HaveKey("spawn_agent"))
-				Expect(names).NotTo(HaveKey("merge_branch"))
-				Expect(names).NotTo(HaveKey("finish_merge"))
 			}
 		})
 
@@ -621,11 +619,9 @@ var _ = Describe("SubAgent definitions", func() {
 			Expect(names).NotTo(HaveKey("write_file"))
 		})
 
-		It("cannot spawn sub-agents or merge", func() {
+		It("cannot spawn sub-agents", func() {
 			names := toolNames(false)
 			Expect(names).NotTo(HaveKey("spawn_agent"))
-			Expect(names).NotTo(HaveKey("merge_branch"))
-			Expect(names).NotTo(HaveKey("finish_merge"))
 		})
 
 		It("is registered as a built-in sub-agent", func() {

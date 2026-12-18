@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -45,11 +46,11 @@ func (r *statusRunner) callCount() int {
 	return len(r.calls)
 }
 
-var _ = Describe("chat version control prompt", func() {
-	render := func(m *Mode, git *agent.ChatGit) string {
+var _ = Describe("version control prompt of an agent that commits", func() {
+	render := func(m *Mode, git *agent.GitWork) string {
 		return m.systemPrompt("shop", "git@example.com:acme/shop.git", "kvarn/chat", nil, BuiltinSubAgents(), forgeconfig.Content{}, git)
 	}
-	withHead := &agent.ChatGit{
+	withHead := &agent.GitWork{
 		BaseBranch:    "develop",
 		HeadBranch:    "kvarn/blog-dates",
 		RecentCommits: []string{"feat(blog): Show publication dates", "fix: Keep timestamps off for old shops"},
@@ -74,7 +75,7 @@ var _ = Describe("chat version control prompt", func() {
 	})
 
 	It("says that the first submit opens the pull request when there is no head branch", func() {
-		p := render(ModeInteractive, &agent.ChatGit{BaseBranch: "main"})
+		p := render(ModeInteractive, &agent.GitWork{BaseBranch: "main"})
 		Expect(p).To(ContainSubstring("There is no pull request yet. The first submit opens one, so there is no head branch on origin yet."))
 		Expect(p).To(ContainSubstring("`git merge origin/main`"))
 		Expect(p).NotTo(ContainSubstring("Never amend"))
@@ -94,7 +95,7 @@ var _ = Describe("chat version control prompt", func() {
 		for i := range 40 {
 			subjects = append(subjects, fmt.Sprintf("feat: Change %d\n\n## Injected section %s", i, strings.Repeat("x", 300)))
 		}
-		p := render(ModeInteractive, &agent.ChatGit{BaseBranch: "main", RecentCommits: subjects})
+		p := render(ModeInteractive, &agent.GitWork{BaseBranch: "main", RecentCommits: subjects})
 		Expect(p).NotTo(ContainSubstring("\n## Injected section"))
 		var sample []string
 		for _, line := range strings.Split(p, "\n") {
@@ -102,25 +103,124 @@ var _ = Describe("chat version control prompt", func() {
 				sample = append(sample, line)
 			}
 		}
-		Expect(sample).To(HaveLen(chatGitMaxSubjects))
+		Expect(sample).To(HaveLen(gitStyleMaxSubjects))
 		Expect(sample[0]).To(HavePrefix("  - feat: Change 0 "), "newest first, as given")
 		for _, line := range sample {
-			Expect(utf8.RuneCountInString(strings.TrimPrefix(line, "  - "))).To(BeNumerically("<=", chatGitMaxSubjectRunes))
+			Expect(utf8.RuneCountInString(strings.TrimPrefix(line, "  - "))).To(BeNumerically("<=", gitStyleMaxSubjectRunes))
 		}
 	})
 
-	It("keeps today's text for a chat without ChatGit", func() {
+	It("keeps today's text for a chat without GitWork", func() {
 		p := render(ModeInteractive, nil)
 		Expect(p).To(Equal(ModeInteractive.SystemPrompt("shop", "git@example.com:acme/shop.git", "kvarn/chat", nil, BuiltinSubAgents(), forgeconfig.Content{})))
 		Expect(p).To(ContainSubstring("Do not run git commands that write"))
 		Expect(p).To(ContainSubstring("Do not try to commit, push or open a pull request yourself"))
 	})
 
-	It("does not change a batch mode or a read-only chat", func() {
-		for _, m := range []*Mode{ModeAuto, ModeImplement, ModeFix, ModeFeedback, ModeResolveConflicts, ModeReview, ModeResearch, ModeReview.AsInteractive(), ModeResearch.AsInteractive()} {
+	It("does not change a read-only mode", func() {
+		for _, m := range []*Mode{ModeReview, ModeResearch, ModeReview.AsInteractive(), ModeResearch.AsInteractive()} {
 			Expect(render(m, withHead)).To(Equal(render(m, nil)), "mode %s", m.Name)
 		}
+	})
+
+	It("merges with git when a chat runs resolve-conflicts", func() {
+		p := render(ModeResolveConflicts.AsInteractive(), withHead)
+		Expect(p).To(ContainSubstring("1. Run `git fetch origin`, then `git merge origin/develop`."))
+		Expect(p).NotTo(ContainSubstring("merge_branch"))
+		Expect(p).NotTo(ContainSubstring("finish_merge"))
+	})
+})
+
+var _ = Describe("batch version control prompt", func() {
+	render := func(m *Mode, git *agent.GitWork) string {
+		return m.systemPrompt("shop", "git@example.com:acme/shop.git", "kvarn/run", nil, BuiltinSubAgents(), forgeconfig.Content{}, git)
+	}
+	newPR := &agent.GitWork{
+		BaseBranch:    "develop",
+		RecentCommits: []string{"feat(blog): Show publication dates"},
+	}
+	onPR := &agent.GitWork{
+		BaseBranch:    "develop",
+		HeadBranch:    "kvarn/blog-dates",
+		RecentCommits: []string{"feat(blog): Show publication dates"},
+	}
+	writing := []*Mode{ModeAuto, ModeImplement, ModeFix, ModeFeedback, ModeResolveConflicts}
+
+	It("keeps the prompt of every batch mode without GitWork", func() {
+		for _, m := range append(writing, ModeReview, ModeResearch) {
+			p := render(m, nil)
+			Expect(p).To(Equal(m.SystemPrompt("shop", "git@example.com:acme/shop.git", "kvarn/run", nil, BuiltinSubAgents(), forgeconfig.Content{})), "mode %s", m.Name)
+		}
 		Expect(render(ModeAuto, nil)).To(ContainSubstring("Do not run git commands that write"))
+	})
+
+	It("tells every writing batch mode to commit, and that kvarn delivers when the run ends", func() {
+		for _, m := range writing {
+			for _, git := range []*agent.GitWork{newPR, onPR} {
+				p := render(m, git)
+				Expect(strings.Count(p, "## Version control")).To(Equal(1), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("You commit your own work with git in this workspace. When the run ends, kvarn checks your commits and delivers them as they are."), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("Commit as you work"), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("  - feat(blog): Show publication dates\n"), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("`git merge origin/develop`"), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("kvarn pushes your commits when the run ends."), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("If changes are not committed when the run ends, kvarn commits them"), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("commit the fixes"), "mode %s", m.Name)
+				Expect(p).To(ContainSubstring("Sub-agents do not commit"), "mode %s", m.Name)
+
+				Expect(p).NotTo(ContainSubstring("Do not run git commands that write"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("kvarn commits and pushes for you"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("merge_branch"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("finish_merge"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("the user"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("submit"), "mode %s", m.Name)
+				section := p[strings.Index(p, "## Version control"):]
+				section = section[:strings.Index(section[1:], "\n## ")+1]
+				Expect(section).NotTo(ContainSubstring("turn"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("will be used for the commit message"), "mode %s", m.Name)
+			}
+		}
+	})
+
+	It("names the pull request's branch when the run has one", func() {
+		p := render(ModeFeedback, onPR)
+		Expect(p).To(ContainSubstring("Never amend, rebase, reset or otherwise rewrite commits that are already on origin/kvarn/blog-dates"))
+		Expect(p).NotTo(ContainSubstring("There is no pull request yet"))
+
+		p = render(ModeImplement, newPR)
+		Expect(p).To(ContainSubstring("There is no pull request yet. kvarn opens one when the run ends, so there is no head branch on origin yet."))
+		Expect(p).NotTo(ContainSubstring("Never amend"))
+	})
+
+	It("says what the summary becomes", func() {
+		for _, m := range []*Mode{ModeAuto, ModeImplement, ModeFix} {
+			Expect(render(m, newPR)).To(ContainSubstring("This summary will be used for the pull request description"), "mode %s", m.Name)
+		}
+		p := render(ModeFeedback, onPR)
+		Expect(p).To(ContainSubstring("Your commits land on the same branch, after the commits that are already on it."))
+		Expect(p).To(ContainSubstring("This summary becomes the comment posted back on the pull request."))
+		Expect(p).NotTo(ContainSubstring("follow-up commit"))
+	})
+
+	It("has resolve-conflicts merge origin/<base> with git and commit the merge", func() {
+		p := render(ModeResolveConflicts, onPR)
+		Expect(p).To(ContainSubstring("has fallen behind its base branch, develop."))
+		Expect(p).To(ContainSubstring("1. Run `git fetch origin`, then `git merge origin/develop`."))
+		Expect(p).To(ContainSubstring("4. Run the project's build and tests."))
+		Expect(p).To(ContainSubstring("5. Stage the files by name and commit the merge with `git commit --no-edit`"))
+		Expect(p).To(ContainSubstring("nothing else"))
+	})
+
+	It("adapts a custom mode that extends a writing mode", func() {
+		reg, err := Merge(map[string]Spec{"house": {Extends: "resolve-conflicts", Prompt: "House rules."}})
+		Expect(err).NotTo(HaveOccurred())
+		m, err := reg.Lookup("house")
+		Expect(err).NotTo(HaveOccurred())
+		p := render(m, onPR)
+		Expect(p).To(ContainSubstring("`git merge origin/develop`"))
+		Expect(p).To(ContainSubstring("House rules."))
+		Expect(p).NotTo(ContainSubstring("merge_branch"))
+		Expect(p).NotTo(ContainSubstring("Do not run git commands that write"))
 	})
 })
 
@@ -134,7 +234,7 @@ var _ = Describe("sub-agent git rule", func() {
 		}
 	})
 
-	It("is set on the parent toolkit of a chat with ChatGit only", func() {
+	It("is set on the parent toolkit of a writing run with GitWork only", func() {
 		path := filepath.Join(GinkgoT().TempDir(), "agents.toml")
 		Expect(os.WriteFile(path, []byte(`
 [models.coding-agent-fast]
@@ -150,9 +250,9 @@ model = "test/medium"
 		Expect(err).NotTo(HaveOccurred())
 		a := NewCodingAgent(NewResolver(mgr, modeltoml.New(path), ""))
 		ctx := context.Background()
-		git := &agent.ChatGit{BaseBranch: "main"}
+		git := &agent.GitWork{BaseBranch: "main"}
 
-		chat, err := a.open(ctx, &agent.Context{Mode: ModeInteractive, ChatGit: git}, true)
+		chat, err := a.open(ctx, &agent.Context{Mode: ModeInteractive, GitWork: git}, true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(chat.toolkit.parentCommits).To(BeTrue())
 
@@ -160,13 +260,21 @@ model = "test/medium"
 		Expect(err).NotTo(HaveOccurred())
 		Expect(plain.toolkit.parentCommits).To(BeFalse())
 
-		batch, err := a.open(ctx, &agent.Context{Mode: ModeImplement, ChatGit: git}, false)
+		batch, err := a.open(ctx, &agent.Context{Mode: ModeImplement, GitWork: git}, false)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(batch.toolkit.parentCommits).To(BeFalse())
+		Expect(batch.toolkit.parentCommits).To(BeTrue())
 
-		review, err := a.open(ctx, &agent.Context{Mode: ModeReview, ChatGit: git}, true)
+		plainBatch, err := a.open(ctx, &agent.Context{Mode: ModeImplement}, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plainBatch.toolkit.parentCommits).To(BeFalse())
+
+		review, err := a.open(ctx, &agent.Context{Mode: ModeReview, GitWork: git}, true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(review.toolkit.parentCommits).To(BeFalse())
+
+		batchReview, err := a.open(ctx, &agent.Context{Mode: ModeReview, GitWork: git}, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batchReview.toolkit.parentCommits).To(BeFalse())
 	})
 })
 
@@ -176,6 +284,15 @@ var _ = Describe("CommitReminder", func() {
 		Expect(r).To(HavePrefix("[Automatic message from kvarn, not from the user."))
 		Expect(r).To(HaveSuffix("]"))
 		Expect(r).To(ContainSubstring("\n\n M main.go\n?? notes.txt\n\n"))
+	})
+
+	It("has a form for a batch run that names no user and no turn", func() {
+		r := RunCommitReminder(" M main.go")
+		Expect(r).To(HavePrefix("[Automatic message from kvarn, not part of the task. The run is about to end"))
+		Expect(r).To(HaveSuffix("]"))
+		Expect(r).To(ContainSubstring("\n\n M main.go\n\n"))
+		Expect(r).NotTo(ContainSubstring("user"))
+		Expect(r).NotTo(ContainSubstring("turn"))
 	})
 
 	It("caps a long status", func() {
@@ -205,7 +322,7 @@ var _ = Describe("commit reminder at the end of a turn", func() {
 		script, sessions, status = nil, nil, ""
 		ctx = context.Background()
 		conv = newInteractiveConversation(&script, &sessions)
-		conv.agentCtx.ChatGit = &agent.ChatGit{BaseBranch: "main"}
+		conv.agentCtx.GitWork = &agent.GitWork{BaseBranch: "main"}
 		conv.agentCtx.WorkingDir = "/home/kvarn/workspace"
 		runner = &statusRunner{status: func(context.Context) (*v1.ExecResponse, error) {
 			return &v1.ExecResponse{Stdout: status}, nil
@@ -327,9 +444,9 @@ var _ = Describe("commit reminder at the end of a turn", func() {
 		Expect(reminders()).To(BeEmpty())
 	})
 
-	It("does not remind a chat without ChatGit", func() {
+	It("does not remind a chat without GitWork", func() {
 		status = " M main.go"
-		conv.agentCtx.ChatGit = nil
+		conv.agentCtx.GitWork = nil
 		script = []turnStep{say("Changed it.")}
 		res, err := conv.RunTurn(ctx, agent.UserMessage{Text: "work"})
 		Expect(err).NotTo(HaveOccurred())
@@ -399,5 +516,134 @@ var _ = Describe("commit reminder at the end of a turn", func() {
 		_, err = conv.RunTurn(ctx, agent.UserMessage{Text: "second"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reminders()).To(HaveLen(2))
+	})
+})
+
+// newBatchConversation builds a batch conversation in mode on scripted
+// sessions, the way Start would on real ones.
+func newBatchConversation(mode *Mode, script *[]turnStep, sessions *[]*turnSession) *codingConversation {
+	c := &codingConversation{
+		agentCtx:  &agent.Context{Prompt: "the task", Mode: mode},
+		mode:      mode,
+		textBufs:  make(map[string]*strings.Builder),
+		turns:     make(map[string]*turnState),
+		subModels: make(map[string]string),
+		toolkit:   &CodingToolkit{tasks: NewTaskList()},
+	}
+	c.start = func(_ context.Context, msgs ...*llms.Message) (agentSession, error) {
+		s := &turnSession{seed: slices.Clone(msgs), msgs: slices.Clone(msgs), script: script}
+		*sessions = append(*sessions, s)
+		return s, nil
+	}
+	sess, err := c.start(context.Background(), firstMessage(c.agentCtx.Prompt, nil))
+	Expect(err).NotTo(HaveOccurred())
+	c.sess = sess
+	return c
+}
+
+var _ = Describe("commit reminder at the end of a batch run", func() {
+	var (
+		conv     *codingConversation
+		script   []turnStep
+		sessions []*turnSession
+		runner   *statusRunner
+		status   string
+		ctx      context.Context
+	)
+
+	BeforeEach(func() {
+		script, sessions, status = nil, nil, ""
+		ctx = context.Background()
+		conv = newBatchConversation(ModeImplement, &script, &sessions)
+		conv.agentCtx.GitWork = &agent.GitWork{BaseBranch: "main"}
+		runner = &statusRunner{status: func(context.Context) (*v1.ExecResponse, error) {
+			return &v1.ExecResponse{Stdout: status}, nil
+		}}
+		conv.toolkit.runner = runner
+		conv.toolkit.workingDir = "/home/kvarn/workspace"
+	})
+
+	reminders := func() []string {
+		var out []string
+		for _, m := range conv.sess.Messages() {
+			if m.Role == llms.RoleUser && strings.HasPrefix(textOf(m), "[Automatic message from kvarn") {
+				out = append(out, textOf(m))
+			}
+		}
+		return out
+	}
+
+	It("reminds once when the workspace has changes, and the run goes on", func() {
+		status = " M main.go\n?? notes.txt\n"
+		script = []turnStep{say("I changed main.go."), say("Committed the change.")}
+		text, err := conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("Committed the change."))
+		Expect(sessions).To(HaveLen(2), "a finished session makes no more calls, so the reminder goes to a new one")
+		Expect(sessions[1].injected).To(HaveLen(1))
+		Expect(textOf(sessions[1].injected[0])).To(Equal(RunCommitReminder(" M main.go\n?? notes.txt")))
+		Expect(runner.callCount()).To(Equal(1), "one reminder per pass: the second end does not look again")
+		Expect(runner.calls[0].Args).To(Equal([]string{"--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"}))
+	})
+
+	It("ends without a reminder when the workspace is clean", func() {
+		script = []turnStep{say("Done.")}
+		text, err := conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("Done."))
+		Expect(sessions).To(HaveLen(1))
+		Expect(runner.callCount()).To(Equal(1))
+		Expect(reminders()).To(BeEmpty())
+	})
+
+	It("reminds again in a validation fix pass", func() {
+		status = " M main.go"
+		script = []turnStep{say("Done."), say("Committed."), say("Fixed the build."), say("Committed the fix.")}
+		_, err := conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		text, err := conv.Run(ctx, "validation failed: build broke")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("Committed the fix."))
+		Expect(reminders()).To(HaveLen(2))
+	})
+
+	It("does not remind after a pass that used its step budget", func() {
+		status = " M main.go"
+		script = []turnStep{func(_ context.Context, s *turnSession) (string, bool, error) {
+			s.resultErr = &llms.MaxStepsError{}
+			return "half way", true, nil
+		}}
+		_, err := conv.Run(ctx, "")
+		Expect(err).To(HaveOccurred())
+		Expect(runner.calls).To(BeEmpty())
+	})
+
+	It("ends normally when the status check fails", func() {
+		runner.status = func(context.Context) (*v1.ExecResponse, error) {
+			return nil, errors.New("bridge closed")
+		}
+		script = []turnStep{say("Done.")}
+		text, err := conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("Done."))
+		Expect(reminders()).To(BeEmpty())
+	})
+
+	It("does not remind a run without GitWork or in a read-only mode", func() {
+		status = " M main.go"
+		conv.agentCtx.GitWork = nil
+		script = []turnStep{say("Changed it.")}
+		_, err := conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(runner.calls).To(BeEmpty())
+
+		script, sessions = nil, nil
+		conv = newBatchConversation(ModeReview, &script, &sessions)
+		conv.agentCtx.GitWork = &agent.GitWork{BaseBranch: "main"}
+		conv.toolkit.runner = runner
+		script = []turnStep{say("Reviewed.")}
+		_, err = conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(runner.calls).To(BeEmpty())
 	})
 })

@@ -1477,7 +1477,6 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	promptAttachments := prep.promptAttachments
 	agentPrompt := prep.agentPrompt
 	prBehavior := prep.prBehavior
-	mergeBaseSHA := prep.mergeBaseSHA
 	rc := prep.rc
 
 	// Hand off to agent.
@@ -1485,22 +1484,6 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, "Running agent")
 
 	worklog := &worklogCollector{}
-
-	// The merge tools reach the agent only with both halves in place: the base
-	// commit that was shipped into the guest, and the checkpointer that turns a
-	// finished merge into a commit with that commit as its second parent.
-	var mergeTarget *agent.MergeTarget
-	var checkpointer *runCheckpointer
-	if mergeBaseSHA != "" {
-		mergeTarget = &agent.MergeTarget{Branch: spec.baseBranch, SHA: mergeBaseSHA}
-		checkpointer = &runCheckpointer{
-			sess:        sess,
-			cloneDir:    cloneDir,
-			authorName:  prBehavior.CommitAuthorName,
-			authorEmail: prBehavior.CommitAuthorEmail,
-			log:         log,
-		}
-	}
 
 	agentCtx := &agent.Context{
 		ProjectName: proj.Name,
@@ -1514,15 +1497,9 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		RepoContext: rc,
 		PullRequest: prBehavior.PullRequest,
 		Cost:        tracker,
-		MergeTarget: mergeTarget,
 		// Only the files the plan chose; the task message says which they are.
 		PromptAttachments: promptAttachments,
 		OnProgress:        s.makeProgressHandler(ctx, sessionID, worklog),
-	}
-	// Assigned only when there is one, so the interface stays nil rather than
-	// holding a nil pointer the agent would treat as a working checkpointer.
-	if checkpointer != nil {
-		agentCtx.Checkpointer = checkpointer
 	}
 
 	// Run the agent; if it modifies files and the project has validation
@@ -1553,12 +1530,10 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		mode:      mode,
 		sandbox:   sess,
 		cfg:       withRequestValidation(cfg, spec.validation),
-		// Prompt steps check the change from where the run started. A merge
-		// checkpoint moves the session's base later on, and a check measured
-		// from there would see only what came after the merge.
+		// Prompt steps check the change from where the run started.
 		judge:      agent.PromptJudge(conv, runBase),
 		maxRetries: costLimits.MaxValidationRetries,
-		gateOnDiff: func() bool { return mode.WritesChanges() && checkpointer.Count() == 0 },
+		gateOnDiff: mode.WritesChanges,
 		tracker:    tracker,
 		log:        log,
 	}
@@ -1637,21 +1612,6 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		}
 	}
 
-	// A merge the agent started and never finished leaves conflict markers in
-	// the tree. Delivering that would put them in the pull request, so the run
-	// fails here — before any sink runs, and with nothing pushed.
-	if mergeTarget != nil {
-		inProgress, err := sandbox.MergeInProgress(ctx, sess.GetRunner(), sess.GetWorkingDir())
-		if err != nil {
-			log.Warn("could not check for an unfinished merge", "error", err)
-		} else if inProgress {
-			log.Error("the run left a merge unfinished")
-			s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf(
-				"the agent started merging %s and never finished it; nothing was delivered", mergeTarget.Branch))
-			return
-		}
-	}
-
 	// Deliver the run's output wherever the mode says it goes.
 	reviser, _ := conv.(agent.PullRequestReviser)
 	userPrompt := spec.userPrompt
@@ -1674,7 +1634,6 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		userPrompt:  userPrompt,
 		metadata:    spec.metadata,
 		worklog:     worklog.snapshot(),
-		checkpoints: checkpointer.Count(),
 
 		reviser: reviser,
 

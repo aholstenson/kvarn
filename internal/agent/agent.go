@@ -186,12 +186,6 @@ type Context struct {
 	// Cost is the per-job spend tracker. When non-nil the agent should record
 	// LLM token usage through it and consult it for budget enforcement.
 	Cost *cost.Tracker
-	// MergeTarget is the branch this run may merge and Checkpointer is how a
-	// finished merge becomes a commit. Both are set or neither is: the tools
-	// that merge are only offered when there is something to merge and somewhere
-	// for the result to go.
-	MergeTarget  *MergeTarget
-	Checkpointer Checkpointer
 	// PromptAttachments are the files that go into the first message, as
 	// PromptAttachmentPlanner chose them. The task message in Prompt already
 	// lists them.
@@ -200,21 +194,23 @@ type Context struct {
 	// nil when it serves none. Only the parent of an interactive
 	// conversation uses it.
 	Preview *ChatPreview
-	// ChatGit is set when the agent commits its own work with git in the
-	// guest. It is nil for every run that does not commit, which includes
-	// every batch mode: there the host makes the commits from a flat diff.
-	ChatGit *ChatGit
+	// GitWork is set when the agent commits its own work with git in the
+	// guest, in a chat or in a batch run. It is nil for a run whose changes
+	// the host commits from a flat diff. A mode that does not write changes
+	// ignores it.
+	GitWork *GitWork
 }
 
-// ChatGit tells an agent that commits its own work where its branches are.
+// GitWork tells an agent that commits its own work where its branches are.
 // The guest's origin remote is a read-only endpoint on the host, so
 // `git fetch origin` gets the newest branches and a push never works.
-type ChatGit struct {
+type GitWork struct {
 	// BaseBranch is the branch to merge from. The guest sees it as
 	// origin/<BaseBranch>.
 	BaseBranch string
-	// HeadBranch is the head branch of the pull request. It is empty until a
-	// submit opens a pull request.
+	// HeadBranch is the head branch of the pull request. It is empty while
+	// the work has no pull request: a chat before its first submit, or a
+	// batch run that opens a new pull request when it ends.
 	HeadBranch string
 	// RecentCommits are the subjects of recent commits, newest first. They
 	// show the agent the commit message style of the repository.
@@ -240,55 +236,6 @@ type PromptAttachmentPlanner interface {
 // agrees with the turn that reads the files.
 type InteractivePromptAttachmentPlanner interface {
 	PlanInteractivePromptAttachments(ctx context.Context, candidates []attachment.File) ([]attachment.File, error)
-}
-
-// MergeTarget is the branch a run may merge, and the exact commit of it that was
-// shipped into the guest.
-//
-// The commit is carried alongside the name because the two answer different
-// questions: the guest merges what it was given, and the commit the host records
-// as the second parent has to be that same commit — not wherever the branch has
-// moved to since.
-type MergeTarget struct {
-	Branch string
-	SHA    string
-}
-
-// Checkpointer records a commit boundary mid-run: the host extracts what the
-// guest has and turns it into a commit that will be pushed with the rest of the
-// run's work.
-//
-// It exists because a run is no longer one flat diff. A merge has to become its
-// own commit, with its own parents, at the moment it is resolved — extraction
-// reads the live worktree, so there is no replaying it later.
-type Checkpointer interface {
-	Checkpoint(ctx context.Context, req CheckpointRequest) error
-}
-
-// CheckpointKind says what sort of commit boundary is being recorded.
-type CheckpointKind int
-
-const (
-	// CheckpointMerge records a merge: a commit with the run's head and the
-	// merged commit as its two parents.
-	CheckpointMerge CheckpointKind = iota + 1
-	// CheckpointTurn records the end of a turn of an interactive
-	// conversation: a single-parent commit of the workspace as it stands. The
-	// host records it on its own, so it has no MergeParent and no GuestCommit.
-	CheckpointTurn
-)
-
-// CheckpointRequest describes one commit boundary.
-type CheckpointRequest struct {
-	Kind    CheckpointKind
-	Message string
-	// MergeParent is the second parent of the commit to record. Empty would be
-	// an ordinary single-parent commit, which is the seam a general commit tool
-	// would reuse; nothing asks for that today.
-	MergeParent string
-	// GuestCommit is what the guest recorded for this boundary. It becomes the
-	// revision later change detection measures against.
-	GuestCommit string
 }
 
 // Result holds the outcome of an agent run, including a summary suitable for

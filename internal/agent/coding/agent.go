@@ -138,15 +138,6 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 		subAgents = subAgents.ReadOnly()
 	}
 
-	// The merge tools are offered only when the run has both halves: a branch
-	// shipped into the guest and somewhere for the resulting commit to go. A
-	// read-only mode gets neither, since ReadOnlyTools never carries them.
-	mergeTarget := agentCtx.MergeTarget
-	checkpointer := agentCtx.Checkpointer
-	if mergeTarget == nil || checkpointer == nil || mode.ReadOnly() {
-		mergeTarget, checkpointer = nil, nil
-	}
-
 	mainModel, mainCfg := models.parentModel(interactive)
 	c := &codingConversation{
 		models:    models,
@@ -180,9 +171,6 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 		SubAgents:    subAgents,
 		RepoCtx:      agentCtx.RepoContext,
 		Tracker:      agentCtx.Cost,
-		HeadBranch:   agentCtx.Branch,
-		MergeTarget:  mergeTarget,
-		Checkpointer: checkpointer,
 		Progress:     progress,
 		ViewModel:    mainModel,
 	})
@@ -201,18 +189,15 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 	}
 	c.toolkit = toolkit
 
-	// Only the parent of a conversation commits. A batch run that carries
-	// ChatGit by mistake still gets the rule against git writes, because the
-	// host makes its commits from a flat diff.
-	var chatGit *agent.ChatGit
+	// Only the parent agent commits; its sub-agents are told not to. A mode
+	// that does not write changes keeps the rule against git writes, even
+	// when the run carries GitWork.
+	var gitWork *agent.GitWork
 	if c.commits() {
-		chatGit = agentCtx.ChatGit
+		gitWork = agentCtx.GitWork
 		toolkit.parentCommits = true
 	}
-	systemPrompt := mode.systemPrompt(agentCtx.ProjectName, agentCtx.RepoURL, agentCtx.Branch, agentCtx.RepoContext, subAgents, agentCtx.PullRequest, chatGit)
-	if mergeTarget != nil {
-		systemPrompt += MergeInstructions(mergeTarget.Branch)
-	}
+	systemPrompt := mode.systemPrompt(agentCtx.ProjectName, agentCtx.RepoURL, agentCtx.Branch, agentCtx.RepoContext, subAgents, agentCtx.PullRequest, gitWork)
 	if preview != nil {
 		systemPrompt += PreviewInstructions(preview.Sites)
 	}
@@ -514,6 +499,10 @@ func (c *codingConversation) Run(ctx context.Context, followup string) (string, 
 	}
 
 	var interrupts interruptRecovery
+	// Each call is one pass of the agent (the task, or a validation fix), and
+	// each pass that would end with uncommitted work gets one reminder, as a
+	// chat turn does.
+	reminded := false
 	for {
 		info, done, err := c.sess.Step(ctx)
 		if err != nil {
@@ -534,9 +523,20 @@ func (c *codingConversation) Run(ctx context.Context, followup string) (string, 
 		}
 		c.blocks.stepped()
 		interrupts.stepped()
-		if done {
-			break
+		if !done {
+			continue
 		}
+		if !reminded {
+			ok, err := c.remindToCommit(ctx)
+			if err != nil {
+				return "", err
+			}
+			if ok {
+				reminded = true
+				continue
+			}
+		}
+		break
 	}
 	if c.agentCtx.Cost != nil {
 		c.agentCtx.Cost.CheckBudget()

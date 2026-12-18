@@ -63,13 +63,6 @@ type CodingToolkit struct {
 	tracker      *cost.Tracker
 	tasks        *TaskList
 
-	// headBranch is the branch the workspace is checked out on, named in the
-	// merge commit's subject.
-	headBranch   string
-	mergeTarget  *agent.MergeTarget
-	checkpointer agent.Checkpointer
-	merge        *mergeState
-
 	// ask is where ask_user records its question. Only the parent loop of an
 	// interactive conversation sets it, so only that loop gets the tool: a
 	// sub-agent cannot end the parent's turn, and an autonomous run has
@@ -118,13 +111,6 @@ type CodingToolkitOpts struct {
 	// budget warning note in the next tool result it sees after the warn
 	// threshold is crossed.
 	Tracker *cost.Tracker
-	// HeadBranch is the branch the workspace sits on.
-	HeadBranch string
-	// MergeTarget and Checkpointer add the merge tools. Both are required: a
-	// branch to merge with nowhere to record the result would let the agent
-	// produce a merge that never reaches the pull request.
-	MergeTarget  *agent.MergeTarget
-	Checkpointer agent.Checkpointer
 	// Progress receives the events of every sub-agent run. Nil keeps the runs
 	// silent.
 	Progress *SubAgentProgress
@@ -172,10 +158,6 @@ func NewCodingToolkitWithOpts(opts CodingToolkitOpts) *CodingToolkit {
 		repoCtx:      opts.RepoCtx,
 		tracker:      opts.Tracker,
 		tasks:        NewTaskList(),
-		headBranch:   opts.HeadBranch,
-		mergeTarget:  opts.MergeTarget,
-		checkpointer: opts.Checkpointer,
-		merge:        &mergeState{},
 		progress:     opts.Progress,
 		viewModel:    opts.ViewModel,
 		runs:         make(map[string]int),
@@ -256,15 +238,6 @@ func (t *CodingToolkit) Tools() []llms.ToolDef {
 	}
 	if len(t.agentModels) > 0 && len(t.subAgents) > 0 {
 		tools = append(tools, llms.NewToolDef(&spawnAgentTool{toolkit: t}))
-	}
-	// Merging needs both a branch that was shipped into the guest and a way to
-	// turn the result into a commit, which together mean a write mode on a pull
-	// request. A read-only run never gets these; see ReadOnlyTools.
-	if t.mergeTarget != nil && t.checkpointer != nil {
-		tools = append(tools,
-			llms.NewToolDef(&mergeBranchTool{toolkit: t}),
-			llms.NewToolDef(&finishMergeTool{toolkit: t}),
-		)
 	}
 	if t.ask != nil {
 		tools = append(tools, llms.NewToolDef(&askUserTool{state: t.ask}))

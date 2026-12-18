@@ -10,11 +10,11 @@ import (
 // a narrower sub-agent: a research question that needs commands, or a bounded
 // change the parent wants done outside its own context.
 //
-// It gets the same tools as the parent, with three exceptions. It cannot spawn
+// It gets the same tools as the parent, with two exceptions. It cannot spawn
 // sub-agents, because nested runs would multiply cost with nothing to bound
-// them. It cannot merge, because a merge is a run-level decision that only the
-// parent can checkpoint. And in a read-only run it cannot edit files, because
-// a sub-agent must never be a path around the parent's own restrictions.
+// them. And in a read-only run it cannot edit files, because a sub-agent must
+// never be a path around the parent's own restrictions. It does not merge or
+// commit, because only the parent records the history of the run.
 var General = &SubAgent{
 	Name:        "general-purpose",
 	Description: "Do a self-contained, multi-step task: research that needs shell commands, or a bounded change. Has the same tools as you, except spawn_agent and the merge tools; it edits files only when this run may edit files. Returns a written report of what it found or changed. Parallel runs share one workspace, so give each one different files to change.",

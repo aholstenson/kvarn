@@ -371,25 +371,28 @@ func (c *codingConversation) RunTurn(ctx context.Context, msg agent.UserMessage)
 	}, nil)
 }
 
-// remindToCommit gives the agent CommitReminder when the turn would end with
-// a reply and the workspace has changes that are not committed. It reports
-// whether it did, so that the turn goes on. The reminder continues the turn
-// the same way a queued message does: a finished session makes no more model
-// calls, so a new session takes the transcript and the reminder.
+// remindToCommit gives the agent a commit reminder when a chat turn or a
+// batch run would end with a reply and the workspace has changes that are
+// not committed: CommitReminder in a chat, RunCommitReminder in a batch run.
+// It reports whether it did, so that the turn or the run goes on. The
+// reminder continues the same way a queued message does: a finished session
+// makes no more model calls, so a new session takes the transcript and the
+// reminder.
 //
-// A failed status check never fails the turn. The work is not lost, because
-// the host commits what is left at submit.
+// A failed status check never fails the turn or the run. The work is not
+// lost, because the host commits what is left when it delivers.
 func (c *codingConversation) remindToCommit(ctx context.Context) (bool, error) {
 	if !c.commits() {
 		return false, nil
 	}
-	// A turn that ran out of steps or was refused does not end with a reply.
+	// A session that ran out of steps or was refused does not end with a
+	// reply.
 	if _, err := c.sess.Result(); err != nil {
 		return false, nil
 	}
 	// A waiting message keeps the turn going without the reminder. The
 	// reminder comes when the turn would end after it.
-	if !c.interactive.queueEmpty() {
+	if c.interactive != nil && !c.interactive.queueEmpty() {
 		return false, nil
 	}
 	status, err := c.workspaceStatus(ctx)
@@ -407,6 +410,10 @@ func (c *codingConversation) remindToCommit(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	c.sess = sess
+	if c.interactive == nil {
+		c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(RunCommitReminder(status))))
+		return true, nil
+	}
 	c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(CommitReminder(status))))
 	c.interactive.setBoundary(c.sess.Messages())
 	return true, nil
@@ -560,18 +567,9 @@ func (c *codingConversation) checkTask() string {
 }
 
 // beginTurn clears what the toolkit keeps from the previous turn. A question
-// left over from a turn that stopped must not end the next one, and a merge
-// that was finished leaves room for another, since a conversation can last
-// long enough for the base branch to move again.
+// left over from a turn that stopped must not end the next one.
 func (t *CodingToolkit) beginTurn() {
 	if t.ask != nil {
 		t.ask.take()
-	}
-	if t.merge != nil {
-		t.merge.mu.Lock()
-		if t.merge.finished {
-			t.merge.started, t.merge.finished, t.merge.conflicts = false, false, nil
-		}
-		t.merge.mu.Unlock()
 	}
 }
