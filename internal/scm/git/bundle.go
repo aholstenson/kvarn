@@ -1,0 +1,249 @@
+package git
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// maxBundleHeader limits the text header of a bundle. The header names one
+// line per ref and per prerequisite, so a real bundle stays far below it. The
+// limit keeps a corrupt or hostile file from making the host read a whole
+// pack as one header line.
+const maxBundleHeader = 16 << 20
+
+// bundleHeader is the text part of a git bundle file.
+type bundleHeader struct {
+	// packOffset is the byte offset where the pack data starts.
+	packOffset int64
+}
+
+// VerifyBundle checks that bundlePath is a git bundle that repoDir can take:
+// the header is a format the host supports, and repoDir holds every
+// prerequisite commit. A bundle from a guest is untrusted, so the orchestrator
+// calls this before it fetches anything from one.
+func VerifyBundle(ctx context.Context, repoDir, bundlePath string) error {
+	path, err := absBundlePath(bundlePath)
+	if err != nil {
+		return err
+	}
+	if _, err := readBundleHeader(path); err != nil {
+		return err
+	}
+	// The path goes in Flags and not in Operands because it is absolute, so
+	// git cannot read it as an option, and older git versions do not accept
+	// --end-of-options after "bundle verify".
+	if _, err := Run(ctx, Cmd{
+		Dir:   repoDir,
+		Sub:   "bundle",
+		Flags: []string{"verify", path},
+	}); err != nil {
+		return fmt.Errorf("verify bundle: %w", err)
+	}
+	return nil
+}
+
+// FetchBundle fetches refspecs from the bundle at bundlePath into repoDir.
+//
+// The objects are checked with fsck before any of them reach repoDir. git
+// 2.48 and newer check the objects of a bundle fetch when fetch.fsckObjects is
+// on, but older git versions down to the host floor do not. Thus the pack is
+// first indexed with `index-pack --strict` into a temporary object directory
+// (a quarantine) that reads the bases of the thin pack from repoDir. Only when
+// that passes does the real fetch run, with transfer.fsckObjects and
+// fetch.fsckObjects on, so a new git checks the objects a second time.
+//
+// A bundle whose prerequisites repoDir does not hold is refused. Tags are not
+// fetched. The fetch writes FETCH_HEAD, because --no-write-fetch-head needs
+// git 2.29 and the host floor is older. Nothing reads FETCH_HEAD in a host
+// clone.
+func FetchBundle(ctx context.Context, repoDir, bundlePath string, refspecs []string) error {
+	if len(refspecs) == 0 {
+		return errors.New("at least one refspec is required")
+	}
+	path, err := absBundlePath(bundlePath)
+	if err != nil {
+		return err
+	}
+	if err := VerifyBundle(ctx, repoDir, path); err != nil {
+		return err
+	}
+	if err := fsckBundle(ctx, repoDir, path); err != nil {
+		return err
+	}
+
+	if _, err := Run(ctx, Cmd{
+		Dir: repoDir,
+		Config: []string{
+			"transfer.fsckObjects=true",
+			"fetch.fsckObjects=true",
+		},
+		Sub:      "fetch",
+		Flags:    []string{"--no-tags", "--no-recurse-submodules", "--quiet"},
+		Operands: append([]string{path}, refspecs...),
+	}); err != nil {
+		return fmt.Errorf("fetch from bundle: %w", err)
+	}
+	return nil
+}
+
+// fsckBundle indexes the pack of a bundle with fsck on, in a quarantine object
+// directory that is removed after. repoDir gets no object from it.
+func fsckBundle(ctx context.Context, repoDir, path string) error {
+	header, err := readBundleHeader(path)
+	if err != nil {
+		return err
+	}
+
+	objects, err := objectDir(ctx, repoDir)
+	if err != nil {
+		return err
+	}
+	// The quarantine is in the object directory of the repository because
+	// git does the same for a push, and because a directory on the same
+	// file system is the one place that is sure to be writable for git.
+	quarantine, err := os.MkdirTemp(objects, "kvarn-incoming-")
+	if err != nil {
+		return fmt.Errorf("create quarantine: %w", err)
+	}
+	defer os.RemoveAll(quarantine)
+	if err := os.Mkdir(filepath.Join(quarantine, "pack"), 0o755); err != nil {
+		return fmt.Errorf("create quarantine: %w", err)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open bundle: %w", err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(header.packOffset, io.SeekStart); err != nil {
+		return fmt.Errorf("read bundle: %w", err)
+	}
+
+	if _, err := Run(ctx, Cmd{
+		Dir: repoDir,
+		Env: []string{
+			"GIT_OBJECT_DIRECTORY=" + quarantine,
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objects,
+		},
+		Sub:   "index-pack",
+		Flags: []string{"--stdin", "--fix-thin", "--strict"},
+		Input: f,
+	}); err != nil {
+		return fmt.Errorf("check bundle objects: %w", err)
+	}
+	return nil
+}
+
+// objectDir returns the absolute path of the object directory of repoDir.
+func objectDir(ctx context.Context, repoDir string) (string, error) {
+	out, err := Run(ctx, Cmd{
+		Dir:   repoDir,
+		Sub:   "rev-parse",
+		Flags: []string{"--git-path", "objects"},
+	})
+	if err != nil {
+		return "", fmt.Errorf("find object directory: %w", err)
+	}
+	dir := strings.TrimSpace(out)
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(repoDir, dir)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("find object directory: %w", err)
+	}
+	return abs, nil
+}
+
+func absBundlePath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("bundle path is required")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve bundle path: %w", err)
+	}
+	return abs, nil
+}
+
+// readBundleHeader reads and checks the text header of a bundle.
+//
+// A v2 header is the signature line, prerequisite lines ("-<oid> ...") and
+// ref lines ("<oid> <ref>"), ended by an empty line. A v3 header adds
+// capability lines ("@<key>=<value>") after the signature. Only the
+// object-format capability is accepted: a filtered bundle ("@filter") does
+// not hold all the objects of its commits, so the host could not use it.
+func readBundleHeader(path string) (bundleHeader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return bundleHeader{}, fmt.Errorf("open bundle: %w", err)
+	}
+	defer f.Close()
+
+	r := bufio.NewReader(io.LimitReader(f, maxBundleHeader))
+	var offset int64
+	readLine := func() (string, error) {
+		line, err := r.ReadString('\n')
+		offset += int64(len(line))
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("bundle header is incomplete")
+			}
+			return "", fmt.Errorf("read bundle header: %w", err)
+		}
+		return strings.TrimSuffix(line, "\n"), nil
+	}
+
+	sig, err := readLine()
+	if err != nil {
+		return bundleHeader{}, err
+	}
+	v3 := false
+	switch sig {
+	case "# v2 git bundle":
+	case "# v3 git bundle":
+		v3 = true
+	default:
+		return bundleHeader{}, errors.New("file is not a v2 or v3 git bundle")
+	}
+
+	refs := 0
+	for {
+		line, err := readLine()
+		if err != nil {
+			return bundleHeader{}, err
+		}
+		switch {
+		case line == "":
+			if refs == 0 {
+				return bundleHeader{}, errors.New("bundle has no refs")
+			}
+			return bundleHeader{packOffset: offset}, nil
+		case strings.HasPrefix(line, "@"):
+			if !v3 {
+				return bundleHeader{}, errors.New("bundle header has a capability line in a v2 bundle")
+			}
+			key, _, _ := strings.Cut(line[1:], "=")
+			if key != "object-format" {
+				return bundleHeader{}, fmt.Errorf("bundle capability %q is not supported", key)
+			}
+		case strings.HasPrefix(line, "-"):
+			oid, _, _ := strings.Cut(line[1:], " ")
+			if !isObjectID(oid) {
+				return bundleHeader{}, fmt.Errorf("bundle prerequisite %q is not an object id", oid)
+			}
+		default:
+			oid, ref, ok := strings.Cut(line, " ")
+			if !ok || !isObjectID(oid) || ref == "" {
+				return bundleHeader{}, fmt.Errorf("bundle header line %q is not a ref", line)
+			}
+			refs++
+		}
+	}
+}

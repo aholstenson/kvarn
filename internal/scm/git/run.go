@@ -107,6 +107,9 @@ type Cmd struct {
 	Flags    []string // options and option values chosen by kvarn, not the caller
 	Operands []string // caller-supplied values (refs, branches, URLs, paths)
 	Stdin    string   // fed to the command's standard input
+	// Input, when set, is the standard input instead of Stdin. Use it for
+	// input that is too large to hold in memory, such as a pack.
+	Input io.Reader
 	// Stdout, when set, receives the standard output, and Run returns an
 	// empty string. A writer that returns an error stops the command, which
 	// is how a caller reads only as much output as it needs.
@@ -137,7 +140,9 @@ func Run(ctx context.Context, c Cmd) (string, error) {
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(baseEnv(), c.Env...)
-	if c.Stdin != "" {
+	if c.Input != nil {
+		cmd.Stdin = c.Input
+	} else if c.Stdin != "" {
 		cmd.Stdin = strings.NewReader(c.Stdin)
 	}
 
