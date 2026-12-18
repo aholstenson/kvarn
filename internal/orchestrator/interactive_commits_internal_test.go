@@ -8,6 +8,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/aholstenson/kvarn/internal/sandbox"
 )
 
 var _ = Describe("stored chat conversations", func() {
@@ -61,5 +63,59 @@ var _ = Describe("the tree a submit delivers", func() {
 		err := checkDeliveredTree(ctx, dir, changed, validated)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("does not hold the work that passed validation"))
+	})
+})
+
+var _ = Describe("what a guest says its workspace is", func() {
+	var (
+		ctx                       context.Context
+		dir                       string
+		base, head, wip, otherWIP string
+		secret                    string
+	)
+	commit := func(file string) string {
+		GinkgoHelper()
+		Expect(os.WriteFile(filepath.Join(dir, file), []byte(file+"\n"), 0o644)).To(Succeed())
+		chatGitRun(dir, "add", file)
+		chatGitRun(dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Add "+file)
+		return chatGitRun(dir, "rev-parse", "HEAD")
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		dir = GinkgoT().TempDir()
+		chatGitRun(dir, "init", "-q", "-b", "main")
+		base = commit("base.txt")
+		head = commit("head.txt")
+		wip = commit("wip.txt")
+		otherWIP = commit("more.txt")
+		chatGitRun(dir, "checkout", "-q", "-b", "secret", base)
+		secret = commit("secret.txt")
+	})
+
+	It("accepts a head that the bundle brought, with its WIP on top", func() {
+		chatGitRun(dir, "update-ref", chatImportPrefix+"head", head)
+		Expect(verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: head, WIP: wip}, []string{base})).To(Succeed())
+	})
+
+	It("accepts a head that a known commit reaches", func() {
+		Expect(verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: base}, []string{head})).To(Succeed())
+	})
+
+	It("refuses a WIP commit whose parent is not the head", func() {
+		chatGitRun(dir, "update-ref", chatImportPrefix+"head", head)
+		err := verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: head, WIP: otherWIP}, nil)
+		Expect(err).To(MatchError(ContainSubstring("only parent")))
+	})
+
+	It("refuses a head that is neither in the bundle nor known", func() {
+		err := verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: secret}, []string{head})
+		Expect(err).To(MatchError(ContainSubstring("not a commit of this chat")))
+	})
+
+	It("refuses a head that differs from the one the bundle brought", func() {
+		chatGitRun(dir, "update-ref", chatImportPrefix+"head", head)
+		err := verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: base}, []string{head})
+		Expect(err).To(MatchError(ContainSubstring("bundle names the head")))
 	})
 })

@@ -115,6 +115,12 @@ func (r *interactiveRun) syncWorkspace(ctx context.Context, sb Sandbox) (sandbox
 		return sandbox.WorkspaceSnapshot{}, err
 	}
 
+	// A sync that failed can leave its import refs. They must not count as
+	// what this bundle brought.
+	if err := deleteRefs(ctx, r.clonePath, chatImportPrefix); err != nil {
+		return sandbox.WorkspaceSnapshot{}, err
+	}
+
 	f, err := os.CreateTemp(filepath.Dir(r.clonePath), ".sync-*.bundle")
 	if err != nil {
 		return sandbox.WorkspaceSnapshot{}, fmt.Errorf("prepare the bundle file: %w", err)
@@ -146,10 +152,52 @@ func (r *interactiveRun) syncWorkspace(ctx context.Context, sb Sandbox) (sandbox
 			return sandbox.WorkspaceSnapshot{}, fmt.Errorf("the host does not have the guest's commit %s after the transfer", sha)
 		}
 	}
+	if err := verifyGuestSnapshot(ctx, r.clonePath, snap, r.guestKnownCommits(ctx)); err != nil {
+		return sandbox.WorkspaceSnapshot{}, err
+	}
 	if err := setChatRefs(ctx, r.clonePath, snap.Head, snap.WIP); err != nil {
 		return sandbox.WorkspaceSnapshot{}, err
 	}
 	return snap, nil
+}
+
+// verifyGuestSnapshot checks what the guest says its workspace is, after
+// the transfer put the commits into clonePath. The guest is not trusted, and
+// the host keeps its claim as the chat's head and pushes it later:
+//
+//   - The WIP commit must have exactly one parent, the head, because the
+//     host commits its tree on top of the head.
+//   - The head must be the head that the bundle brought, or a commit that
+//     known (the commits that this chat gave the guest or got from it)
+//     reaches. Else a guest could name any other commit that the clone
+//     happens to hold, such as a branch that it may not see.
+func verifyGuestSnapshot(ctx context.Context, clonePath string, snap sandbox.WorkspaceSnapshot, known []string) error {
+	if snap.WIP != "" {
+		out, err := gitscm.Run(ctx, gitscm.Cmd{
+			Dir:      clonePath,
+			Sub:      "rev-list",
+			Flags:    []string{"--parents", "-n", "1"},
+			Operands: []string{snap.WIP},
+		})
+		if err != nil {
+			return fmt.Errorf("read the parents of the guest's uncommitted changes: %w", err)
+		}
+		if fields := strings.Fields(out); len(fields) != 2 || fields[1] != snap.Head {
+			return fmt.Errorf("the guest's commit of uncommitted changes %s does not have the head %s as its only parent", shortSHA(snap.WIP), shortSHA(snap.Head))
+		}
+	}
+	if bundled, err := gitscm.ResolveRef(ctx, clonePath, chatImportPrefix+"head"); err == nil {
+		if bundled != snap.Head {
+			return fmt.Errorf("the guest's bundle names the head %s, but the guest said %s", shortSHA(bundled), shortSHA(snap.Head))
+		}
+		return nil
+	}
+	for _, sha := range known {
+		if ok, err := gitscm.IsAncestor(ctx, clonePath, snap.Head, sha); err == nil && ok {
+			return nil
+		}
+	}
+	return fmt.Errorf("the guest's head %s is not a commit of this chat", shortSHA(snap.Head))
 }
 
 // setChatRefs points chatHeadRef at head and chatWIPRef at wip, or removes
@@ -183,6 +231,32 @@ func setChatRefs(ctx context.Context, clonePath, head, wip string) error {
 		Stdin: in.String(),
 	}); err != nil {
 		return fmt.Errorf("record the guest's head: %w", err)
+	}
+	return nil
+}
+
+// deleteRefs deletes every ref under prefix in clonePath.
+func deleteRefs(ctx context.Context, clonePath, prefix string) error {
+	refs, err := gitscm.Run(ctx, gitscm.Cmd{
+		Dir:      clonePath,
+		Sub:      "for-each-ref",
+		Flags:    []string{"--format=%(refname)"},
+		Operands: []string{prefix},
+	})
+	if err != nil {
+		return fmt.Errorf("list the refs under %s: %w", prefix, err)
+	}
+	var in strings.Builder
+	for _, ref := range strings.Split(refs, "\n") {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			in.WriteString("delete " + ref + "\n")
+		}
+	}
+	if in.Len() == 0 {
+		return nil
+	}
+	if _, err := gitscm.Run(ctx, gitscm.Cmd{Dir: clonePath, Sub: "update-ref", Flags: []string{"--stdin"}, Stdin: in.String()}); err != nil {
+		return fmt.Errorf("delete the refs under %s: %w", prefix, err)
 	}
 	return nil
 }
