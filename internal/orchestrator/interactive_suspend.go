@@ -768,6 +768,10 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 			lease.Release()
 			return err
 		}
+		if err := setStoredRefs(r.termCtx, r.clonePath, head, wip); err != nil {
+			lease.Release()
+			return err
+		}
 	}
 	if err := gitscm.ResetWorktree(r.termCtx, r.clonePath, boot); err != nil {
 		lease.Release()

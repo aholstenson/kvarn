@@ -154,6 +154,9 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(gitIn(clone, "ls-tree", "--name-only", wip)).To(ContainSubstring("b.txt"))
 			Expect(gitIn(clone, "log", "--format=%s", "-n", "1", head)).To(Equal("Add a"))
 			Expect(gitIn(ws, "status", "--porcelain")).To(Equal("?? b.txt"), "the sync changes nothing in the guest")
+			// The commits of the stored conversation have refs of their own.
+			Expect(gitIn(clone, "rev-parse", "refs/kvarn/stored/head")).To(Equal(head))
+			Expect(gitIn(clone, "rev-parse", "refs/kvarn/stored/wip")).To(Equal(wip))
 
 			h.turn(svc, id, "commit the rest")
 			head = gitIn(ws, "rev-parse", "HEAD")
@@ -162,6 +165,8 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(info.CheckpointCommit).To(Equal(head), "a clean workspace has no WIP commit")
 			Expect(gitOK(clone, "rev-parse", "--verify", "--quiet", "refs/kvarn/wip")).To(BeFalse())
 			Expect(gitIn(clone, "for-each-ref", "refs/kvarn/import/")).To(BeEmpty())
+			Expect(gitIn(clone, "rev-parse", "refs/kvarn/stored/head")).To(Equal(head))
+			Expect(gitOK(clone, "rev-parse", "--verify", "--quiet", "refs/kvarn/stored/wip")).To(BeFalse())
 
 			// Nothing new in the guest: only the refs are written again.
 			h.turn(svc, id, "do nothing")

@@ -31,6 +31,14 @@ import (
 const (
 	chatHeadRef = "refs/kvarn/head"
 	chatWIPRef  = "refs/kvarn/wip"
+	// storedHeadRef and storedWIPRef name the head and the WIP commit that
+	// the stored conversation names. A sync moves chatHeadRef and chatWIPRef
+	// before the conversation is stored, so without these refs the commits
+	// that the stored conversation names would have no ref between the two
+	// writes, and a git gc could delete them. They move only after the
+	// conversation is stored.
+	storedHeadRef = "refs/kvarn/stored/head"
+	storedWIPRef  = "refs/kvarn/stored/wip"
 	// guestExportHeadRef and guestExportWIPRef are the only refs that a
 	// bundle from sandbox.ExportCommits names.
 	guestExportHeadRef = "refs/kvarn/export/head"
@@ -231,6 +239,21 @@ func setChatRefs(ctx context.Context, clonePath, head, wip string) error {
 		Stdin: in.String(),
 	}); err != nil {
 		return fmt.Errorf("record the guest's head: %w", err)
+	}
+	return nil
+}
+
+// setStoredRefs points storedHeadRef at head and storedWIPRef at wip, or
+// removes storedWIPRef when wip is empty, in one transaction.
+func setStoredRefs(ctx context.Context, clonePath, head, wip string) error {
+	in := "update " + storedHeadRef + " " + head + "\n"
+	if wip != "" {
+		in += "update " + storedWIPRef + " " + wip + "\n"
+	} else {
+		in += "delete " + storedWIPRef + "\n"
+	}
+	if _, err := gitscm.Run(ctx, gitscm.Cmd{Dir: clonePath, Sub: "update-ref", Flags: []string{"--stdin"}, Stdin: in}); err != nil {
+		return fmt.Errorf("record the stored head: %w", err)
 	}
 	return nil
 }

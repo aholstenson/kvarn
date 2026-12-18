@@ -1110,8 +1110,10 @@ func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 // and boots from the commit it names, so the agent never sees a workspace
 // that differs from what it remembers, even when this process stops between
 // the two writes. When the checkpoint fails, the conversation is not stored
-// either: the stored pair stays the previous one. It returns the checkpoint
-// commit, or why one of the two writes did not land.
+// either: the stored pair stays the previous one. The commits of the stored
+// pair keep a ref (storedHeadRef, storedWIPRef) until the next pair is
+// stored, so no git gc can delete them between the two writes. It returns the
+// checkpoint commit, or why one of the two writes did not land.
 func (r *interactiveRun) persist(ctx context.Context, message string) (string, error) {
 	s, log := r.s, r.log
 	r.mu.Lock()
@@ -1160,6 +1162,18 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 	if err != nil {
 		log.Error("failed to store the conversation", "error", err)
 		return fail(fmt.Errorf("store the conversation: %w", err))
+	}
+	if head != "" {
+		// The new pair is stored, so the refs that keep its commits move to
+		// it. A failure only leaves them at the pair before: chatHeadRef and
+		// chatWIPRef keep the new commits.
+		wip := ""
+		if sha != head {
+			wip = sha
+		}
+		if err := setStoredRefs(ctx, r.clonePath, head, wip); err != nil {
+			log.Warn("failed to record the stored head", "error", err)
+		}
 	}
 
 	r.mu.Lock()
