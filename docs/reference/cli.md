@@ -216,7 +216,9 @@ stderr and exits zero.
 
 Chats with the agent of an interactive session. `start` and `attach` open a
 line-based chat; the other subcommands do one step of the chat each, for a
-script. Every subcommand takes `--addr` and `--api-key`.
+script. Every subcommand takes `--addr` and `--api-key`. How the agent commits,
+merges the base branch and delivers its work is in
+[Work in a chat](../how-to/work-in-a-chat.md).
 
 | Subcommand | Purpose |
 | --- | --- |
@@ -345,8 +347,11 @@ instead. Both take a largest size in bytes, such as `/diff live 50000`.
 ### Results of a submit
 
 `kvarn chat submit` and `/submit` return when the orchestrator accepts the
-submit. The submit then validates the work, writes a summary and hands the
-work to the delivery. The session waits for input again as soon as the
+submit. The submit then asks the agent to commit the changes that are left,
+validates the work, checks the agent's commits, writes a summary and hands the
+work to the delivery. The delivery pushes the agent's commits as they are; see
+[What a submit delivers](../how-to/work-in-a-chat.md#what-a-submit-delivers).
+The session waits for input again as soon as the
 delivery has the work, which is before the push lands. The session's message
 says how the submit ended, such as `Submitted: <url>` or
 `Submit stopped: required validation steps failed`.
@@ -360,11 +365,11 @@ delivery that waits to try again sends results with the outcome
 
 | Outcome | Final | Meaning |
 | --- | --- | --- |
-| `DELIVERED` | yes | The commit is on the forge. `pull_request_url`, `branch` and `commit` are set; `pull_request_created` says whether this submit opened the pull request or added a commit to it. |
+| `DELIVERED` | yes | The commits are on the forge. `pull_request_url`, `branch` and `commit` are set; `commit` is the newest commit of the submit. `pull_request_created` says whether this submit opened the pull request or added commits to it. |
 | `NOTHING_NEW` | yes | Nothing changed since the last submit. |
 | `NOTHING_DELIVERED` | yes | The mode delivers nowhere, or the project has no forge. |
 | `RETRY_SCHEDULED` | no | A delivery attempt failed in a way that can pass later. `attempts`, `next_attempt_at` and `retry_deadline` are set. |
-| `STOPPED` | yes | The validation stopped the submit. Nothing was delivered. |
+| `STOPPED` | yes | The validation or the [commit checks](../how-to/work-in-a-chat.md#why-a-submit-is-refused) stopped the submit, or a turn that the submit started did not end with a reply. Nothing was delivered. |
 | `FAILED` | yes | The submit failed before the delivery started. Nothing was delivered. |
 | `DELIVERY_FAILED` | yes | The delivery failed for good. Steps that landed stay; the message says what the next submit does about them. |
 | `CANCELLED` | yes | The delivery was cancelled. |

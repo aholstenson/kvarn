@@ -19,6 +19,7 @@ Goal-oriented recipes for an operator running the orchestrator.
 - [Speed up job startup](how-to/speed-up-job-startup.md) — repository mirrors, tool caches, the OCI image cache, the Nix binary cache.
 - [Take a host out of service](how-to/take-a-host-out-of-service.md) — drain it, let running jobs finish, then stop it.
 - [Follow up on a pull request](how-to/follow-up-on-a-pull-request.md) — feedback runs, watching and cancelling.
+- [Work in a chat](how-to/work-in-a-chat.md) — the agent's commits, merging the base branch, what a submit delivers.
 - [Preview environments](how-to/preview-environments.md) — look at what a branch does, at a stable URL.
 
 ## Reference

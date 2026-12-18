@@ -277,9 +277,10 @@ max_state_size = "5G"
 
 What the host accepts from the git work of a chat. In a chat the agent commits
 in its VM and fetches through a read-only git endpoint that the host serves.
-At the end of each turn the host takes the agent's commits out of the VM,
-checks them, and only the host pushes. This section sets how strict that check
-is.
+At the end of each turn the host takes the agent's commits out of the VM. At a
+submit the host checks the new commits, and only the host pushes. This section
+sets how strict that check is. See [Work in a chat](../how-to/work-in-a-chat.md)
+for what the agent and the user see.
 
 The `allow_*` keys are trust options. Each is off by default, because each one
 lets the agent do something that kvarn cannot verify for you. Turn one on here
@@ -313,7 +314,8 @@ already on the branch it merges is not refused.
 author that kvarn uses for the project (`commit_author_name` and
 `commit_author_email`, see [`forges.toml`](forges-toml.md)) as author and
 committer. Another name or email hides who made the commit, so it is refused
-when the option is off.
+when the option is off. The commits that a merge brings in from a branch that
+the git endpoint serves are not checked, because other people made them.
 
 **`allow_all_branches`.** When the option is off, the git endpoint serves only
 the branch that the chat merges from, the head branch of its pull request, and
