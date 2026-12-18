@@ -8,9 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/user"
-	"path/filepath"
-	"strconv"
 	"sync"
 	"time"
 
@@ -660,17 +657,29 @@ func handleDownloadFile(ctx context.Context, client kvarnv1connect.BridgeService
 		return 0, errors.New("first chunk must be start metadata")
 	}
 
-	destPath := cmd.Path
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return 0, fmt.Errorf("create parent dirs: %w", err)
-	}
-
 	mode := os.FileMode(0o644)
 	if start.Mode != 0 {
 		mode = os.FileMode(start.Mode)
 	}
 
-	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	return receiveToFile(cmd.Path, mode, func() ([]byte, error) {
+		for {
+			msg, err := stream.Receive()
+			if err != nil {
+				return nil, err
+			}
+			if data := msg.GetData(); data != nil {
+				return data, nil
+			}
+		}
+	})
+}
+
+// receiveToFile writes the chunks that next returns into the file at path,
+// until next returns io.EOF. See openStreamDest for the checks on path. The
+// file then goes to the kvarn user.
+func receiveToFile(path string, mode os.FileMode, next func() ([]byte, error)) (int64, error) {
+	f, err := openStreamDest(path, mode)
 	if err != nil {
 		return 0, fmt.Errorf("create destination file: %w", err)
 	}
@@ -678,16 +687,12 @@ func handleDownloadFile(ctx context.Context, client kvarnv1connect.BridgeService
 
 	var total int64
 	for {
-		msg, err := stream.Receive()
+		data, err := next()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			return total, err
-		}
-		data := msg.GetData()
-		if data == nil {
-			continue
 		}
 		n, writeErr := f.Write(data)
 		if writeErr != nil {
@@ -696,24 +701,19 @@ func handleDownloadFile(ctx context.Context, client kvarnv1connect.BridgeService
 		total += int64(n)
 	}
 
-	// Fix ownership for files under /home/kvarn.
-	chownToKvarn(destPath)
+	chownStreamed(f)
 
 	return total, nil
 }
 
-// handleUploadFile reads a local file and streams it to the orchestrator via UploadFile.
+// handleUploadFile reads a local file and streams it to the orchestrator via
+// UploadFile. See openStreamSource for the checks on the path.
 func handleUploadFile(ctx context.Context, client kvarnv1connect.BridgeServiceClient, token string, cmd *v1.UploadFileCommand) (int64, error) {
-	f, err := os.Open(cmd.Path)
+	f, info, err := openStreamSource(cmd.Path)
 	if err != nil {
 		return 0, fmt.Errorf("open source file: %w", err)
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("stat source file: %w", err)
-	}
 
 	uploadStream, err := client.UploadFile(ctx)
 	if err != nil {
@@ -771,17 +771,6 @@ func handleUploadFile(ctx context.Context, client kvarnv1connect.BridgeServiceCl
 	}
 
 	return resp.BytesWritten, nil
-}
-
-// chownToKvarn changes file ownership to the kvarn user if it exists.
-func chownToKvarn(path string) {
-	u, err := user.Lookup("kvarn")
-	if err != nil {
-		return
-	}
-	uid, _ := strconv.Atoi(u.Uid)
-	gid, _ := strconv.Atoi(u.Gid)
-	os.Chown(path, uid, gid)
 }
 
 // setFileError reports a failed file command. An anchored failure that carries
