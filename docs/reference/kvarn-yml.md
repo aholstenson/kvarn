@@ -227,14 +227,15 @@ Path rules, applied to both forms:
 - Relative paths resolve under `/home/kvarn/workspace` and may not escape it
   with `..`.
 - After this, the path must be **below `/home/kvarn`**, the home directory of
-  the `kvarn` user (the workspace is inside it). Other paths, for example
-  `/etc`, `/var/cache/app` or `/root/.cache`, are rejected. Root in the VM
-  makes the cache directories and unpacks the cache into them, and
-  `kvarn.yml` comes from the branch, so a path outside the home directory
-  could change system files. Jobs run as the `kvarn` user, so the tools of a
-  job keep their caches below this home directory.
-- `/home/kvarn` itself (`~`) is rejected. It holds the workspace, the preview
-  state directory and the attachments, and these are made new on each boot.
+  the `kvarn` user (the workspace is inside it). Jobs run as the `kvarn` user,
+  so the tools of a job keep their caches below this home directory.
+- A path outside `/home/kvarn` (for example `/etc`, `/var/cache/app` or
+  `/root/.cache`) and `/home/kvarn` itself (`~`) are **dropped with a
+  warning**: the file still loads, and the job runs without that cache. The
+  `kvarn` user cannot write outside its home directory, and `/home/kvarn`
+  holds the workspace, the preview state directory and the attachments, which
+  are made new on each boot. `kvarn local` shows the warning, and the
+  orchestrator writes it to its log.
 - The workspace root itself is rejected — it is transferred separately.
 - Anything under `/nix` is rejected; the Nix store is cached by its own
   mechanism.
@@ -896,8 +897,9 @@ between the commit that wrote the state and the one that reads it back — a
 snapshot restored onto a newer commit is the normal case, and migrations are the
 repository's business.
 
-`paths` entries follow the [`cache` path rules](#cache): each one must resolve
-to a directory below `/home/kvarn`, and `/home/kvarn` itself is rejected. Root
+`paths` entries follow the [`cache` path rules](#cache), with one difference:
+a path outside `/home/kvarn`, or `/home/kvarn` itself, is an error and not a
+warning, because the preview would lose that data without a sign. Root
 in the VM unpacks the state into these paths and keeps the owners of the
 archive, so a path outside the home directory could change system files. A
 database or a container volume that the preview runs as the `kvarn` user keeps

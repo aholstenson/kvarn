@@ -1,6 +1,7 @@
 package project
 
 import (
+	"log/slog"
 	"math"
 	"net"
 	"net/url"
@@ -92,6 +93,12 @@ type Config struct {
 	Modes        Modes             `yaml:"modes,omitempty"`
 	PullRequest  PullRequest       `yaml:"pull_request,omitempty"`
 	Preview      Preview           `yaml:"preview,omitempty"`
+
+	// Warnings are problems that Load found and worked around instead of
+	// failing, for example a cache path that it dropped. Each one is a
+	// sentence for the person who wrote kvarn.yml. Load logs them; a caller
+	// that can show them to a user does so too.
+	Warnings []string `yaml:"-" json:"-"`
 }
 
 // Modes are the agent modes this repository defines, keyed by the name a job
@@ -637,6 +644,9 @@ func Load(dir string) (*Config, error) {
 		if err := cfg.validate(); err != nil {
 			return nil, fmt.Errorf("validate %s: %w", name, err)
 		}
+		for _, w := range cfg.Warnings {
+			slog.Warn("kvarn.yml warning", "file", name, "warning", w)
+		}
 
 		return &cfg, nil
 	}
@@ -674,8 +684,8 @@ func normalizeCachePath(p string) (string, error) {
 // resolves to a usable absolute guest path: not the workspace root itself
 // (which is transferred separately), and not under /nix (the store cannot
 // round-trip as a plain tarball; a Nix cache is a first-class, separate
-// mechanism). Then CheckDataPath must accept it. Subpaths of the workspace are
-// permitted.
+// mechanism). Then CheckDataPath must accept it; its refusal comes back as a
+// *dataPathError. Subpaths of the workspace are permitted.
 func validateCachePath(field, original string) (string, error) {
 	norm, err := normalizeCachePath(original)
 	if err != nil {
@@ -688,9 +698,39 @@ func validateCachePath(field, original string) (string, error) {
 		return "", fmt.Errorf("%s entry %q is not allowed; caching /nix is a first-class feature", field, original)
 	}
 	if err := CheckDataPath(norm); err != nil {
-		return "", fmt.Errorf("%s entry %q: %w", field, original, err)
+		return "", &dataPathError{field: field, original: original, err: err}
 	}
 	return norm, nil
+}
+
+// dataPathError is the error of validateCachePath for a path that
+// CheckDataPath refuses. The cache drops such a path with a warning, and
+// preview state refuses it.
+type dataPathError struct {
+	field, original string
+	err             error
+}
+
+func (e *dataPathError) Error() string {
+	return fmt.Sprintf("%s entry %q: %v", e.field, e.original, e.err)
+}
+
+func (e *dataPathError) Unwrap() error { return e.err }
+
+// validateCacheField checks and normalizes the path of one cache entry. A
+// path that CheckDataPath refuses gives keep == false and a warning: a
+// cache only makes a job faster, so a kvarn.yml with such a path still loads,
+// and the job runs without that cache. Every other error fails the load.
+func validateCacheField(field, original string) (norm string, keep bool, warning string, err error) {
+	norm, err = validateCachePath(field, original)
+	var dpe *dataPathError
+	if errors.As(err, &dpe) {
+		return "", false, dpe.Error() + "; the path is not cached", nil
+	}
+	if err != nil {
+		return "", false, "", err
+	}
+	return norm, true, "", nil
 }
 
 // ErrDataPathOutsideHome is the error of a cache or preview state path that
@@ -702,12 +742,14 @@ var ErrDataPathOutsideHome = errors.New("must be inside " + GuestHome + ", the h
 // absolute, clean and strictly below GuestHome.
 //
 // kvarn.yml is repository content, so the author of a branch or the agent can
-// change it. Root in the guest makes these paths, gives the directories that
-// it made to the kvarn user and unpacks stored archives into them. A path
-// such as /etc would let that content replace system files or give a system
-// directory to the kvarn user, which is root in the guest. The kvarn user
-// owns everything below GuestHome, so root that acts there cannot give that
-// user more than it has.
+// change it. Root in the guest makes the preview state paths, gives the
+// directories that it made to the kvarn user and unpacks stored archives into
+// them with their owners. A path such as /etc would let that content replace
+// system files or give a system directory to the kvarn user, which is root in
+// the guest. The kvarn user owns everything below GuestHome, so root that
+// acts there cannot give that user more than it has. The cache is unpacked by
+// the kvarn user, which cannot write outside its own directories, so a cache
+// path outside GuestHome could never be restored.
 //
 // GuestHome itself is refused. It holds the workspace, which is a fresh clone
 // on every boot, the preview state directory and the run directories, so an
@@ -1059,21 +1101,37 @@ func (c *Config) validate() error {
 
 	// Validate cache paths (unkeyed) and entries (keyed overrides). Normalize
 	// in place so downstream code (layer derivation, cache transfer) always
-	// sees absolute guest paths.
-	for i, p := range c.Cache.Paths {
-		norm, err := validateCachePath("cache.paths", p)
+	// sees absolute guest paths. A path outside the kvarn home is dropped
+	// with a warning (validateCacheField).
+	paths := c.Cache.Paths[:0]
+	for _, p := range c.Cache.Paths {
+		norm, keep, warning, err := validateCacheField("cache.paths", p)
 		if err != nil {
 			return err
 		}
-		c.Cache.Paths[i] = norm
+		if warning != "" {
+			c.Warnings = append(c.Warnings, warning)
+		}
+		if keep {
+			paths = append(paths, norm)
+		}
 	}
-	for i, e := range c.Cache.Entries {
-		norm, err := validateCachePath("cache.entries", e.Path)
+	c.Cache.Paths = paths
+	entries := c.Cache.Entries[:0]
+	for _, e := range c.Cache.Entries {
+		norm, keep, warning, err := validateCacheField("cache.entries", e.Path)
 		if err != nil {
 			return err
 		}
-		c.Cache.Entries[i].Path = norm
+		if warning != "" {
+			c.Warnings = append(c.Warnings, warning)
+		}
+		if keep {
+			e.Path = norm
+			entries = append(entries, e)
+		}
 	}
+	c.Cache.Entries = entries
 
 	// Validate environment variable names and values.
 	for k, v := range c.Environment {

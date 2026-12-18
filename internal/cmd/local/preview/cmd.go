@@ -162,6 +162,9 @@ func (c *Cmd) Run() error {
 
 	renderer := taskui.New(os.Stdout, c.Verbose)
 	renderer.Start()
+	for _, w := range cfg.Warnings {
+		renderer.AddNote("kvarn.yml: " + w)
+	}
 	rendererStopped := false
 	stopRenderer := func() {
 		if !rendererStopped {

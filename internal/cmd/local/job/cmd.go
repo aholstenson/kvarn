@@ -181,6 +181,9 @@ func (c *Cmd) runWith(ctx context.Context, deps runDeps) error {
 		renderer.Stop()
 		return errors.New("no kvarn.yml found in project directory")
 	}
+	for _, w := range cfg.Warnings {
+		renderer.AddNote("kvarn.yml: " + w)
+	}
 
 	// Resolve any secrets declared in kvarn.yml. env-typed secrets become
 	// real env vars in the VM; managed secrets are exposed as per-job

@@ -75,6 +75,9 @@ func (c *Cmd) Run() error {
 		renderer.Stop()
 		return errors.New("no kvarn.yml found in project directory")
 	}
+	for _, w := range cfg.Warnings {
+		renderer.AddNote("kvarn.yml: " + w)
+	}
 
 	// Resolve any secrets declared in kvarn.yml against the per-project
 	// secret store. env-typed secrets become real env vars in the VM;

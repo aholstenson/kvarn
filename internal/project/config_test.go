@@ -732,16 +732,27 @@ setup:
 		}))
 	})
 
-	DescribeTable("refuses a cache path outside the home directory",
-		func(entry, wantErr string) {
+	DescribeTable("drops a cache path outside the home directory with a warning",
+		func(entry, wantWarning string) {
 			for _, body := range []string{
-				"cache:\n  paths:\n    - " + entry + "\n",
-				"cache:\n  entries:\n    - path: " + entry + "\n",
+				"cache:\n  paths:\n    - " + entry + "\n    - ~/.cache/kept\n",
+				"cache:\n  entries:\n    - path: " + entry + "\n    - path: ~/.cache/kept\n",
 			} {
 				writeYAML(dir, "kvarn.yml", body)
-				_, err := project.Load(dir)
-				Expect(err).To(MatchError(ContainSubstring(wantErr)), body)
-				Expect(err.Error()).To(MatchRegexp(`cache\.(paths|entries) entry`))
+				cfg, err := project.Load(dir)
+				Expect(err).NotTo(HaveOccurred(), body)
+				// A cache only makes a job faster, so the job still runs,
+				// without that cache.
+				var kept []string
+				kept = append(kept, cfg.Cache.Paths...)
+				for _, e := range cfg.Cache.Entries {
+					kept = append(kept, e.Path)
+				}
+				Expect(kept).To(Equal([]string{"/home/kvarn/.cache/kept"}), body)
+				Expect(cfg.Warnings).To(HaveLen(1), body)
+				Expect(cfg.Warnings[0]).To(MatchRegexp(`^cache\.(paths|entries) entry`))
+				Expect(cfg.Warnings[0]).To(ContainSubstring(wantWarning))
+				Expect(cfg.Warnings[0]).To(ContainSubstring("not cached"))
 			}
 		},
 		Entry("a system directory", "/etc", "must be inside /home/kvarn"),
@@ -755,8 +766,25 @@ setup:
 		Entry("the home directory as ~", `"~"`, "is the home directory itself"),
 		Entry("the home directory as ~/", `"~/"`, "is the home directory itself"),
 		Entry("the home directory as an absolute path", "/home/kvarn/", "is the home directory itself"),
-		Entry("a relative path that climbs out with ..", "../../..", "escapes the workspace"),
 	)
+
+	It("has no warnings for cache paths inside the home directory", func() {
+		writeYAML(dir, "kvarn.yml", "cache:\n  paths:\n    - ~/.cache/app\n")
+		cfg, err := project.Load(dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.Warnings).To(BeEmpty())
+	})
+
+	It("still refuses a cache path that cannot be read as a path", func() {
+		for _, body := range []string{
+			"cache:\n  paths:\n    - ../../..\n",
+			"cache:\n  entries:\n    - path: /nix/store\n",
+		} {
+			writeYAML(dir, "kvarn.yml", body)
+			_, err := project.Load(dir)
+			Expect(err).To(HaveOccurred(), body)
+		}
+	})
 
 	It("rejects relative paths that escape the workspace", func() {
 		writeYAML(dir, "kvarn.yml", `
