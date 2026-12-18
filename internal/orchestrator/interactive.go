@@ -142,7 +142,18 @@ type interactiveRun struct {
 	// it, so a spent budget stops the work in progress and not the session.
 	turnCancel context.CancelCauseFunc
 	turn       int
+	// checkpoint is the commit in the clone whose tree is the guest's
+	// workspace. For a chat that keeps the guest's commits it is the WIP
+	// commit, or head when the workspace is clean.
 	checkpoint string
+	// head is the guest's HEAD commit as the host last saw it, for a chat
+	// that keeps the guest's commits (see syncsGit).
+	head string
+	// syncMu orders the bundle transfers with the guest repository.
+	syncMu sync.Mutex
+	// gitNotice opens the next message to the agent: news about the chat's
+	// branches that its system prompt does not have yet.
+	gitNotice string
 	// extractBase is the commit in the clone whose tree the guest's workspace
 	// started from: the base commit after the first boot, the checkpoint
 	// commit a cold resume booted from after that.
@@ -236,6 +247,9 @@ type deliveredWork struct {
 	requestsThrough int64
 	worklogEntries  int
 	runToken        string
+	// headBranch is the branch of the pull request the delivery opened, or
+	// "" when it opened none. The agent must not rewrite it from now on.
+	headBranch string
 }
 
 // runActivity is what the run's loop is doing.
@@ -439,6 +453,7 @@ func (r *interactiveRun) start() bool {
 	r.previewSites = prep.preview.sites
 	r.baseCommit = base
 	r.checkpoint = base
+	r.head = base
 	r.extractBase = base
 	r.setTracker(r.newTracker(cost.Report{}))
 	if err := r.saveSuspendInfo(); err != nil {
@@ -743,6 +758,9 @@ func (r *interactiveRun) loop() {
 			if cmd.delivered != nil {
 				r.forgetDelivered(cmd.delivered)
 			}
+			if cmd.delivered != nil && cmd.delivered.headBranch != "" && r.syncsGit() {
+				r.gitNotice = headBranchNotice(cmd.delivered.headBranch)
+			}
 			r.mu.Unlock()
 		}
 		if cmd.done != nil {
@@ -827,6 +845,17 @@ func (r *interactiveRun) releaseHeld() {
 	case r.wake <- struct{}{}:
 	default:
 	}
+}
+
+// withNotice puts notice in front of the text of msg.
+func withNotice(notice string, msg *agent.UserMessage) *agent.UserMessage {
+	out := *msg
+	if out.Text == "" {
+		out.Text = notice
+	} else {
+		out.Text = notice + "\n\n" + out.Text
+	}
+	return &out
 }
 
 // setNote sets the message the session shows when it next waits.
@@ -978,6 +1007,10 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 	r.mu.Lock()
 	r.turnActive = true
 	r.consumeLocked(cmd.first || cmd.prompt, cmd.seq)
+	if r.gitNotice != "" {
+		msg = withNotice(r.gitNotice, msg)
+		r.gitNotice = ""
+	}
 	r.mu.Unlock()
 	r.tracker.BeginTurn()
 	res, err := conv.RunTurn(ctx, *msg)
@@ -1071,7 +1104,9 @@ func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 
 // persist stores the session's work as a pair that a resume can trust: the
 // workspace as a checkpoint commit in the host clone, then the conversation
-// together with the name of that commit. A resume restores the conversation
+// together with the name of that commit. For a chat that keeps the guest's
+// commits, the checkpoint is a sync (syncWorkspace), and the conversation
+// also names the guest's head. A resume restores the conversation
 // and boots from the commit it names, so the agent never sees a workspace
 // that differs from what it remembers, even when this process stops between
 // the two writes. When the checkpoint fails, the conversation is not stored
@@ -1080,9 +1115,9 @@ func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 func (r *interactiveRun) persist(ctx context.Context, message string) (string, error) {
 	s, log := r.s, r.log
 	r.mu.Lock()
-	cp, conv := r.checkpointer, r.conv
+	cp, conv, sb := r.checkpointer, r.conv, r.sandbox
 	r.mu.Unlock()
-	if cp == nil || conv == nil {
+	if cp == nil || conv == nil || sb == nil {
 		return "", errors.New("the session has no VM")
 	}
 	fail := func(err error) (string, error) {
@@ -1092,10 +1127,23 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 		return "", err
 	}
 
-	sha, _, err := cp.checkpointTurn(ctx, message)
-	if err != nil {
-		log.Error("failed to checkpoint the session's work", "error", err)
-		return fail(err)
+	var sha, head string
+	if r.syncsGit() {
+		snap, err := r.syncWorkspace(ctx, sb)
+		if err != nil {
+			log.Error("failed to take the guest's work to the host", "error", err)
+			return fail(err)
+		}
+		head, sha = snap.Head, snap.WIP
+		if sha == "" {
+			sha = head
+		}
+	} else {
+		var err error
+		if sha, _, err = cp.checkpointTurn(ctx, message); err != nil {
+			log.Error("failed to checkpoint the session's work", "error", err)
+			return fail(err)
+		}
 	}
 	// The marker is read before the state, so a message that reaches the
 	// agent in between is run again after a restore rather than lost.
@@ -1104,7 +1152,7 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 	r.mu.Unlock()
 	state, err := conv.ExportState()
 	if err == nil {
-		state, err = encodeConversation(sha, state, consumed)
+		state, err = encodeConversation(sha, head, state, consumed)
 	}
 	if err == nil {
 		err = s.sessionMgr.PutTranscript(ctx, r.id, state)
@@ -1116,6 +1164,9 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 
 	r.mu.Lock()
 	r.checkpoint = sha
+	if head != "" {
+		r.head = head
+	}
 	r.durableStale = false
 	r.mu.Unlock()
 	// The stored conversation already names the commit, so a record that
@@ -1139,6 +1190,7 @@ func (r *interactiveRun) saveSuspendInfo() error {
 	if r.checkpoint != r.baseCommit {
 		info.CheckpointCommit = r.checkpoint
 	}
+	info.HeadCommit = r.head
 	r.mu.Unlock()
 	return r.s.sessionMgr.SaveSuspendInfo(r.termCtx, info)
 }

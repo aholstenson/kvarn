@@ -788,7 +788,9 @@ var _ = Describe("Interactive sessions", func() {
 			}
 			Eventually(comments, "20s").Should(HaveLen(1))
 			Expect(comments()[0]).To(ContainSubstring("add a greeting"))
-			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			// The job prompt, the reminder to commit before the submit, and
+			// the later request.
+			Eventually(turnsEnded(id), "10s").Should(Equal(3))
 			settlesAs(id, session.StateAwaitingInput)
 
 			branch := prBranch()
@@ -843,7 +845,8 @@ var _ = Describe("Interactive sessions", func() {
 			Eventually(func() string { return sessionOf(id).Message }, "20s").Should(ContainSubstring("Submitted"))
 			settlesAs(id, session.StateAwaitingInput)
 
-			Expect(turnEnds(id)).To(HaveLen(2), "the fix ran as a turn")
+			// The job prompt, the reminder to commit and the fix.
+			Expect(turnEnds(id)).To(HaveLen(3), "the fix ran as a turn")
 			commits := branchCommits(prBranch())
 			Expect(commits).To(HaveLen(1))
 			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring("fixed.txt"))

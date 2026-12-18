@@ -969,5 +969,5 @@ type SuspendInfo struct {
 	// workspace has changes that are not committed, and CheckpointCommit is a
 	// commit on top of HeadCommit that holds them.
 	HeadCommit string
-	UpdatedAt        time.Time
+	UpdatedAt  time.Time
 }

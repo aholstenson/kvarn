@@ -54,9 +54,15 @@ type deliveryRequest struct {
 	branchTaken func(branch string) bool
 	worklog     []worklogEntry
 	// checkpoints is how many commits the run already recorded in the clone — a
-	// merge, today. A run that made one has something to push even when its
-	// trailing diff is empty.
+	// merge, or the commits of a chat's agent. A run that made one has
+	// something to push even when its trailing diff is empty.
 	checkpoints int
+	// ownCommits says that HEAD of the clone already holds the commits to
+	// deliver, which the agent made itself. They are pushed as they are. Only
+	// changes left in the worktree get a commit of their own, titled
+	// leftoverCommitTitle, because the summary describes all the work and not
+	// that commit.
+	ownCommits bool
 	// valResult is the last validation pass, reported alongside the result so a
 	// comment says which steps ran and how they went. Nil when the mode skips
 	// validation or the project declares no steps.
@@ -246,6 +252,9 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 	if body != "" {
 		commitMsg = title + "\n\n" + body
 	}
+	if req.ownCommits {
+		commitMsg = leftoverCommitTitle
+	}
 
 	tmplData := prTemplateData{
 		Title:       title,
@@ -336,6 +345,9 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 	commitMsg := title
 	if req.agentResult.Description != "" {
 		commitMsg = title + "\n\n" + req.agentResult.Description
+	}
+	if req.ownCommits {
+		commitMsg = leftoverCommitTitle
 	}
 	tmplData := prTemplateData{
 		Title:       title,

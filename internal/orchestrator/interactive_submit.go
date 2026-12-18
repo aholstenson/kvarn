@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/agent"
+	"github.com/aholstenson/kvarn/internal/agent/coding"
 	"github.com/aholstenson/kvarn/internal/agent/cost"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
@@ -25,6 +26,10 @@ var errSubmitStopped = errors.New("the agent did not finish fixing the validatio
 // stopped.
 var errSubmitBudget = errors.New("the session's budget ran out while the agent fixed the validation failures; raise the budget and submit again")
 
+// errCommitStopped is a submit whose commit reminder turn did not end with a
+// reply.
+var errCommitStopped = errors.New("the agent did not finish committing its changes")
+
 // Defaults for a submit that has no summary from the agent.
 const (
 	defaultSubmitTitle       = "Apply agent changes"
@@ -36,7 +41,22 @@ const (
 
 // submit validates the session's work, summarizes it and delivers it the way
 // a one-shot run delivers: a new pull request the first time, a follow-up
-// commit onto it after. The turns since the last submit become one commit;
+// commit onto it after.
+//
+// A chat that keeps the guest's commits (syncsGit) delivers the agent's own
+// commits as they are. In order:
+//
+//  1. Changes the agent did not commit get one reminder turn to commit them.
+//  2. The validation runs, and each fix turn is told to commit its fix.
+//  3. The guest's history must contain what was delivered before, and its
+//     new commits must pass the commit checks. A failure gets one fix turn
+//     each, then the submit is refused.
+//  4. The delivery pushes the agent's commits, with one host commit on top
+//     for changes that are still not committed. An agent that made no
+//     commits gets one squash commit with the summary title instead.
+//  5. A commit that the host made goes back into the guest's history.
+//
+// Any other chat squashes the turns since the last submit into one commit;
 // the per-turn checkpoints stay internal to the host clone.
 //
 // A session whose budget is spent can still submit, because ending it would
@@ -66,6 +86,21 @@ func (r *interactiveRun) submit(submitID string) {
 		end(session.SubmitFailed, "Submit failed: the session has no VM")
 		return
 	}
+	if r.syncsGit() {
+		err := r.remindToCommit(sb)
+		if r.ctx.Err() != nil {
+			r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
+			return
+		}
+		switch {
+		case errors.Is(err, errCommitStopped):
+			end(session.SubmitStopped, "Submit stopped: "+err.Error())
+			return
+		case err != nil:
+			end(session.SubmitFailed, "Submit failed: "+err.Error())
+			return
+		}
+	}
 	overBudget := r.tracker.OverBudget()
 	if overBudget {
 		log.Info("submitting over budget: no fix turns, prompt checks or summary")
@@ -87,6 +122,9 @@ func (r *interactiveRun) submit(submitID string) {
 		// A failure goes back to the agent as a turn of its own, so the user
 		// sees the fix happen like any other turn.
 		loop.fix = func(_ context.Context, _ int, followup string) error {
+			if r.syncsGit() {
+				followup += "\n\n" + fixCommitSentence
+			}
 			if outcome := r.runTurn(runCommand{kind: commandMessage, text: followup}); outcome != agent.OutcomeReply {
 				if r.tracker.OverBudget() {
 					return errSubmitBudget
@@ -134,6 +172,21 @@ func (r *interactiveRun) submit(submitID string) {
 	if sha != previous {
 		r.emitCheckpoint(r.currentTurnNumber(), sha)
 	}
+	if r.syncsGit() {
+		refusal, err := r.checkHistory()
+		if r.ctx.Err() != nil {
+			r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
+			return
+		}
+		switch {
+		case err != nil:
+			end(session.SubmitFailed, "Submit failed: "+err.Error())
+			return
+		case refusal != "":
+			end(session.SubmitStopped, refusal)
+			return
+		}
+	}
 
 	var result *agent.Result
 	if r.tracker.OverBudget() {
@@ -147,7 +200,7 @@ func (r *interactiveRun) submit(submitID string) {
 		}
 	}
 
-	if err := r.deliver(submitID, conv, result, outcome); err != nil {
+	if err := r.deliver(submitID, sb, conv, result, outcome); err != nil {
 		log.Error("submit failed", "error", err)
 		end(session.SubmitFailed, "Submit failed: "+err.Error())
 	}
@@ -241,14 +294,18 @@ func (r *interactiveRun) summarize(conv agent.InteractiveConversation) *agent.Re
 // deliver hands the work since the last submit to the delivery path. It
 // returns an error only for a failure before the delivery worker has it; the
 // worker reports its own outcome through noteInteractiveDelivery.
-func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome) error {
+func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome) error {
 	s, log := r.s, r.log
 	parent, pr, err := r.submitBase()
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
-	checkpoint := r.checkpoint
+	checkpoint, head := r.checkpoint, r.head
+	// The agent's own commits are delivered as they are. Without any, the
+	// workspace becomes one squash commit, as for a chat whose guest makes
+	// no commits.
+	ownCommits := r.syncsGit() && head != parent
 	texts := make([]string, len(r.requests))
 	var requestsThrough int64
 	for i, req := range r.requests {
@@ -264,7 +321,7 @@ func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversa
 		if err != nil {
 			return fmt.Errorf("compare with the last submit: %w", err)
 		}
-		if len(paths) == 0 {
+		if len(paths) == 0 && !ownCommits {
 			r.endSubmit(submitID, session.SubmitNothingNew, "Nothing new to submit")
 			return nil
 		}
@@ -272,7 +329,9 @@ func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversa
 
 	// The copy holds the newest checkpoint in its worktree with HEAD at the
 	// last submitted commit, so the commit the delivery makes is the squash of
-	// every turn since.
+	// every turn since. With the agent's own commits, HEAD is the agent's
+	// head instead, so the delivery commits only what is left in the
+	// worktree.
 	copyDir, err := s.deliveries.newCloneDir()
 	if err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
@@ -289,8 +348,16 @@ func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversa
 	if err := gitscm.ResetWorktree(r.termCtx, copyDir, checkpoint); err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
 	}
-	if err := gitscm.DetachHead(r.termCtx, copyDir, parent); err != nil {
+	tip := parent
+	if ownCommits {
+		tip = head
+	}
+	if err := gitscm.DetachHead(r.termCtx, copyDir, tip); err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
+	}
+	checkpoints := 0
+	if ownCommits {
+		checkpoints = 1
 	}
 
 	// A revision of the pull request text is a model call, which a spent
@@ -321,9 +388,11 @@ func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversa
 			_, err := gitscm.ResolveRef(r.termCtx, r.clonePath, abandonedRefPrefix+branch)
 			return err == nil
 		},
-		cost:     r.tracker.Snapshot(),
-		behavior: r.prBehavior,
-		log:      log,
+		cost:        r.tracker.Snapshot(),
+		behavior:    r.prBehavior,
+		ownCommits:  ownCommits,
+		checkpoints: checkpoints,
+		log:         log,
 	})
 	if err != nil {
 		return err
@@ -346,6 +415,15 @@ func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversa
 		if err := gitscm.FetchRef(r.termCtx, r.clonePath, copyDir, "refs/heads/"+plan.Push.Branch, submittingRef); err != nil {
 			return fmt.Errorf("keep the submitted commit: %w", err)
 		}
+		// A commit the host made holds the guest's worktree. The guest gets
+		// it in its history now, so the agent's next commits build on what
+		// the forge gets, and nothing is left to commit. When this fails,
+		// the agent can still merge the commit from origin later.
+		if r.syncsGit() && plan.Push.Commit != head {
+			if err := r.adoptHostCommit(r.termCtx, sb, plan.Push.Commit); err != nil {
+				log.Warn("the guest did not take the commit the host made", "commit", plan.Push.Commit, "error", err)
+			}
+		}
 	}
 
 	extras.settle = func() {
@@ -358,6 +436,104 @@ func (r *interactiveRun) deliver(submitID string, conv agent.InteractiveConversa
 		r.setNote(submitWaitsNote)
 	}
 	return nil
+}
+
+// remindToCommit stores the newest work and, when the workspace has changes
+// that are not committed, runs one turn that asks the agent to commit them.
+// A spent budget skips the turn: the changes then become the host's commit.
+// It returns errCommitStopped when the turn did not end with a reply.
+func (r *interactiveRun) remindToCommit(sb Sandbox) error {
+	previous := r.currentCheckpoint()
+	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+	if err != nil {
+		return fmt.Errorf("the newest work could not be stored: %w", err)
+	}
+	if sha != previous {
+		r.emitCheckpoint(r.currentTurnNumber(), sha)
+	}
+	if _, wip := r.currentHead(); wip == "" || r.tracker.OverBudget() {
+		return nil
+	}
+	status := r.guestStatus(r.termCtx, sb)
+	outcome := r.runTurn(runCommand{kind: commandMessage, text: coding.CommitReminder(status)})
+	if outcome != agent.OutcomeReply && !r.tracker.OverBudget() {
+		return errCommitStopped
+	}
+	return nil
+}
+
+// checkHistory checks the agent's history before a submit delivers it: it
+// must contain the commit that the forge has from the last submit, and its
+// new commits must pass the commit checks. Each kind of failure gets one fix
+// turn, after which the workspace is taken again and checked again. It
+// returns the refusal that the user sees when a failure remains, or "" when
+// the history can be delivered.
+func (r *interactiveRun) checkHistory() (string, error) {
+	ctx := r.termCtx
+	fixedHistory, fixedCommits := false, false
+	for {
+		from, _, err := r.submitBase()
+		if err != nil {
+			return "", err
+		}
+		head, _ := r.currentHead()
+		ok, err := gitscm.IsAncestor(ctx, r.clonePath, from, head)
+		if err != nil {
+			return "", fmt.Errorf("compare with the last submit: %w", err)
+		}
+		if !ok {
+			if fixedHistory || r.tracker.OverBudget() {
+				return fmt.Sprintf("Submit refused: the commit %s, which was delivered before, is not in the history of the agent's HEAD; "+
+					"ask the agent to put it back with git, then submit again", shortSHA(from)), nil
+			}
+			fixedHistory = true
+			if err := r.fixTurn(rewrittenHistoryMessage(from)); err != nil {
+				return "", err
+			}
+			continue
+		}
+		violations, err := r.checkAgentCommits(ctx, from)
+		if err != nil {
+			return "", err
+		}
+		if len(violations) > 0 {
+			if fixedCommits || r.tracker.OverBudget() {
+				return "Submit refused: kvarn does not accept these commits:\n" + describeViolations(violations), nil
+			}
+			fixedCommits = true
+			if err := r.fixTurn(violationsMessage(violations)); err != nil {
+				return "", err
+			}
+			continue
+		}
+		return "", nil
+	}
+}
+
+// fixTurn runs one turn with text and then stores the workspace, so the
+// next check sees what the turn did. The turn's outcome does not matter: the
+// check that follows decides.
+func (r *interactiveRun) fixTurn(text string) error {
+	r.runTurn(runCommand{kind: commandMessage, text: text})
+	if r.ctx.Err() != nil {
+		return r.ctx.Err()
+	}
+	previous := r.currentCheckpoint()
+	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+	if err != nil {
+		return fmt.Errorf("the newest work could not be stored: %w", err)
+	}
+	if sha != previous {
+		r.emitCheckpoint(r.currentTurnNumber(), sha)
+	}
+	return nil
+}
+
+// currentCheckpoint returns the newest checkpoint commit.
+func (r *interactiveRun) currentCheckpoint() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.checkpoint
 }
 
 // submitBase reads what the next submit builds on: the commit the forge has
@@ -445,6 +621,9 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 			requestsThrough: plan.RequestsThrough,
 			worklogEntries:  plan.WorklogEntries,
 			runToken:        plan.RunToken,
+		}
+		if plan.PullRequest != nil && plan.Progress.PRRef != "" && plan.Push != nil {
+			delivered.headBranch = plan.Push.Branch
 		}
 	}
 	s.noteInteractive(plan.SessionID, msg, delivered)

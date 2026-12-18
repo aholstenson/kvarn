@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -192,6 +193,15 @@ func (s *snapSandbox) ExtractChanges(ctx context.Context, destDir string) error 
 		return errors.New("extraction fails in this test")
 	}
 	return s.testSandbox.ExtractChanges(ctx, destDir)
+}
+
+// ExportCommits fails with ExtractChanges: a chat that keeps the guest's
+// commits takes its checkpoint as an export.
+func (s *snapSandbox) ExportCommits(ctx context.Context, snap sandbox.WorkspaceSnapshot, exclude []string, maxBytes int64, w io.Writer) (bool, error) {
+	if s.failExtract.Load() {
+		return false, errors.New("export fails in this test")
+	}
+	return s.testSandbox.ExportCommits(ctx, snap, exclude, maxBytes, w)
 }
 
 func (s *snapSandbox) Close() {

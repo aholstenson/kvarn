@@ -277,6 +277,95 @@ func (m *testSandbox) ReadWorkspaceFile(ctx context.Context, tree, path string, 
 	return sandbox.ReadWorkspaceFile(ctx, m.runner, m.workingDir, tree, path, maxBytes)
 }
 
+// ExportCommits does what sandbox.ExportCommits does in a guest, with git on
+// the host: the transfer directory of a guest needs root.
+func (m *testSandbox) ExportCommits(ctx context.Context, snap sandbox.WorkspaceSnapshot, exclude []string, maxBytes int64, w io.Writer) (bool, error) {
+	run := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = m.workingDir
+		out, err := cmd.Output()
+		if err != nil {
+			var ee *exec.ExitError
+			if stderrors.As(err, &ee) {
+				return "", fmt.Errorf("git %v: %w: %s", args, err, ee.Stderr)
+			}
+			return "", err
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	defer func() {
+		_, _ = run("update-ref", "-d", "refs/kvarn/export/head")
+		_, _ = run("update-ref", "-d", "refs/kvarn/export/wip")
+	}()
+	var refs []string
+	if snap.Head != "" {
+		if _, err := run("update-ref", "refs/kvarn/export/head", snap.Head); err != nil {
+			return false, err
+		}
+		refs = append(refs, "refs/kvarn/export/head")
+	}
+	if snap.WIP != "" {
+		if _, err := run("update-ref", "refs/kvarn/export/wip", snap.WIP); err != nil {
+			return false, err
+		}
+		refs = append(refs, "refs/kvarn/export/wip")
+	}
+	revs := append(append([]string{}, refs...), "--not", "--remotes=origin")
+	for _, sha := range exclude {
+		if _, err := run("cat-file", "-e", sha+"^{commit}"); err == nil {
+			revs = append(revs, sha)
+		}
+	}
+	count, err := run(append([]string{"rev-list", "--count"}, revs...)...)
+	if err != nil {
+		return false, err
+	}
+	if count == "0" {
+		return true, nil
+	}
+	dir, err := os.MkdirTemp("", "export-*")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "export.bundle")
+	if _, err := run(append([]string{"bundle", "create", "-q", path}, revs...)...); err != nil {
+		return false, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return false, sandbox.ErrBundleTooLarge
+	}
+	_, err = w.Write(data)
+	return false, err
+}
+
+// ImportCommits does what sandbox.ImportCommits does in a guest, with git on
+// the host.
+func (m *testSandbox) ImportCommits(ctx context.Context, bundle io.Reader, _ int64, refspecs []string) error {
+	f, err := os.CreateTemp("", "import-*.bundle")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := io.Copy(f, bundle); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"fetch", "--quiet", "--no-tags", f.Name()}, refspecs...)...)
+	cmd.Dir = m.workingDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git fetch: %w: %s", err, out)
+	}
+	return nil
+}
+
 // testScratchDir is the scratch directory of the test sandbox on workingDir.
 // It sits beside the workspace, as the real one does in the guest.
 func testScratchDir(workingDir string) string { return workingDir + ".scratch" }

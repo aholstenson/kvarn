@@ -274,14 +274,15 @@ func (g *chatGitRemote) fetch(ctx context.Context, fr *resolvedForge, tips map[s
 	return nil
 }
 
-// ensureMergeBase makes sure the clone holds a common ancestor of its HEAD
-// and the base branch, so that `git merge origin/<base>` in the guest can
-// find one. The clone is shallow, and the point where the branches parted
+// ensureMergeBase makes sure the clone holds a common ancestor of the chat's
+// work and the base branch, so that `git merge origin/<base>` in the guest
+// can find one. The clone is shallow, and the point where the branches parted
 // can lie deeper than its depth. A failure is logged only: the refs are
 // still correct, and the agent can still read and fetch them.
 func (g *chatGitRemote) ensureMergeBase(ctx context.Context, fr *resolvedForge, tips map[string]string, head string) {
 	base := chatGitRefPrefix + g.baseBranch
-	ok, err := gitscm.HasMergeBase(ctx, g.clonePath, "HEAD", base)
+	work := g.workRef(ctx)
+	ok, err := gitscm.HasMergeBase(ctx, g.clonePath, work, base)
 	if err != nil {
 		g.log.Warn("could not check the merge base of the chat and its base branch", "error", err)
 		return
@@ -312,9 +313,19 @@ func (g *chatGitRemote) ensureMergeBase(ctx context.Context, fr *resolvedForge, 
 		g.log.Warn("could not complete the history to reach the merge base", "error", err)
 		return
 	}
-	if ok, err = gitscm.HasMergeBase(ctx, g.clonePath, "HEAD", base); err == nil && !ok {
+	if ok, err = gitscm.HasMergeBase(ctx, g.clonePath, work, base); err == nil && !ok {
 		g.log.Warn("the chat and its base branch have no common ancestor", "base_branch", g.baseBranch)
 	}
+}
+
+// workRef names the chat's work in the clone: the guest's head as the host
+// last took it, else the clone's HEAD, which is the base commit until the
+// first turn ends.
+func (g *chatGitRemote) workRef(ctx context.Context) string {
+	if _, err := gitscm.ResolveRef(ctx, g.clonePath, chatHeadRef); err == nil {
+		return chatHeadRef
+	}
+	return "HEAD"
 }
 
 // populate runs the first refresh, before the first VM boots: the transfer

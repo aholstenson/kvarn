@@ -371,8 +371,17 @@ func (s *Service) publishPush(ctx context.Context, step *pushStep, env *delivery
 			return nil
 		case step.StartHead:
 		default:
-			return permanentStepError(fmt.Errorf("pull request %s moved during the run (head %s -> %s); not pushing",
-				step.PRRef, step.StartHead, current.HeadSHA))
+			// A head that moved is still safe to push over when the commit
+			// to push contains it: the push is then a fast-forward, which is
+			// the case when a chat's agent merged the branch after a person
+			// pushed to it. A commit that does not contain the new head
+			// would drop that work.
+			if ok, err := gitscm.IsAncestor(ctx, env.repoDir, current.HeadSHA, step.Commit); err != nil || !ok {
+				return permanentStepError(fmt.Errorf("pull request %s moved during the run (head %s -> %s); not pushing",
+					step.PRRef, step.StartHead, current.HeadSHA))
+			}
+			log.Info("the pull request moved, and the commit to push contains its new head",
+				"start_head", step.StartHead, "head", current.HeadSHA)
 		}
 	}
 

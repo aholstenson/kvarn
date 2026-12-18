@@ -102,6 +102,10 @@ type rehydrateOpts struct {
 	priority int
 	// attachments are every file the session delivered to the VM so far.
 	attachments []session.Attachment
+	// wip, when set, is a commit whose tree the guest's worktree gets after
+	// the checkout of the clone's HEAD: the changes the agent had not
+	// committed.
+	wip string
 }
 
 // prepareRun does everything a run needs before its agent starts, in the
@@ -358,6 +362,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		timing:      opts.timing,
 		preview:     previewPlan,
 		git:         opts.git,
+		restoreWIP:  rh.wip,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -395,6 +400,9 @@ type bootOpts struct {
 	// git, when set, is the chat's git endpoint: the VM serves it on its
 	// gateway, and the guest's origin points at it.
 	git *chatGitRemote
+	// restoreWIP, when set, is a commit whose tree the guest's worktree gets
+	// after the checkout, before the setup steps run.
+	restoreWIP string
 }
 
 // bootSandbox boots the run's VM from the clone and runs the setup steps.
@@ -475,6 +483,16 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 	if err != nil {
 		log.Error("sandbox start failed", "error", err)
 		return nil, err
+	}
+	// The uncommitted changes go back before anything else reads the
+	// workspace. HEAD and the index stay at the checkout, so git status in
+	// the guest shows them as changes again.
+	if opts.restoreWIP != "" {
+		if err := sandbox.RestoreWIP(ctx, bareRunner(sess), sess.GetWorkingDir(), opts.restoreWIP); err != nil {
+			log.Error("could not restore the uncommitted changes", "error", err)
+			sess.Close()
+			return nil, err
+		}
 	}
 	// The checkout is done, so the guest repository can get its origin.
 	if opts.git != nil {

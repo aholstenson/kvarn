@@ -113,6 +113,9 @@ type snapshotRecord struct {
 	ExtractBase string `json:"extract_base"`
 	// Checkpoint is the checkpoint commit the stored conversation names.
 	Checkpoint string `json:"checkpoint"`
+	// Head is the guest's head commit the stored conversation names, or ""
+	// for a chat that does not keep the guest's commits.
+	Head string `json:"head,omitempty"`
 	// Consistent is set when the VM's workspace and the stored conversation
 	// are the same as the checkpoint. Only then can another process use the
 	// snapshot with the stored conversation.
@@ -155,7 +158,12 @@ func readSnapshotRecord(dir string) (*snapshotRecord, error) {
 type storedConversation struct {
 	Format     int    `json:"format"`
 	Checkpoint string `json:"checkpoint"`
-	State      []byte `json:"state"`
+	// Head is the guest's HEAD commit that goes with Checkpoint, for a chat
+	// that keeps the guest's commits. Checkpoint is then Head, or a commit on
+	// top of it that holds the uncommitted changes. Format 3 adds it; it is
+	// empty for a chat that does not keep the guest's commits.
+	Head  string `json:"head,omitempty"`
+	State []byte `json:"state"`
 	// Consumed says which messages the agent has had: the job prompt, and
 	// every user message through an event sequence. Format 2 adds it.
 	Consumed *consumedMessages `json:"consumed,omitempty"`
@@ -177,16 +185,20 @@ type consumedMessages struct {
 // replays nothing, as before the marker existed.
 var allConsumed = consumedMessages{Prompt: true, MessagesThrough: math.MaxInt64}
 
+// Formats of a stored conversation. Format 1 has no Consumed and format 2
+// no Head; both are still read.
 const (
-	storedConversationFormat       = 2
-	storedConversationFormatLegacy = 1
+	storedConversationFormat   = 3
+	storedConversationFormatV2 = 2
+	storedConversationFormatV1 = 1
 )
 
-// encodeConversation packs the agent's state with its checkpoint commit and
-// the messages it holds, and compresses it. The state is mostly JSON text.
-func encodeConversation(checkpoint string, state []byte, consumed consumedMessages) ([]byte, error) {
+// encodeConversation packs the agent's state with its checkpoint commit, the
+// guest's head and the messages it holds, and compresses it. The state is
+// mostly JSON text.
+func encodeConversation(checkpoint, head string, state []byte, consumed consumedMessages) ([]byte, error) {
 	data, err := json.Marshal(storedConversation{
-		Format: storedConversationFormat, Checkpoint: checkpoint, State: state, Consumed: &consumed,
+		Format: storedConversationFormat, Checkpoint: checkpoint, Head: head, State: state, Consumed: &consumed,
 	})
 	if err != nil {
 		return nil, err
@@ -197,13 +209,16 @@ func encodeConversation(checkpoint string, state []byte, consumed consumedMessag
 // decodedConversation is a stored conversation, read back.
 type decodedConversation struct {
 	checkpoint string
-	state      []byte
-	consumed   consumedMessages
+	// head is the guest's head, or "" when the stored form names none.
+	head     string
+	state    []byte
+	consumed consumedMessages
 }
 
 // decodeConversation reads a stored conversation. A blob that is only the
 // state gives an empty checkpoint; a blob without the marker of consumed
-// messages counts as having consumed all of them.
+// messages counts as having consumed all of them; a blob without a head gives
+// an empty head.
 func decodeConversation(blob []byte) (decodedConversation, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(blob))
 	if err != nil {
@@ -214,9 +229,9 @@ func decodeConversation(blob []byte) (decodedConversation, error) {
 		return decodedConversation{}, fmt.Errorf("read the stored conversation: %w", err)
 	}
 	var stored storedConversation
-	if json.Unmarshal(data, &stored) == nil &&
-		(stored.Format == storedConversationFormat || stored.Format == storedConversationFormatLegacy) {
-		out := decodedConversation{checkpoint: stored.Checkpoint, state: stored.State, consumed: allConsumed}
+	if json.Unmarshal(data, &stored) == nil && (stored.Format == storedConversationFormat ||
+		stored.Format == storedConversationFormatV2 || stored.Format == storedConversationFormatV1) {
+		out := decodedConversation{checkpoint: stored.Checkpoint, head: stored.Head, state: stored.State, consumed: allConsumed}
 		if stored.Consumed != nil {
 			out.consumed = *stored.Consumed
 		}
@@ -291,10 +306,14 @@ func (r *interactiveRun) suspend(reason string) {
 	// again costs one extraction and keeps the stored pair current.
 	checkpoint, err := r.persist(r.termCtx, "kvarn: checkpoint before suspend")
 	consistent := err == nil
+	r.mu.Lock()
 	if !consistent {
-		r.mu.Lock()
 		checkpoint = r.checkpoint
-		r.mu.Unlock()
+	}
+	head := r.head
+	r.mu.Unlock()
+	if !r.syncsGit() {
+		head = ""
 	}
 
 	method := session.LifecycleCheckpoint
@@ -312,6 +331,7 @@ func (r *interactiveRun) suspend(reason string) {
 		vmGone, err = r.snapshot(suspender, ssb, &snapshotRecord{
 			ExtractBase:   extractBase,
 			Checkpoint:    checkpoint,
+			Head:          head,
 			Consistent:    consistent,
 			PreviewShells: r.previewShells(),
 		})
@@ -653,6 +673,14 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 
 	r.mu.Lock()
 	r.extractBase = extractBase
+	if rec != nil {
+		// The guest's repository is the one of the snapshot, so its head is
+		// the one the record names.
+		r.checkpoint = rec.Checkpoint
+		if rec.Head != "" {
+			r.head = rec.Head
+		}
+	}
 	r.mu.Unlock()
 	r.attach(sb, lease, conv)
 	// The serve steps ran in the guest across the snapshot. A VM of this
@@ -691,7 +719,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 	}
 
 	r.mu.Lock()
-	checkpoint := r.checkpoint
+	checkpoint, head := r.checkpoint, r.head
 	r.mu.Unlock()
 	stored, err := r.loadConversation()
 	state := stored.state
@@ -699,23 +727,39 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 	case errors.Is(err, session.ErrTranscriptNotFound):
 		// No turn has been stored yet, so the agent starts afresh from the
 		// base commit.
-		state, checkpoint = nil, r.baseCommit
+		state, checkpoint, head = nil, r.baseCommit, r.baseCommit
 	case err != nil:
 		lease.Release()
 		return err
 	case stored.checkpoint != "":
-		checkpoint = stored.checkpoint
+		checkpoint, head = stored.checkpoint, stored.head
+		if head == "" {
+			head = r.legacyHead(r.termCtx)
+		}
 	}
 
-	// The guest starts from the checkpoint, so the clone's HEAD and worktree
-	// must be exactly that commit before they are shipped. A checkpoint
-	// commit made after the stored conversation is dropped here: the agent
-	// does not know about it.
-	if err := gitscm.ResetWorktree(r.termCtx, r.clonePath, checkpoint); err != nil {
+	// The guest starts from the commit the clone's HEAD names, so the clone's
+	// HEAD and worktree must be exactly that commit before they are shipped:
+	// the checkpoint, or for a chat that keeps the guest's commits the head,
+	// with the uncommitted changes put back after the checkout. A checkpoint
+	// made after the stored conversation is dropped here: the agent does not
+	// know about it.
+	boot, wip := checkpoint, ""
+	if r.syncsGit() {
+		boot = head
+		if checkpoint != head {
+			wip = checkpoint
+		}
+		if err := setChatRefs(r.termCtx, r.clonePath, head, wip); err != nil {
+			lease.Release()
+			return err
+		}
+	}
+	if err := gitscm.ResetWorktree(r.termCtx, r.clonePath, boot); err != nil {
 		lease.Release()
 		return err
 	}
-	if err := gitscm.SetRef(r.termCtx, r.clonePath, "HEAD", checkpoint); err != nil {
+	if err := gitscm.SetRef(r.termCtx, r.clonePath, "HEAD", boot); err != nil {
 		lease.Release()
 		return err
 	}
@@ -735,6 +779,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 			cfg:         r.cfg,
 			lease:       lease,
 			attachments: files,
+			wip:         wip,
 		},
 		timing: timing,
 	}, log)
@@ -757,6 +802,9 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 	r.mu.Lock()
 	r.checkpoint = checkpoint
 	r.extractBase = checkpoint
+	if r.syncsGit() {
+		r.head = head
+	}
 	r.mu.Unlock()
 	if err := r.saveSuspendInfo(); err != nil {
 		log.Warn("failed to record the checkpoint", "error", err)
@@ -910,6 +958,12 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 		r.checkpoint = r.baseCommit
 	}
 	r.extractBase = r.checkpoint
+	// A record without a head is of a chat whose guest made no commits of
+	// its own: its workspace is the checkpoint on top of what it submitted.
+	r.head = info.HeadCommit
+	if r.head == "" {
+		r.head = r.legacyHead(ctx)
+	}
 
 	cfg, rc, err := loadBaseConfig(ctx, r.clonePath, r.baseCommit)
 	if err != nil {
@@ -949,6 +1003,15 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 		return err
 	default:
 		r.consumed = stored.consumed
+		// The record can lag behind the conversation, which names the
+		// newest pair.
+		if stored.checkpoint != "" {
+			r.checkpoint, r.extractBase = stored.checkpoint, stored.checkpoint
+			r.head = stored.head
+			if r.head == "" {
+				r.head = r.legacyHead(ctx)
+			}
+		}
 	}
 
 	// The turn count goes on from the last turn recorded. The requests the
