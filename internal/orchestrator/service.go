@@ -486,7 +486,8 @@ type Service struct {
 	// claimMu makes the dispatcher's claim of a backlog entry and the
 	// registration of its run one step for a cancel or a close: the cancel
 	// sees the entry still pending, or the run registered, never the gap
-	// between the two.
+	// between the two. SetDrain changes the stance under it too, so a claim
+	// comes before the drain, where the drain finds its run, or not at all.
 	claimMu sync.Mutex
 	// claimHook, when set, runs between a claim and the registration of its
 	// run. Tests use it to hold the dispatcher in that gap.

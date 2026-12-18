@@ -98,7 +98,11 @@ func (s *Service) SetDrain(ctx context.Context, req *v1.SetDrainRequest) (*v1.Se
 		return nil, err
 	}
 
+	// Under claimMu, a claim of the dispatcher either lands before the drain,
+	// so requeueUnstarted below finds its run, or sees the drain and stops.
+	s.claimMu.Lock()
 	previous := s.setDrain(req.Draining, req.Reason)
+	s.claimMu.Unlock()
 	log := reqid.LoggerFrom(ctx)
 
 	// A preview cannot be requeued the way a job can: it is a VM in this

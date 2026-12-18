@@ -168,11 +168,10 @@ func (d *dispatcher) pass(ctx context.Context) {
 	// operator imposed would be the drain destroying the work it is protecting.
 	// Both resume together.
 	//
-	// The check bounds what a drain stops, not what is already in progress: a
-	// pass that began before the drain was set runs to its end. That costs at
-	// most one more job started and one more expiry sweep of entries already
-	// past their deadline, both of which the drain was a moment too late for
-	// rather than wrong about.
+	// A pass that began before the drain was set can still run one expiry
+	// sweep of entries already past their deadline, which the drain was a
+	// moment too late for rather than wrong about. It claims nothing more:
+	// dispatch checks the stance again for each claim.
 	if d.svc.isDraining() {
 		return
 	}
@@ -273,6 +272,13 @@ func (d *dispatcher) dispatch(ctx context.Context, sess *session.Session) bool {
 	// the claim finds the run to cancel.
 	d.svc.claimMu.Lock()
 	defer d.svc.claimMu.Unlock()
+	// SetDrain sets the stance under claimMu, so this check sees a drain that
+	// started after the pass read the backlog. Without it, such a claim would
+	// start a job after the drain took its list of runs to requeue, and the
+	// job would run on a host that is draining.
+	if d.svc.isDraining() {
+		return false
+	}
 	claimed, err := d.svc.sessionMgr.TransitionPending(ctx, sess.ID, session.PendingTransition{
 		State:   session.StateQueued,
 		Message: "Dispatched; preparing to clone",
