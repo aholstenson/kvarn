@@ -228,3 +228,37 @@ project's resolved secrets behind its egress proxy, and a fork's branch is
 written by somebody without push access to this repository. Turning it on is
 reasonable only where the network already restricts who can reach a preview at
 all.
+
+## `[projects.<name>.guest_git]`
+
+The trust options for the git work of a chat in this project: what the host
+accepts from the commits that the agent makes in its VM. Each key overrides the
+same key of the operator's [`[guest_git]`
+section](orchestrator-toml.md#guest_git), which in turn defaults to `false`.
+Set a key to `true` to allow it for this project only, or to `false` to refuse
+it here when the host allows it.
+
+```toml
+[projects.my-project.guest_git]
+allow_submodule_changes = true
+allow_other_identities = false
+allow_all_branches = false
+```
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `allow_submodule_changes` | bool | inherit, then `false` | Accept commits that add, remove or move a submodule (a gitlink). |
+| `allow_other_identities` | bool | inherit, then `false` | Accept commits whose author or committer is not this project's `commit_author_name` and `commit_author_email`. |
+| `allow_all_branches` | bool | inherit, then `false` | Let the VM fetch every branch of the repository, not only the branches the chat works with. |
+
+Each option is off by default for one reason:
+
+- A gitlink can point to any commit, in any repository, and kvarn cannot check
+  what that commit contains.
+- Another author or committer identity hides who made a commit.
+- Each branch the VM can fetch is more code and history that the agent can
+  read.
+
+Git LFS is not supported: a commit that adds or changes a Git LFS pointer file
+is always refused, and no option changes this. The size limit on what the host
+takes out of a VM, `max_export_size`, is set for the host only.

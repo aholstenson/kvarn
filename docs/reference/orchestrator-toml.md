@@ -272,3 +272,56 @@ state_timeout = "2m"
 state_retention = "720h"
 max_state_size = "5G"
 ```
+
+## `[guest_git]`
+
+What the host accepts from the git work of a chat. In a chat the agent commits
+in its VM and fetches through a read-only git endpoint that the host serves.
+At the end of each turn the host takes the agent's commits out of the VM,
+checks them, and only the host pushes. This section sets how strict that check
+is.
+
+The `allow_*` keys are trust options. Each is off by default, because each one
+lets the agent do something that kvarn cannot verify for you. Turn one on here
+for every project on the host, or per project in
+[`[projects.<name>.guest_git]`](projects-toml.md#projectsnameguest_git). The
+project value wins when both are set, so a project can also refuse what the
+host allows.
+
+```toml
+[guest_git]
+allow_submodule_changes = false
+allow_other_identities = false
+allow_all_branches = false
+max_export_size = "1GiB"
+```
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `allow_submodule_changes` | bool | `false` | Accept commits that add, remove or move a submodule (a gitlink). |
+| `allow_other_identities` | bool | `false` | Accept commits whose author or committer is not the project's commit author. |
+| `allow_all_branches` | bool | `false` | Let the VM fetch every branch of the repository. |
+| `max_export_size` | size | `1GiB` | The largest bundle of commits that the host takes out of one VM. A larger export fails. Not overridable per project. A value that is not a positive size is refused at startup. |
+
+**`allow_submodule_changes`.** A gitlink records only a commit ID, and that
+commit can be in any repository. kvarn cannot fetch or inspect it, so it cannot
+show what the change brings in. When the option is off, a commit that changes a
+gitlink is refused. A merge that only brings in a submodule change that is
+already on the branch it merges is not refused.
+
+**`allow_other_identities`.** Every commit from a VM must have the commit
+author that kvarn uses for the project (`commit_author_name` and
+`commit_author_email`, see [`forges.toml`](forges-toml.md)) as author and
+committer. Another name or email hides who made the commit, so it is refused
+when the option is off.
+
+**`allow_all_branches`.** When the option is off, the git endpoint serves only
+the branch that the chat merges from, the head branch of its pull request, and
+the project's default branch. Every other branch is hidden. Each branch that
+the VM can fetch is more code and history that the agent can read, so turn this
+on only when the agent must work with other branches.
+
+**Git LFS is not supported.** A commit that adds or changes a Git LFS pointer
+file is always refused, and no option changes this. The LFS objects would stay
+in the VM and never reach the LFS server, so the pushed pointer would point to
+nothing.
