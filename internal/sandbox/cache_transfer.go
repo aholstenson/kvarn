@@ -39,6 +39,40 @@ func prepareCacheTransferDir(ctx context.Context, proxy RunnerProxy) error {
 	return nil
 }
 
+// The cache scripts take every path as an argument and never as part of the
+// script text: a cache path and a bucket name come from kvarn.yml, which a
+// branch can change, and the scripts run as root.
+
+// cacheRestoreScript extracts the tarball $1 into the directory $2 as root
+// and gives the directories $3... to the kvarn user.
+//
+// The extraction runs at boot, before any command of the agent's user, but
+// the worktree and the kvarn home can already hold symlinks that a branch
+// committed. Root would follow such a symlink for mkdir, chown and the
+// extraction, so the restore stops when the target or a directory above it
+// is a symlink that root does not own. The symlinks of the system, which root
+// owns, stay usable. chown -h does not follow a symlink either.
+const cacheRestoreScript = `set -e
+tarball=$1 target=$2
+shift 2
+d=$target
+while :; do
+	if [ -n "$(find "$d" -prune -type l ! -user 0 2>/dev/null)" ]; then
+		echo "$d is a symlink that root does not own" >&2
+		exit 3
+	fi
+	[ "$d" = / ] && break
+	d=$(dirname -- "$d")
+done
+mkdir -p -- "$target"
+chown -h kvarn:kvarn -- "$@"
+tar -C "$target" --zstd --owner=kvarn --group=kvarn -xf "$tarball"
+rm -f -- "$tarball"`
+
+// cacheSaveScript archives the directory $1 into the tarball $2 as root.
+const cacheSaveScript = `set -e
+tar -C "$1" --zstd -cf "$2" .`
+
 // RestoreCache uploads cached tarballs to the guest and extracts them.
 func RestoreCache(ctx context.Context, proxy RunnerProxy, provider cache.Provider, layers []cache.Layer, onEvent func(Event)) error {
 	total := len(layers)
@@ -76,18 +110,16 @@ func RestoreCache(ctx context.Context, proxy RunnerProxy, provider cache.Provide
 			continue
 		}
 
-		// Extract tarball with correct ownership and clean up. The privileged
-		// mkdir -p creates any missing ancestors as root, so chown every
-		// directory in the chain below the kvarn home (not just the leaf):
-		// otherwise caching a nested path like /home/kvarn/.cache/nix would
-		// leave /home/kvarn/.cache root-owned, and the job's own writes there
+		// The privileged mkdir -p creates any missing ancestors as root, so
+		// the extraction gives every directory in the chain below the kvarn
+		// home (not just the leaf) to the kvarn user: otherwise caching a
+		// nested path like /home/kvarn/.cache/nix would leave
+		// /home/kvarn/.cache root-owned, and the job's own writes there
 		// (e.g. Go creating .cache/go-build) would be denied.
-		chownTargets := strings.Join(OwnedDirs(guestPath), " ")
-		script := fmt.Sprintf("mkdir -p %s && chown kvarn:kvarn %s && tar -C %s --zstd --owner=kvarn --group=kvarn -xf %s && rm %s",
-			guestPath, chownTargets, guestPath, tmpFile, tmpFile)
+		args := append([]string{"-c", cacheRestoreScript, "sh", tmpFile, guestPath}, OwnedDirs(guestPath)...)
 		resp, err := proxy.Exec(ctx, &v1.ExecRequest{
 			Command:    "sh",
-			Args:       []string{"-c", script},
+			Args:       args,
 			Privileged: true,
 		})
 		if err != nil {
@@ -154,10 +186,9 @@ func saveCacheLayer(ctx context.Context, proxy RunnerProxy, provider cache.Provi
 	}
 
 	// Create tarball in guest.
-	script := fmt.Sprintf("tar -C %s --zstd -cf %s .", guestPath, tmpFile)
 	resp, err = proxy.Exec(ctx, &v1.ExecRequest{
 		Command:    "sh",
-		Args:       []string{"-c", script},
+		Args:       []string{"-c", cacheSaveScript, "sh", guestPath, tmpFile},
 		Privileged: true,
 	})
 	if err != nil {

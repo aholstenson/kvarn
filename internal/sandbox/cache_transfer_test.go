@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"strings"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/sandbox"
@@ -156,9 +155,23 @@ var _ = Describe("RestoreCache", func() {
 
 		extractCalls := filterExecByCommand(runner.execCalls, "sh")
 		Expect(extractCalls).To(HaveLen(1))
-		args := strings.Join(extractCalls[0].Args, " ")
-		Expect(args).To(ContainSubstring("tar"))
-		Expect(args).To(ContainSubstring("chown kvarn:kvarn /home/kvarn/go"))
+		Expect(extractCalls[0].Args[1]).To(ContainSubstring("tar"))
+		Expect(extractCalls[0].Args[1]).To(ContainSubstring(`chown -h kvarn:kvarn -- "$@"`))
+		Expect(extractCalls[0].Args[3:]).To(Equal([]string{
+			runner.streamToGuestCalls[0].DestPath, "/home/kvarn/go", "/home/kvarn/go",
+		}))
+	})
+
+	It("passes a cache path to the root shell as an argument, never as script text", func() {
+		l := layerFor("user:x", "aaaa", "/home/kvarn/a b; touch /pwned")
+		provider.restoreData[keyStr(l.Key)] = []byte("tar-bytes")
+
+		Expect(sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{l}, nil)).To(Succeed())
+
+		extractCalls := filterExecByCommand(runner.execCalls, "sh")
+		Expect(extractCalls).To(HaveLen(1))
+		Expect(extractCalls[0].Args[1]).NotTo(ContainSubstring("pwned"))
+		Expect(extractCalls[0].Args).To(ContainElement("/home/kvarn/a b; touch /pwned"))
 	})
 
 	It("chowns the whole directory chain below the home dir for a nested path", func() {
@@ -170,10 +183,11 @@ var _ = Describe("RestoreCache", func() {
 
 		extractCalls := filterExecByCommand(runner.execCalls, "sh")
 		Expect(extractCalls).To(HaveLen(1))
-		args := strings.Join(extractCalls[0].Args, " ")
 		// The parent .cache must be chowned too, not just the leaf, so the
 		// job can later create siblings like .cache/go-build.
-		Expect(args).To(ContainSubstring("chown kvarn:kvarn /home/kvarn/.cache /home/kvarn/.cache/nix"))
+		Expect(extractCalls[0].Args[4:]).To(Equal([]string{
+			"/home/kvarn/.cache/nix", "/home/kvarn/.cache", "/home/kvarn/.cache/nix",
+		}))
 	})
 
 	It("stages the tarball in a directory that only root can write", func() {
@@ -251,7 +265,8 @@ var _ = Describe("SaveCache", func() {
 		Expect(installs[0].Args).To(Equal([]string{"-d", "-m", "0700", "/var/lib/kvarn-cache"}))
 		tars := filterExecByCommand(runner.execCalls, "sh")
 		Expect(tars).To(HaveLen(1))
-		Expect(strings.Join(tars[0].Args, " ")).To(ContainSubstring("-cf /var/lib/kvarn-cache/"))
+		Expect(tars[0].Args[3]).To(Equal("/home/kvarn/go"))
+		Expect(tars[0].Args[4]).To(HavePrefix("/var/lib/kvarn-cache/"))
 		Expect(runner.streamFromGuestCalls).To(HaveLen(1))
 		Expect(runner.streamFromGuestCalls[0].SrcPath).To(HavePrefix("/var/lib/kvarn-cache/"))
 	})
