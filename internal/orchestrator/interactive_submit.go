@@ -368,11 +368,16 @@ func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.Interac
 		}
 	}
 
-	// The copy holds the newest checkpoint in its worktree with HEAD at the
-	// last submitted commit, so the commit the delivery makes is the squash of
-	// every turn since. With the agent's own commits, HEAD is the agent's
-	// head instead, so the delivery commits only what is left in the
-	// worktree.
+	// The copy's HEAD is the last submitted commit, and the delivery commits
+	// the tree of the newest checkpoint on top of it: the squash of every
+	// turn since. With the agent's own commits, HEAD is the agent's head
+	// instead, so the delivery commits only what the agent left uncommitted,
+	// or nothing when the head already has that tree.
+	//
+	// The commit is made from objects only (gitscm.CommitTree), and the copy
+	// has no checkout. So no host git config, .gitattributes filter,
+	// end-of-line conversion or .gitignore rule acts on the guest's content,
+	// and the pushed tree is the tree that the submit checked.
 	copyDir, err := s.deliveries.newCloneDir()
 	if err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
@@ -384,9 +389,6 @@ func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.Interac
 		}
 	}()
 	if err := gitscm.CopyRepo(r.termCtx, r.clonePath, copyDir); err != nil {
-		return fmt.Errorf("prepare the delivery: %w", err)
-	}
-	if err := gitscm.ResetWorktree(r.termCtx, copyDir, checkpoint); err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
 	}
 	tip := parent
@@ -432,6 +434,7 @@ func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.Interac
 		cost:        r.tracker.Snapshot(),
 		behavior:    r.prBehavior,
 		ownCommits:  ownCommits,
+		commitTree:  checkpoint,
 		checkpoints: checkpoints,
 		log:         log,
 	})
@@ -604,8 +607,8 @@ func (r *interactiveRun) submitBase() (string, *prTarget, error) {
 }
 
 // commitChanges is the change between two commits of a delivery copy, in the
-// shape the delivery path reads from a sandbox. The copy's worktree already
-// holds the newer commit, so there is nothing to extract.
+// shape the delivery path reads from a sandbox. The delivery commits the tree
+// of the newer commit from objects, so there is nothing to extract.
 type commitChanges struct {
 	repoDir  string
 	from, to string

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -286,6 +287,36 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(gitIn(ws, "rev-parse", "HEAD")).To(Equal(tip))
 			Expect(gitIn(ws, "status", "--porcelain")).To(BeEmpty())
 			Expect(suspendInfo(id).HeadCommit).To(Equal(tip))
+		})
+
+		It("pushes the checked tree, whatever the guest's attributes ask for", func() {
+			onTurn(func(dir string, _ agent.UserMessage) {
+				// A file with CRLF line ends, committed while no attribute
+				// asked for a conversion, then attributes that ask for a
+				// conversion and a filter, left uncommitted. The file is
+				// older than the index, so the guest's own git never reads
+				// it again and its blob keeps the CRLF line ends.
+				path := filepath.Join(dir, "crlf.txt")
+				Expect(os.WriteFile(path, []byte("one\r\ntwo\r\n"), 0o644)).To(Succeed())
+				old := time.Now().Add(-time.Hour)
+				Expect(os.Chtimes(path, old, old)).To(Succeed())
+				gitIn(dir, "add", "--", "crlf.txt")
+				gitIn(dir, "-c", "user.name="+agentName, "-c", "user.email="+agentEmail, "-c", "commit.gpgsign=false",
+					"commit", "-q", "-m", "Add crlf")
+				Expect(os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("* text eol=crlf filter=kvarn-test\n"), 0o644)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(dir, "lf.txt"), []byte("lf\n"), 0o644)).To(Succeed())
+			}, nil)
+			svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+			checkpoint := suspendInfo(id).CheckpointCommit
+
+			res := h.finalResult(id, h.submitFor(svc, id))
+			Expect(res.Outcome).To(Equal(session.SubmitDelivered))
+			clone := suspendInfo(id).ClonePath
+			Expect(gitIn(h.env.bareDir, "rev-parse", res.Commit+"^{tree}")).To(Equal(gitIn(clone, "rev-parse", checkpoint+"^{tree}")))
+			out, err := exec.Command("git", "-C", h.env.bareDir, "cat-file", "blob", res.Commit+":crlf.txt").Output()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(out)).To(Equal("one\r\ntwo\r\n"))
 		})
 
 		It("squashes the work of an agent that made no commits, as before", func() {

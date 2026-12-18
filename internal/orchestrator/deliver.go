@@ -15,6 +15,7 @@ import (
 	projconfig "github.com/aholstenson/kvarn/internal/project"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	"github.com/aholstenson/kvarn/internal/scm"
+	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
 )
 
@@ -63,6 +64,11 @@ type deliveryRequest struct {
 	// leftoverCommitTitle, because the summary describes all the work and not
 	// that commit.
 	ownCommits bool
+	// commitTree, when set, is the exact tree of the commit to deliver: the
+	// delivery commits it onto the clone's HEAD from objects only, and never
+	// reads the worktree. A chat sets it, because its work was checked as
+	// that tree. Empty commits the worktree, as a batch run does.
+	commitTree string
 	// valResult is the last validation pass, reported alongside the result so a
 	// comment says which steps ran and how they went. Nil when the mode skips
 	// validation or the project declares no steps.
@@ -278,13 +284,7 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 	prBody := coding.ApplyFooter(body,
 		renderPRTemplate(behavior.PullRequest.BodyFooter, withLinks, missingKeyZero, log))
 
-	sha, err := req.forgeImpl.SCM().Commit(ctx, scm.CommitOpts{
-		RepoDir:     req.cloneDir,
-		Branch:      prBranch,
-		Message:     commitMsg,
-		AuthorName:  behavior.CommitAuthorName,
-		AuthorEmail: behavior.CommitAuthorEmail,
-	})
+	sha, err := commitForDelivery(ctx, req, prBranch, commitMsg)
 	if err != nil {
 		return fmt.Errorf("commit to %s: %w", prBranch, err)
 	}
@@ -311,6 +311,30 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 		},
 	}
 	return nil
+}
+
+// commitForDelivery makes the commit a delivery pushes on branch, with
+// message, as the configured commit author. With req.commitTree it is that
+// exact tree on top of the clone's HEAD; otherwise it is what the clone's
+// worktree holds.
+func commitForDelivery(ctx context.Context, req deliveryRequest, branch, message string) (string, error) {
+	if req.commitTree != "" {
+		return gitscm.CommitTree(ctx, gitscm.TreeCommitOpts{
+			RepoDir:     req.cloneDir,
+			Branch:      branch,
+			Tree:        req.commitTree,
+			Message:     message,
+			AuthorName:  req.behavior.CommitAuthorName,
+			AuthorEmail: req.behavior.CommitAuthorEmail,
+		})
+	}
+	return req.forgeImpl.SCM().Commit(ctx, scm.CommitOpts{
+		RepoDir:     req.cloneDir,
+		Branch:      branch,
+		Message:     message,
+		AuthorName:  req.behavior.CommitAuthorName,
+		AuthorEmail: req.behavior.CommitAuthorEmail,
+	})
 }
 
 // prepareFollowup commits the run's changes onto the pull request's head
@@ -364,13 +388,7 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 		renderPRTemplates(behavior.PullRequest.CommitTrailers, withLinks, missingKeyError, log))
 
 	// Pushing the PR's own branch name is a fast-forward of one new commit.
-	sha, err := req.forgeImpl.SCM().Commit(ctx, scm.CommitOpts{
-		RepoDir:     req.cloneDir,
-		Branch:      pr.headBranch,
-		Message:     commitMsg,
-		AuthorName:  behavior.CommitAuthorName,
-		AuthorEmail: behavior.CommitAuthorEmail,
-	})
+	sha, err := commitForDelivery(ctx, req, pr.headBranch, commitMsg)
 	if err != nil {
 		return fmt.Errorf("commit to %s: %w", pr.headBranch, err)
 	}
