@@ -183,8 +183,8 @@ var _ = Describe("Revising the text of a person's pull request from a chat", fun
 		Expect(storedPR().Body).To(Equal(revisedBody))
 		Expect(storedPR().Title).To(Equal(personTitle))
 		Expect(h.session(id).PullRequestWritten).To(Equal(&session.PullRequestText{
-			Title: personTitle, Body: revisedBody, Description: revisedBody,
-		}))
+			Body: revisedBody, Description: revisedBody,
+		}), "the request did not write the title, so the record does not claim it")
 		Expect(res.Message).To(ContainSubstring("At the user's request, kvarn replaced the pull request description"))
 		Expect(comments()).To(HaveLen(1))
 		Expect(comments()[0]).To(ContainSubstring("At the user's request, kvarn replaced the pull request description"))
@@ -213,6 +213,35 @@ var _ = Describe("Revising the text of a person's pull request from a chat", fun
 		Expect(storedPR().Body).To(Equal("The person's own description."))
 		Expect(comments()).To(HaveLen(3))
 		Expect(comments()[2]).To(ContainSubstring("The description was edited by hand, so this run left it as it is."))
+	})
+
+	It("keeps a title that --pr-text did not write from a later revision", func() {
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startOnPR(svc)
+
+		// The request changes only the description.
+		res := h.finalResult(id, submit(svc, id, true))
+		Expect(res.Outcome).To(Equal(session.SubmitDelivered))
+		revisedBody := "Shows the date a post was published.\n\nRun migration 279 and 280 first."
+		Expect(storedPR().Body).To(Equal(revisedBody))
+		Expect(storedPR().Title).To(Equal(personTitle))
+
+		// A later submit without the flag wants a new title too.
+		reviser.mu.Lock()
+		reviser.revise = func(in agent.PullRequestRevision) (*agent.Result, error) {
+			return &agent.Result{Title: "Renumber the migrations", Description: in.Description + "\n\nAlso renames the helper."}, nil
+		}
+		reviser.mu.Unlock()
+		h.turn(svc, id, "rename the helper")
+		res = h.finalResult(id, submit(svc, id, false))
+		Expect(res.Outcome).To(Equal(session.SubmitDelivered))
+		Expect(reviser.requests()).To(HaveLen(2))
+		Expect(storedPR().Title).To(Equal(personTitle), "the person's title stays")
+		Expect(storedPR().Body).To(Equal(revisedBody + "\n\nAlso renames the helper."))
+		Expect(h.session(id).PullRequestWritten.Title).To(BeEmpty())
+		Expect(comments()).To(HaveLen(2))
+		Expect(comments()[1]).To(ContainSubstring("Updated the pull request description to match the change as it is now."))
+		Expect(comments()[1]).NotTo(ContainSubstring("edited by hand"))
 	})
 
 	It("says that the text was not revised when the budget is spent", func() {

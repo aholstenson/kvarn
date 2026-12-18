@@ -53,8 +53,14 @@ type prRevision struct {
 // A revision the user asked for (prRevision.byRequest) ignores both rules,
 // because the user decided that the text must change. It is still a
 // revision of the current text, so what a person wrote stays where it is
-// still correct. The text it leaves becomes kvarn's record, so later
-// revisions follow the two rules again from that text.
+// still correct. Only a field that it wrote becomes kvarn's record, so later
+// revisions follow the two rules again from that text. A field that it did
+// not write keeps the record it had, because a person's text that the
+// request left as it was is still the person's.
+//
+// An empty field in the record means that kvarn has no record of that
+// field, for example the title of a person's pull request whose description
+// a request revised. Such a field is never kvarn's to change.
 //
 // Nothing here fails the run. The commit has already landed, and text that is
 // out of date is a smaller problem than a run reported as failed after its work
@@ -104,11 +110,16 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 		log.Warn("could not read the pull request; leaving its text alone", "error", err)
 		return failed("kvarn could not read the pull request")
 	}
-	titleOurs := written != nil && samePRText(current.Title, written.Title)
-	bodyOurs := written != nil && samePRText(current.Body, written.Body)
+	// A field with a record that the forge no longer holds was edited by
+	// hand. A field without a record was never kvarn's, so the note says
+	// nothing about it.
+	titleKnown := written != nil && written.Title != ""
+	bodyKnown := written != nil && written.Body != ""
+	titleOurs := titleKnown && samePRText(current.Title, written.Title)
+	bodyOurs := bodyKnown && samePRText(current.Body, written.Body)
 	if !titleOurs && !bodyOurs && !in.byRequest {
-		log.Info("leaving the pull request text alone: both fields were edited by hand")
-		return prRevisionNote(false, false, true, true)
+		log.Info("leaving the pull request text alone: no field is still the text kvarn wrote")
+		return prRevisionNote(false, false, titleKnown, bodyKnown)
 	}
 
 	// The revision starts from the description without its footer when the
@@ -169,20 +180,25 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 		log.Info("leaving the pull request text alone: it changed while the revision ran")
 		return failed("a person edited it while the agent revised it")
 	}
+	titleEdited, bodyEdited := titleKnown && !titleMayChange, bodyKnown && !bodyMayChange
 	if update.Title == nil && update.Body == nil {
+		// Nothing was written, so the record stays as it was: a request
+		// that found the text still accurate does not make a person's text
+		// kvarn's.
 		log.Info("pull request text is still accurate; leaving it as it is")
 		if in.byRequest {
-			record = &session.PullRequestText{Title: latest.Title, Body: latest.Body, Description: description}
 			return prRevisionRequestedNote(false, false)
 		}
-		return prRevisionNote(false, false, !titleMayChange, !bodyMayChange)
+		return prRevisionNote(false, false, titleEdited, bodyEdited)
 	}
 	if err := in.forgeImpl.UpdatePullRequest(ctx, update); err != nil {
 		log.Warn("failed to update the pull request text", "error", err)
 		return failed("the forge refused the update")
 	}
-	if in.byRequest {
-		record = &session.PullRequestText{Title: latest.Title, Body: latest.Body, Description: description}
+	// Only the fields written here go into the record. A request on a pull
+	// request without a record starts one with only those fields.
+	if record == nil {
+		record = &session.PullRequestText{}
 	}
 	if update.Title != nil {
 		record.Title = title
@@ -196,7 +212,7 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 	if in.byRequest {
 		return prRevisionRequestedNote(update.Title != nil, update.Body != nil)
 	}
-	return prRevisionNote(update.Title != nil, update.Body != nil, !titleMayChange, !bodyMayChange)
+	return prRevisionNote(update.Title != nil, update.Body != nil, titleEdited, bodyEdited)
 }
 
 // lastWrittenPRText returns the pull request text the newest session on record
