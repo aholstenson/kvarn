@@ -35,12 +35,14 @@ const (
 	chatGitRefPrefix = "refs/namespaces/" + chatGitNamespace + "/refs/heads/"
 )
 
-// chatGitRefreshInterval is how long a successful refresh stays fresh. git
+// chatGitRefreshInterval is how long the result of a refresh stays fresh. git
 // asks for the refs at the start of every fetch, pull, ls-remote and remote
 // update, and an agent often runs several of them one after the other. In
 // this interval they all get the refs of the last refresh, with no request
 // to the forge, and a branch that a person pushed is still visible to the
-// guest some seconds later.
+// guest some seconds later. A failure is kept for the same time, so a guest
+// cannot make the host ask a forge that is down as fast as it sends
+// requests.
 var chatGitRefreshInterval = 10 * time.Second
 
 // chatGitRefreshTimeout bounds one refresh. A fetch of the whole history of
@@ -79,10 +81,14 @@ type chatGitRemote struct {
 	log        *slog.Logger
 	handler    http.Handler
 
-	sf     singleflight.Group
-	mu     sync.Mutex
-	lastOK time.Time
-	now    func() time.Time
+	sf singleflight.Group
+	mu sync.Mutex
+	// last is when the newest refresh ended, and lastErr its error.
+	last    time.Time
+	lastErr error
+	// succeeded is set once a refresh of this process succeeded.
+	succeeded bool
+	now       func() time.Time
 }
 
 // newChatGitRemote makes the git endpoint of a chat that keeps its work in
@@ -124,26 +130,32 @@ func (g *chatGitRemote) Handler() http.Handler {
 
 // Refresh brings the branches the guest may see up to date with the forge.
 // Concurrent calls share one refresh, and a call within
-// chatGitRefreshInterval of a successful refresh does nothing. The refs that
-// a failed refresh leaves are still served by the next request that does
-// not fail.
+// chatGitRefreshInterval of the end of a refresh gets that refresh's result
+// and does not ask the forge. The refs that a failed refresh leaves are still
+// served by the next request that does not fail.
 func (g *chatGitRemote) Refresh(ctx context.Context) error {
 	ch := g.sf.DoChan("refresh", func() (any, error) {
 		g.mu.Lock()
-		last := g.lastOK
+		last, lastErr := g.last, g.lastErr
 		g.mu.Unlock()
 		if !last.IsZero() && g.now().Sub(last) < chatGitRefreshInterval {
-			return nil, nil
+			return nil, lastErr
 		}
 		rctx, cancel := context.WithTimeout(g.ctx, chatGitRefreshTimeout)
 		defer cancel()
 		start := time.Now()
-		if err := g.refresh(rctx); err != nil {
+		err := g.refresh(rctx)
+		// A refresh that the run's end stopped says nothing about the forge,
+		// so it is not kept.
+		if g.ctx.Err() == nil {
+			g.mu.Lock()
+			g.last, g.lastErr = g.now(), err
+			g.succeeded = g.succeeded || err == nil
+			g.mu.Unlock()
+		}
+		if err != nil {
 			return nil, err
 		}
-		g.mu.Lock()
-		g.lastOK = g.now()
-		g.mu.Unlock()
 		g.log.Debug("chat git remote refreshed", "duration", logging.Elapsed(start))
 		return nil, nil
 	})
@@ -219,7 +231,7 @@ func (g *chatGitRemote) refresh(ctx context.Context) error {
 		g.log.Info("chat git remote updated", "fetched", len(moved), "removed", len(gone))
 	}
 	g.mu.Lock()
-	first := g.lastOK.IsZero()
+	first := !g.succeeded
 	g.mu.Unlock()
 
 	if _, ok := want[g.baseBranch]; !ok {

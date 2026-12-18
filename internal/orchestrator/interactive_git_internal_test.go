@@ -243,6 +243,26 @@ var _ = Describe("chat git remote", func() {
 		Expect(errors.As(err, &pub)).To(BeFalse())
 	})
 
+	It("keeps a failure for the interval, so a guest cannot make it ask the forge again", func() {
+		g := newRemote(jobSpec{baseBranch: "main"})
+		fail := errors.New("the forge is down")
+		g.headBranch = func(context.Context) (string, error) {
+			headCalls.Add(1)
+			return "", fail
+		}
+		Expect(g.Refresh(ctx)).To(MatchError(fail))
+		Expect(g.Refresh(ctx)).To(MatchError(fail))
+		Expect(headCalls.Load()).To(Equal(int32(1)))
+
+		clock = clock.Add(chatGitRefreshInterval)
+		g.headBranch = func(context.Context) (string, error) {
+			headCalls.Add(1)
+			return "", nil
+		}
+		Expect(g.Refresh(ctx)).To(Succeed())
+		Expect(headCalls.Load()).To(Equal(int32(2)))
+	})
+
 	It("completes the clone's history when the merge base lies deeper than its depth", func() {
 		// A pull request whose branch parted from main several commits ago.
 		chatGitRun(work, "checkout", "-q", "main")
