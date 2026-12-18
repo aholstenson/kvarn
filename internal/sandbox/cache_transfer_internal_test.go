@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -302,9 +303,12 @@ var _ = Describe("The cache scripts as root in a guest", func() {
 	rm -rf -- "$1"; mkdir -p -- "$1"
 	rm -rf -- "$1"; ln -s -- "$2" "$1"
 done`, dir, target)
+		// runuser runs the loop in a child process, so the whole process
+		// group is stopped.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		Expect(cmd.Start()).To(Succeed())
 		return func() {
-			_ = cmd.Process.Kill()
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Wait()
 		}
 	}
