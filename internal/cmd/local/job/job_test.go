@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/agent"
+	"github.com/aholstenson/kvarn/internal/agent/coding"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	"github.com/aholstenson/kvarn/internal/taskui"
 )
@@ -340,5 +341,13 @@ var _ = Describe("shortArgs", func() {
 
 	It("leaves short single-line input alone", func() {
 		Expect(shortArgs(`{"a":1}`)).To(Equal(`{"a":1}`))
+	})
+})
+
+var _ = Describe("runWith", func() {
+	It("refuses resolve-conflicts before it boots anything", func() {
+		c := &Cmd{Diff: true}
+		err := c.runWith(context.Background(), runDeps{Mode: coding.ModeResolveConflicts, Stdout: io.Discard})
+		Expect(err).To(MatchError(ContainSubstring(`mode "resolve-conflicts" cannot run as a local job`)))
 	})
 })

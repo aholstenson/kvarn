@@ -131,6 +131,12 @@ func (c *Cmd) runWith(ctx context.Context, deps runDeps) error {
 	if mode == nil {
 		mode = coding.ModeAuto
 	}
+	// A local job gives its agent no git endpoint and takes the work out as a
+	// flat diff, so its agent does not commit. A merge is a commit with two
+	// parents, and the job has no base branch to fetch, so it cannot merge.
+	if mode.Name == coding.ModeResolveConflicts.Name {
+		return fmt.Errorf("mode %q cannot run as a local job: it merges the base branch of a pull request, and a local job cannot fetch or commit a merge; run it on the orchestrator", mode.Name)
+	}
 
 	// Attachments are read and checked before anything boots, by the same
 	// rules the orchestrator applies, so a bad file fails here at once.
