@@ -42,35 +42,79 @@ func prepareCacheTransferDir(ctx context.Context, proxy RunnerProxy) error {
 // The cache scripts take every path as an argument and never as part of the
 // script text: a cache path and a bucket name come from kvarn.yml, which a
 // branch can change, and the scripts run as root.
+//
+// Root follows a symlink in mkdir, chown, tar -C and the paths of the members
+// that tar extracts. The worktree and the kvarn home can hold symlinks that a
+// branch committed or that the agent made, so each script stops when a path
+// that root acts on is a symlink that root does not own. The symlinks of the
+// system, which root owns, stay usable.
 
-// cacheRestoreScript extracts the tarball $1 into the directory $2 as root
-// and gives the directories $3... to the kvarn user.
+// refusedCacheSymlink is the exit code of a cache script that found a symlink
+// that it must not follow as root.
+const refusedCacheSymlink = 3
+
+// cacheRefuseSymlinkFunc defines the shell function refuse_symlink. It exits
+// with refusedCacheSymlink when the path $1, or a directory above it, is a
+// symlink that root does not own.
+const cacheRefuseSymlinkFunc = `refuse_symlink() {
+	_d=$1
+	while :; do
+		if [ -n "$(find "$_d" -prune -type l ! -user 0 2>/dev/null)" ]; then
+			echo "$_d is a symlink that root does not own" >&2
+			exit 3
+		fi
+		[ "$_d" = / ] && break
+		_d=$(dirname -- "$_d")
+	done
+}
+`
+
+// cacheRestoreScript extracts the tarball $1 into the directory $2 as root.
+// $3... are the directories from the kvarn home down to $2, parent first
+// (OwnedDirs).
+//
+// The script makes each of these directories that does not exist and gives
+// it to the kvarn user, so that the job can write there. It changes the owner
+// only of a directory that it made: a directory that exists keeps its owner,
+// because a cache path that names a directory of the system must never give
+// that directory to the kvarn user. mkdir without -p does not make missing
+// parents as root, and chown -h changes a symlink that appears after the
+// check, never the directory that it points to.
 //
 // The extraction runs at boot, before any command of the agent's user, but
-// the worktree and the kvarn home can already hold symlinks that a branch
-// committed. Root would follow such a symlink for mkdir, chown and the
-// extraction, so the restore stops when the target or a directory above it
-// is a symlink that root does not own. The symlinks of the system, which root
-// owns, stay usable. chown -h does not follow a symlink either.
+// the worktree can already hold symlinks that a branch committed. GNU tar
+// follows a symlink that exists on disk in the path of a member, so the
+// script also stops when anything below $2 is a symlink that root does not
+// own.
 const cacheRestoreScript = `set -e
-tarball=$1 target=$2
+` + cacheRefuseSymlinkFunc + `tarball=$1 target=$2
 shift 2
-d=$target
-while :; do
-	if [ -n "$(find "$d" -prune -type l ! -user 0 2>/dev/null)" ]; then
-		echo "$d is a symlink that root does not own" >&2
+refuse_symlink "$target"
+if [ -e "$target" ]; then
+	link=$(find "$target" -type l ! -user 0 -print -quit)
+	if [ -n "$link" ]; then
+		echo "$link is a symlink that root does not own" >&2
 		exit 3
 	fi
-	[ "$d" = / ] && break
-	d=$(dirname -- "$d")
+fi
+for dir in "$@"; do
+	if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+		mkdir -- "$dir"
+		chown -h kvarn:kvarn -- "$dir"
+	fi
 done
-mkdir -p -- "$target"
-chown -h kvarn:kvarn -- "$@"
 tar -C "$target" --zstd --owner=kvarn --group=kvarn -xf "$tarball"
 rm -f -- "$tarball"`
 
 // cacheSaveScript archives the directory $1 into the tarball $2 as root.
+//
+// The agent's user can replace the cache directory, or a directory above it,
+// with a symlink before the save, and tar -C follows it. Then root would
+// archive a directory of the system into the cache. tar without -h stores a
+// symlink below $1 as a symlink and does not go into it, so only $1 and the
+// directories above it need the check.
 const cacheSaveScript = `set -e
+` + cacheRefuseSymlinkFunc + `refuse_symlink "$1"
 tar -C "$1" --zstd -cf "$2" .`
 
 // RestoreCache uploads cached tarballs to the guest and extracts them.
@@ -95,6 +139,11 @@ func RestoreCache(ctx context.Context, proxy RunnerProxy, provider cache.Provide
 		}
 
 		guestPath := layer.GuestPath
+		if err := project.CheckDataPath(guestPath); err != nil {
+			res.Reader.Close()
+			slog.Warn("refused to restore cache", "path", guestPath, "error", err)
+			continue
+		}
 		tmpFile := fmt.Sprintf("%s/%s.tar.zst", cacheTransferDir, tempName(layer.Key))
 
 		if err := prepareCacheTransferDir(ctx, proxy); err != nil {
@@ -110,12 +159,12 @@ func RestoreCache(ctx context.Context, proxy RunnerProxy, provider cache.Provide
 			continue
 		}
 
-		// The privileged mkdir -p creates any missing ancestors as root, so
-		// the extraction gives every directory in the chain below the kvarn
-		// home (not just the leaf) to the kvarn user: otherwise caching a
-		// nested path like /home/kvarn/.cache/nix would leave
-		// /home/kvarn/.cache root-owned, and the job's own writes there
-		// (e.g. Go creating .cache/go-build) would be denied.
+		// The script makes the missing directories of the whole chain below
+		// the kvarn home as root, not just the leaf, and gives each of them
+		// to the kvarn user: otherwise caching a nested path like
+		// /home/kvarn/.cache/nix would leave /home/kvarn/.cache root-owned,
+		// and the job's own writes there (e.g. Go creating
+		// .cache/go-build) would be denied.
 		args := append([]string{"-c", cacheRestoreScript, "sh", tmpFile, guestPath}, OwnedDirs(guestPath)...)
 		resp, err := proxy.Exec(ctx, &v1.ExecRequest{
 			Command:    "sh",
@@ -165,6 +214,9 @@ func SaveCache(ctx context.Context, proxy RunnerProxy, provider cache.Provider, 
 
 func saveCacheLayer(ctx context.Context, proxy RunnerProxy, provider cache.Provider, layer cache.Layer) error {
 	guestPath := layer.GuestPath
+	if err := project.CheckDataPath(guestPath); err != nil {
+		return fmt.Errorf("refused to save cache: %w", err)
+	}
 
 	// Check if the directory exists before trying to tar it.
 	resp, err := proxy.Exec(ctx, &v1.ExecRequest{
@@ -193,6 +245,9 @@ func saveCacheLayer(ctx context.Context, proxy RunnerProxy, provider cache.Provi
 	})
 	if err != nil {
 		return fmt.Errorf("create tarball: %w", err)
+	}
+	if resp.ExitCode == refusedCacheSymlink {
+		return fmt.Errorf("refused to archive: %s", strings.TrimSpace(resp.Stderr))
 	}
 	if resp.ExitCode != 0 {
 		return fmt.Errorf("tar failed (exit %d): %s", resp.ExitCode, resp.Stderr)
@@ -244,17 +299,19 @@ func tempName(key cache.Key) string {
 	return string(out) + "-" + key.InputKey
 }
 
-// OwnedDirs returns the directory chain that must be chowned to the kvarn user
-// after a privileged mkdir -p of guestPath: every path component below the
-// kvarn home directory, down to and including guestPath. This fixes ancestors
-// that mkdir -p created as root (e.g. /home/kvarn/.cache when caching
-// /home/kvarn/.cache/nix). For paths outside the home directory only the leaf
-// is returned — the caller cannot assume the kvarn user owns arbitrary system
-// directories, matching the prior leaf-only behavior for such paths.
+// OwnedDirs returns the directory chain that a privileged script makes for
+// guestPath and gives to the kvarn user: every path component below the kvarn
+// home directory, down to and including guestPath, parent first. A directory
+// that root makes for a nested path (e.g. /home/kvarn/.cache when caching
+// /home/kvarn/.cache/nix) must belong to the kvarn user too, or the job
+// cannot write beside the cached directory. For a path outside the home
+// directory only the leaf is returned, because the kvarn user must not get a
+// directory of the system. project.CheckDataPath refuses such a path before
+// any script runs.
 //
-// Exported because preview state transfers face the same problem with the same
-// answer: a declared state path several levels under the home directory is
-// created by the same privileged mkdir -p and needs the same chown chain.
+// Exported because preview state transfers face the same problem with the
+// same answer: a declared state path several levels under the home directory
+// needs the same chain.
 func OwnedDirs(guestPath string) []string {
 	if guestPath == project.GuestHome || !strings.HasPrefix(guestPath, project.GuestHome+"/") {
 		return []string{guestPath}

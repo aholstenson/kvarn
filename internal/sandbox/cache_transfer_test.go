@@ -156,7 +156,7 @@ var _ = Describe("RestoreCache", func() {
 		extractCalls := filterExecByCommand(runner.execCalls, "sh")
 		Expect(extractCalls).To(HaveLen(1))
 		Expect(extractCalls[0].Args[1]).To(ContainSubstring("tar"))
-		Expect(extractCalls[0].Args[1]).To(ContainSubstring(`chown -h kvarn:kvarn -- "$@"`))
+		Expect(extractCalls[0].Args[1]).To(ContainSubstring(`chown -h kvarn:kvarn -- "$dir"`))
 		Expect(extractCalls[0].Args[3:]).To(Equal([]string{
 			runner.streamToGuestCalls[0].DestPath, "/home/kvarn/go", "/home/kvarn/go",
 		}))
@@ -223,6 +223,17 @@ var _ = Describe("RestoreCache", func() {
 		Expect(string(runner.streamToGuestCalls[0].Data)).To(Equal("warm-bytes"))
 	})
 
+	It("does not restore into a path outside the kvarn home", func() {
+		for _, p := range []string{"/etc", "/", "/home/kvarn", "/home/kvarn/../../etc", "relative"} {
+			l := layerFor("user:x", "aaaa", p)
+			provider.restoreData[keyStr(l.Key)] = []byte("tar-bytes")
+
+			Expect(sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{l}, nil)).To(Succeed())
+		}
+		Expect(runner.streamToGuestCalls).To(BeEmpty())
+		Expect(filterExecByCommand(runner.execCalls, "sh")).To(BeEmpty())
+	})
+
 	It("skips on a miss", func() {
 		l := layerFor("go", "aaaa", "/home/kvarn/go")
 		err := sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{l}, nil)
@@ -279,6 +290,16 @@ var _ = Describe("SaveCache", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(runner.streamFromGuestCalls).To(BeEmpty())
 		Expect(filterExecByCommand(runner.execCalls, "sh")).To(BeEmpty())
+		Expect(provider.saved).To(BeEmpty())
+	})
+
+	It("does not archive a path outside the kvarn home", func() {
+		l := layerFor("user:etc", "aaaa", "/etc")
+		runner.streamFromGuestData = []byte("saved-tar")
+
+		err := sandbox.SaveCache(ctx, runner, provider, []cache.Layer{l}, nil)
+		Expect(err).To(MatchError(ContainSubstring("must be inside /home/kvarn")))
+		Expect(runner.execCalls).To(BeEmpty())
 		Expect(provider.saved).To(BeEmpty())
 	})
 
