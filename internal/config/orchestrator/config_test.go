@@ -109,6 +109,49 @@ trusted_public_keys = ["nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+
 		Expect(cfg.Repos.Dir).To(BeEmpty())
 	})
 
+	It("parses every guest_git field", func() {
+		dir := GinkgoT().TempDir()
+		path := filepath.Join(dir, "orchestrator.toml")
+		Expect(os.WriteFile(path, []byte(`
+[guest_git]
+allow_submodule_changes = true
+allow_other_identities = false
+allow_all_branches = true
+max_export_size = "512M"
+`), 0644)).To(Succeed())
+
+		cfg, err := orchcfg.Load(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.GuestGit.AllowSubmoduleChanges).To(HaveValue(BeTrue()))
+		Expect(cfg.GuestGit.AllowOtherIdentities).To(HaveValue(BeFalse()))
+		Expect(cfg.GuestGit.AllowAllBranches).To(HaveValue(BeTrue()))
+		Expect(cfg.GuestGit.MaxExportBytes()).To(Equal(int64(512 << 20)))
+	})
+
+	It("leaves guest_git unset and uses 1GiB when the table is absent", func() {
+		cfg, err := orchcfg.Load(filepath.Join(GinkgoT().TempDir(), "missing.toml"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.GuestGit.AllowSubmoduleChanges).To(BeNil())
+		Expect(cfg.GuestGit.AllowOtherIdentities).To(BeNil())
+		Expect(cfg.GuestGit.AllowAllBranches).To(BeNil())
+		Expect(cfg.GuestGit.MaxExportBytes()).To(Equal(int64(1 << 30)))
+	})
+
+	DescribeTable("refuses a max_export_size that is not a positive size",
+		func(size string) {
+			dir := GinkgoT().TempDir()
+			path := filepath.Join(dir, "orchestrator.toml")
+			Expect(os.WriteFile(path, []byte("[guest_git]\nmax_export_size = \""+size+"\"\n"), 0644)).To(Succeed())
+
+			_, err := orchcfg.Load(path)
+			Expect(err).To(MatchError(ContainSubstring("guest_git.max_export_size")))
+		},
+		Entry("no unit", "100"),
+		Entry("unknown unit", "1TB"),
+		Entry("zero", "0G"),
+		Entry("not a number", "big"),
+	)
+
 	It("returns parse errors with the path attached", func() {
 		dir := GinkgoT().TempDir()
 		path := filepath.Join(dir, "orchestrator.toml")

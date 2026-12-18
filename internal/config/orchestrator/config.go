@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 
 	"github.com/pelletier/go-toml/v2"
+
+	projconfig "github.com/aholstenson/kvarn/internal/project"
 )
 
 // Config is the parsed orchestrator.toml. Fields are pointers (where the zero
@@ -25,6 +27,54 @@ type Config struct {
 	Preview    Preview    `toml:"preview"`
 	// Interactive is the [interactive] table.
 	Interactive Interactive `toml:"interactive"`
+	// GuestGit is the [guest_git] table.
+	GuestGit GuestGit `toml:"guest_git"`
+}
+
+// DefaultMaxExportSize is the largest git bundle the host takes out of one
+// guest when [guest_git] max_export_size is not set.
+const DefaultMaxExportSize = "1GiB"
+
+// GuestGit mirrors the [guest_git] table: what the host accepts from the git
+// work of a chat's guest. The Allow fields are trust options. Each is off by
+// default, and the operator turns it on for the whole host here or for one
+// project in projects.toml; package internal/config/trust resolves the two
+// layers. Nil means the operator did not set the key.
+type GuestGit struct {
+	// AllowSubmoduleChanges accepts guest commits that add, remove or move a
+	// gitlink. A gitlink can point to any commit, and kvarn cannot check that
+	// commit.
+	AllowSubmoduleChanges *bool `toml:"allow_submodule_changes,omitempty"`
+	// AllowOtherIdentities accepts guest commits whose author or committer is
+	// not the configured commit author. Another identity hides who made the
+	// commit.
+	AllowOtherIdentities *bool `toml:"allow_other_identities,omitempty"`
+	// AllowAllBranches lets the guest fetch every branch of the repository,
+	// not only the branches its chat works with. More branches give the agent
+	// more to read.
+	AllowAllBranches *bool `toml:"allow_all_branches,omitempty"`
+	// MaxExportSize caps the git bundle the host takes out of one guest (e.g.
+	// "1GiB"). It is a limit, not a trust option, so it has no project
+	// override. Empty uses DefaultMaxExportSize.
+	MaxExportSize string `toml:"max_export_size,omitempty"`
+}
+
+// MaxExportBytes returns MaxExportSize in bytes, or DefaultMaxExportSize when
+// it is empty. A size that does not parse or is not positive is an error,
+// because a zero cap would refuse every export.
+func (g GuestGit) MaxExportBytes() (int64, error) {
+	size := g.MaxExportSize
+	if size == "" {
+		size = DefaultMaxExportSize
+	}
+	n, err := projconfig.ParseSize(size)
+	if err != nil {
+		return 0, fmt.Errorf("guest_git.max_export_size: %w", err)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("guest_git.max_export_size: %q must be greater than zero", size)
+	}
+	return n, nil
 }
 
 // Interactive mirrors the [interactive] table: how the orchestrator treats
@@ -278,6 +328,11 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	// No flag overrides max_export_size, so a bad value is refused here, at
+	// startup, and not at the first export of a chat.
+	if _, err := cfg.GuestGit.MaxExportBytes(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &cfg, nil
 }
