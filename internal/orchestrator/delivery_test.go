@@ -304,6 +304,7 @@ var _ = Describe("Delivery retries", func() {
 		Eventually(stateOf(id), 5*time.Second).Should(Equal(session.StateCompleted))
 		Expect(sessionOf(id)().PullRequestURL).To(Equal("https://github.com/test/repo/pull/1"))
 		Expect(forgeInst.prCalls).To(Equal(1))
-		Expect(pendingClones()).To(BeEmpty())
+		// The worker removes the clone after it records the outcome.
+		Eventually(pendingClones, 5*time.Second).Should(BeEmpty())
 	})
 })

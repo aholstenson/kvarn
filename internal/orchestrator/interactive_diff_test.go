@@ -166,7 +166,7 @@ var _ = Describe("Interactive session diffs and files", func() {
 
 		BeforeEach(func() {
 			h = &chatHarness{ctx: ctx, env: env}
-			DeferCleanup(orchestrator.SetChatGitRefreshIntervalForTest(0))
+			DeferCleanup(orchestrator.SetGitRefreshIntervalForTest(0))
 		})
 
 		// commitIn commits one file in the guest workspace dir as the agent.

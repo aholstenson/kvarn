@@ -444,16 +444,47 @@ func (m *mockSCM) Clone(ctx context.Context, opts scm.CloneOpts) error {
 			return err
 		}
 	}
+	// A real clone is a git repository on the cloned branch, and a run reads
+	// the commit it starts from out of it.
+	branch := opts.Branch
+	if branch == "" {
+		branch = "main"
+	}
+	for _, args := range [][]string{
+		{"-c", "init.defaultBranch=" + branch, "init", "-q"},
+		{"add", "-A"},
+		{"-c", "user.name=Test", "-c", "user.email=test@test.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = opts.Destination
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git %v: %w: %s", args, err, out)
+		}
+	}
 	return nil
 }
 
-// pushRecord is one push as the mock saw it, with the message of the commit
-// it carried.
+// pushRecord is one push as the mock saw it, with the commit it carried and
+// that commit's message.
 type pushRecord struct {
 	RepoDir   string
 	RemoteURL string
 	Branch    string
+	Commit    string
 	Message   string
+}
+
+// branchCommit reads the commit of branch in repoDir and its message, or
+// empty strings when the branch does not exist there.
+func branchCommit(repoDir, branch string) (sha, message string) {
+	cmd := exec.Command("git", "log", "-1", "--format=%H%n%B", "refs/heads/"+branch, "--")
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", ""
+	}
+	sha, message, _ = strings.Cut(strings.TrimRight(string(out), "\n"), "\n")
+	return sha, message
 }
 
 // mockCommitSHA is the commit the mock reports for a branch.
@@ -477,11 +508,16 @@ func (m *mockSCM) Push(ctx context.Context, opts scm.PushOpts) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pushCalls++
+	sha, message := branchCommit(opts.RepoDir, opts.Branch)
+	if msg, ok := m.messages[opts.Branch]; ok {
+		message = msg
+	}
 	m.lastPushOpts = pushRecord{
 		RepoDir:   opts.RepoDir,
 		RemoteURL: opts.RemoteURL,
 		Branch:    opts.Branch,
-		Message:   m.messages[opts.Branch],
+		Commit:    sha,
+		Message:   message,
 	}
 	m.lastPushToken = creds.APIToken()
 	if m.onPush != nil {

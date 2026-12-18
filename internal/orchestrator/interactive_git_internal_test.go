@@ -64,9 +64,9 @@ var _ = Describe("chat git remote", func() {
 		return chatGitRun(work, "rev-parse", "HEAD")
 	}
 
-	newRemote := func(spec jobSpec) *chatGitRemote {
+	newRemote := func(spec jobSpec) *gitRemote {
 		spec.proj = proj
-		g := svc.newChatGitRemote(ctx, spec, clone, func(context.Context) (string, error) {
+		g := svc.newGitRemote(ctx, spec, clone, func(context.Context) (string, error) {
 			headCalls.Add(1)
 			return head, nil
 		}, slog.Default())
@@ -149,7 +149,7 @@ var _ = Describe("chat git remote", func() {
 
 		Expect(g.Refresh(ctx)).To(Succeed())
 		Expect(nsBranches()).To(ConsistOf("main", "feature"))
-		Expect(gitscm.ResolveRef(ctx, clone, chatGitRefPrefix+"feature")).To(Equal(chatGitRun(work, "rev-parse", "feature")))
+		Expect(gitscm.ResolveRef(ctx, clone, originRefPrefix+"feature")).To(Equal(chatGitRun(work, "rev-parse", "feature")))
 		Expect(hasObject(clone, otherTip)).To(BeFalse())
 	})
 
@@ -160,11 +160,11 @@ var _ = Describe("chat git remote", func() {
 
 		newTip := commitOn("main", "c.txt", "feat: Add c")
 		chatGitRun(forgeDir, "update-ref", "-d", "refs/heads/feature")
-		clock = clock.Add(chatGitRefreshInterval)
+		clock = clock.Add(gitRefreshInterval)
 
 		Expect(g.Refresh(ctx)).To(Succeed())
 		Expect(nsBranches()).To(ConsistOf("main"))
-		Expect(gitscm.ResolveRef(ctx, clone, chatGitRefPrefix+"main")).To(Equal(newTip))
+		Expect(gitscm.ResolveRef(ctx, clone, originRefPrefix+"main")).To(Equal(newTip))
 	})
 
 	It("does not ask the forge again within the interval", func() {
@@ -173,15 +173,15 @@ var _ = Describe("chat git remote", func() {
 		Expect(g.Refresh(ctx)).To(Succeed())
 		Expect(headCalls.Load()).To(Equal(int32(1)))
 
-		clock = clock.Add(chatGitRefreshInterval)
+		clock = clock.Add(gitRefreshInterval)
 		Expect(g.Refresh(ctx)).To(Succeed())
 		Expect(headCalls.Load()).To(Equal(int32(2)))
 	})
 
 	It("shares one refresh between concurrent requests", func() {
-		prev := chatGitRefreshInterval
-		chatGitRefreshInterval = 0
-		DeferCleanup(func() { chatGitRefreshInterval = prev })
+		prev := gitRefreshInterval
+		gitRefreshInterval = 0
+		DeferCleanup(func() { gitRefreshInterval = prev })
 
 		release := make(chan struct{})
 		entered := make(chan struct{}, 1)
@@ -254,7 +254,7 @@ var _ = Describe("chat git remote", func() {
 		Expect(g.Refresh(ctx)).To(MatchError(fail))
 		Expect(headCalls.Load()).To(Equal(int32(1)))
 
-		clock = clock.Add(chatGitRefreshInterval)
+		clock = clock.Add(gitRefreshInterval)
 		g.headBranch = func(context.Context) (string, error) {
 			headCalls.Add(1)
 			return "", nil
@@ -277,7 +277,7 @@ var _ = Describe("chat git remote", func() {
 		g := newRemote(jobSpec{baseBranch: "main", pr: &prTarget{headBranch: "pr"}})
 		Expect(g.Refresh(ctx)).To(Succeed())
 
-		ok, err := gitscm.HasMergeBase(ctx, clone, "HEAD", chatGitRefPrefix+"main")
+		ok, err := gitscm.HasMergeBase(ctx, clone, "HEAD", originRefPrefix+"main")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
 	})

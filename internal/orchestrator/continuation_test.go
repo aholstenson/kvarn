@@ -400,10 +400,17 @@ var _ = Describe("StartJob continuing a pull request", func() {
 	})
 
 	It("counts the push as done when the head is already the run's own commit", func() {
-		// An earlier attempt pushed and never learned that it had: the head the
-		// delivery reads is the commit it was about to push.
-		mockForgeInst.movedHeadSHA = mockCommitSHA("kvarn/add-a-helper")
-		mockForgeInst.moveHeadAfterCall = 2
+		// The first attempt pushed and never learned that it had: the push
+		// lands, its answer is lost, and the head the retry reads is the
+		// commit it was about to push again.
+		DeferCleanup(orchestrator.SetDeliveryBackoffForTest(20 * time.Millisecond))
+		mockScm.pushErrs = []error{unreachable}
+		mockScm.onPush = func(rec pushRecord) {
+			mockForgeInst.mu.Lock()
+			defer mockForgeInst.mu.Unlock()
+			mockForgeInst.movedHeadSHA = rec.Commit
+			mockForgeInst.moveHeadAfterCall = mockForgeInst.getPRCalls
+		}
 
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
@@ -411,7 +418,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
 		mockScm.mu.Lock()
 		defer mockScm.mu.Unlock()
-		Expect(mockScm.pushCalls).To(Equal(0))
+		Expect(mockScm.pushCalls).To(Equal(1))
 		Expect(mockForgeInst.commentCalls).To(Equal(1))
 	})
 

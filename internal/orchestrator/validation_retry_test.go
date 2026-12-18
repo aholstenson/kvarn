@@ -206,6 +206,7 @@ var _ = Describe("StartJob validation retry", func() {
 		// tracked file on its second attempt (i.e. the first retry) — so
 		// ChangedFiles sees the diff and the PR submission path runs.
 		mockScm.files = map[string][]byte{
+			"seed.txt":  []byte("seed\n"),
 			"kvarn.yml": []byte("validation:\n  required:\n    - name: Marker\n      run: grep -q fixed seed.txt\n"),
 		}
 		ag.onRun = func(attempt int, workingDir string, _ string) error {
@@ -232,14 +233,14 @@ var _ = Describe("StartJob validation retry", func() {
 		Expect(mockForgeInst.prCalls).To(Equal(1))
 	})
 
-	It("submits work the agent committed in the workspace", func() {
-		// Agents are free to run git themselves. The changes are measured
-		// against the commit the workspace booted at, so committing does not
-		// hide them from submission.
-		var pushed []byte
-		mockScm.onPush = func(opts pushRecord) {
-			pushed, _ = os.ReadFile(filepath.Join(opts.RepoDir, "seed.txt"))
+	It("delivers the commit the agent made in the workspace as it is", func() {
+		var pushed pushRecord
+		var pushedSeed string
+		mockScm.onPush = func(rec pushRecord) {
+			pushed = rec
+			pushedSeed = gitIn(rec.RepoDir, "show", rec.Commit+":seed.txt")
 		}
+		var agentCommit string
 		ag.onRun = func(attempt int, workingDir string, _ string) error {
 			if attempt != 0 {
 				return nil
@@ -249,7 +250,7 @@ var _ = Describe("StartJob validation retry", func() {
 			}
 			for _, args := range [][]string{
 				{"add", "-A"},
-				{"-c", "user.email=a@a", "-c", "user.name=a", "commit", "-m", "agent commit"},
+				{"-c", "user.email=kvarn@noreply", "-c", "user.name=kvarn", "-c", "commit.gpgsign=false", "commit", "-m", "agent commit"},
 			} {
 				c := exec.Command("git", args...)
 				c.Dir = workingDir
@@ -257,6 +258,7 @@ var _ = Describe("StartJob validation retry", func() {
 					return fmt.Errorf("git %v: %s: %w", args, out, err)
 				}
 			}
+			agentCommit = gitIn(workingDir, "rev-parse", "HEAD")
 			return nil
 		}
 
@@ -269,8 +271,9 @@ var _ = Describe("StartJob validation retry", func() {
 		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
 
 		Expect(mockForgeInst.prCalls).To(Equal(1))
-		Expect(string(pushed)).To(Equal("seed\nagent\n"),
-			"the committed content must reach the host clone that gets pushed")
+		Expect(pushed.Commit).To(Equal(agentCommit), "the agent's commit is pushed unchanged")
+		Expect(pushed.Message).To(Equal("agent commit"))
+		Expect(pushedSeed).To(Equal("seed\nagent"))
 	})
 
 	It("fails the session when the retry cap is exhausted", func() {

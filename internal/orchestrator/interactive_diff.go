@@ -174,7 +174,7 @@ func upstreamTip(ctx context.Context, w sessionWork) string {
 	if w.baseBranch == "" {
 		return ""
 	}
-	tip, err := gitscm.ResolveRef(ctx, w.clonePath, chatGitRefPrefix+w.baseBranch)
+	tip, err := gitscm.ResolveRef(ctx, w.clonePath, originRefPrefix+w.baseBranch)
 	if err != nil {
 		return ""
 	}

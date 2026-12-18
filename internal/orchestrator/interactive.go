@@ -128,7 +128,7 @@ type interactiveRun struct {
 	conv    agent.InteractiveConversation
 	// git is the chat's git endpoint, the guest's origin. It is made once,
 	// when the clone path is final, and every VM of the run gets its handler.
-	git *chatGitRemote
+	git *gitRemote
 
 	// started is set once start has attached the first VM. Before it, the run
 	// counts as busy, the same as a one-shot job that clones and boots.
@@ -1147,8 +1147,8 @@ func (r *interactiveRun) persist(ctx context.Context) (string, error) {
 		return fail(fmt.Errorf("store the conversation: %w", err))
 	}
 	// The new pair is stored, so the refs that keep its commits move to it.
-	// A failure only leaves them at the pair before: chatHeadRef and
-	// chatWIPRef keep the new commits.
+	// A failure only leaves them at the pair before: workHeadRef and
+	// workWIPRef keep the new commits.
 	if err := setStoredRefs(ctx, r.clonePath, head, snap.WIP); err != nil {
 		log.Warn("failed to record the stored head", "error", err)
 	}

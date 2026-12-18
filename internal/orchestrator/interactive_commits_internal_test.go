@@ -94,7 +94,7 @@ var _ = Describe("what a guest says its workspace is", func() {
 	})
 
 	It("accepts a head that the bundle brought, with its WIP on top", func() {
-		chatGitRun(dir, "update-ref", chatImportPrefix+"head", head)
+		chatGitRun(dir, "update-ref", guestImportPrefix+"head", head)
 		Expect(verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: head, WIP: wip}, []string{base})).To(Succeed())
 	})
 
@@ -103,18 +103,18 @@ var _ = Describe("what a guest says its workspace is", func() {
 	})
 
 	It("refuses a WIP commit whose parent is not the head", func() {
-		chatGitRun(dir, "update-ref", chatImportPrefix+"head", head)
+		chatGitRun(dir, "update-ref", guestImportPrefix+"head", head)
 		err := verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: head, WIP: otherWIP}, nil)
 		Expect(err).To(MatchError(ContainSubstring("only parent")))
 	})
 
 	It("refuses a head that is neither in the bundle nor known", func() {
 		err := verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: secret}, []string{head})
-		Expect(err).To(MatchError(ContainSubstring("not a commit of this chat")))
+		Expect(err).To(MatchError(ContainSubstring("not a commit of this run")))
 	})
 
 	It("refuses a head that differs from the one the bundle brought", func() {
-		chatGitRun(dir, "update-ref", chatImportPrefix+"head", head)
+		chatGitRun(dir, "update-ref", guestImportPrefix+"head", head)
 		err := verifyGuestSnapshot(ctx, dir, sandbox.WorkspaceSnapshot{Head: base}, []string{head})
 		Expect(err).To(MatchError(ContainSubstring("bundle names the head")))
 	})

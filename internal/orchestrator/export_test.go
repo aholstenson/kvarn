@@ -89,11 +89,11 @@ func SetPreviewReadyForTest(attempts int, interval time.Duration) func() {
 	return func() { previewReadyAttempts, previewReadyInterval = prevAttempts, prevInterval }
 }
 
-// SetChatGitRefreshIntervalForTest replaces how long a refresh of a chat's
+// SetGitRefreshIntervalForTest replaces how long a refresh of a chat's
 // git endpoint stays fresh. It returns a function that restores the previous
 // value.
-func SetChatGitRefreshIntervalForTest(d time.Duration) func() {
-	prev := chatGitRefreshInterval
-	chatGitRefreshInterval = d
-	return func() { chatGitRefreshInterval = prev }
+func SetGitRefreshIntervalForTest(d time.Duration) func() {
+	prev := gitRefreshInterval
+	gitRefreshInterval = d
+	return func() { gitRefreshInterval = prev }
 }

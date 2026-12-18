@@ -58,6 +58,9 @@ type preparedRun struct {
 	// preview is a chat's preview decision with its addresses for this boot.
 	// It is off for every run that is not a chat.
 	preview chatPreviewPlan
+	// git is the git endpoint that the VM serves as the guest's origin, or
+	// nil when the run has none.
+	git *gitRemote
 }
 
 // prepareOpts are the parts of preparation that differ between kinds of run.
@@ -72,10 +75,16 @@ type prepareOpts struct {
 	// noMerge leaves the base branch out of a continuation's clone, so the
 	// agent gets no merge tools.
 	noMerge bool
-	// git is a chat's git endpoint. Its first refresh runs before the boot,
-	// the VM serves its handler, and the guest's origin points at it. Nil
-	// for a batch job.
-	git *chatGitRemote
+	// git is the run's git endpoint. Its first refresh runs before the
+	// boot, the VM serves its handler, and the guest's origin points at it.
+	// A chat always has one. A batch run has one only when its mode writes
+	// changes (see gitOnlyWhenWriting).
+	git *gitRemote
+	// gitOnlyWhenWriting drops git when the resolved mode does not write
+	// changes. A read-only batch run makes no commits, so it gets no
+	// endpoint. The mode is known only after the clone, so the caller
+	// cannot decide this itself.
+	gitOnlyWhenWriting bool
 
 	// rehydrate boots a fresh VM for an interactive session from its durable
 	// host clone instead of starting a run from the forge. Nil for a normal
@@ -220,6 +229,9 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		log.Error("mode cannot run from here", "error", err)
 		return nil, err
 	}
+	if opts.gitOnlyWhenWriting && !mode.WritesChanges() {
+		opts.git = nil
+	}
 	// Which attachments go into the first message is settled before the VM
 	// boots, so a file the model refuses fails the run while that is cheap,
 	// and the task message can say where each file is. A continuation lists
@@ -263,8 +275,9 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		mergeBaseSHA = s.prepareMergeBase(ctx, proj, cloneURL, cloneDir, branch, spec.baseBranch, creds, log)
 		stopMergeBase()
 	}
-	// A chat's branches go into the clone before the transfer too, so the
-	// guest's first fetch from its git endpoint only gets what changed since.
+	// The branches of the git endpoint go into the clone before the
+	// transfer, so the guest's first fetch from it only gets what changed
+	// since.
 	if opts.git != nil {
 		stopMergeBase := timing.Measure(boottime.MergeBase)
 		opts.git.populate(ctx)
@@ -321,6 +334,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		rc:                rc,
 		sandbox:           sess,
 		preview:           previewPlan,
+		git:               opts.git,
 	}, nil
 }
 
@@ -376,6 +390,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		rc:         &repocontext.RepoContext{},
 		sandbox:    sess,
 		preview:    previewPlan,
+		git:        opts.git,
 	}, nil
 }
 
@@ -400,9 +415,9 @@ type bootOpts struct {
 	// preview, when on, boots the VM of a chat that serves a preview: it gets
 	// the `preview.network` egress, and the site URLs are in its environment.
 	preview chatPreviewPlan
-	// git, when set, is the chat's git endpoint: the VM serves it on its
+	// git, when set, is the run's git endpoint: the VM serves it on its
 	// gateway, and the guest's origin points at it.
-	git *chatGitRemote
+	git *gitRemote
 	// restoreWIP, when set, is a commit whose tree the guest's worktree gets
 	// after the checkout, before the setup steps run.
 	restoreWIP string

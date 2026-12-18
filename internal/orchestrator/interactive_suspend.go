@@ -752,7 +752,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 	if checkpoint != head {
 		wip = checkpoint
 	}
-	if err := setChatRefs(r.termCtx, r.clonePath, head, wip); err != nil {
+	if err := setWorkRefs(r.termCtx, r.clonePath, head, wip); err != nil {
 		lease.Release()
 		return err
 	}

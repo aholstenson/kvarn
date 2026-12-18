@@ -23,8 +23,9 @@ import (
 type deliveryRequest struct {
 	mode      *coding.Mode
 	sessionID string
-	// sandbox is where the changes come from: the run's VM, or for an
-	// interactive submit the difference between two commits.
+	// sandbox lists the changes to deliver: the difference between the
+	// commit the forge has and the work in the clone (see
+	// readyCommits.prepare). Nil when the run has no commits to deliver.
 	sandbox   changeSource
 	forgeImpl forge.Forge
 	proj      *project.Project
@@ -61,20 +62,16 @@ type deliveryRequest struct {
 	// does not build on. Nil means every name is free.
 	branchTaken func(branch string) bool
 	worklog     []worklogEntry
-	// checkpoints is how many commits the run already recorded in the clone — a
-	// merge, or the commits of a chat's agent. A run that made one has
-	// something to push even when its trailing diff is empty.
-	checkpoints int
 	// ownCommits says that HEAD of the clone already holds the commits to
 	// deliver, which the agent made itself. They are pushed as they are. Only
-	// changes left in the worktree get a commit of their own, titled
+	// changes that the agent did not commit get a commit of their own, titled
 	// leftoverCommitTitle, because the summary describes all the work and not
 	// that commit.
 	ownCommits bool
-	// commitTree, when set, is the exact tree of the commit to deliver: the
-	// delivery commits it onto the clone's HEAD from objects only, and never
-	// reads the worktree. A chat sets it, because its work was checked as
-	// that tree. Empty commits the worktree, as a batch run does.
+	// commitTree is the exact tree of the work to deliver: the delivery
+	// commits it onto the clone's HEAD from objects only, and never reads
+	// the worktree, because the work was checked as that tree. When HEAD
+	// already has the tree, nothing is committed.
 	commitTree string
 	// valResult is the last validation pass, reported alongside the result so a
 	// comment says which steps ran and how they went. Nil when the mode skips
@@ -92,10 +89,9 @@ type deliveryRequest struct {
 	log      *slog.Logger
 }
 
-// changeSource is what delivery reads the run's changes from.
+// changeSource lists the files that a delivery changes.
 type changeSource interface {
 	ChangedFiles(ctx context.Context) ([]string, error)
-	ExtractChanges(ctx context.Context, destDir string) error
 }
 
 // deliverySinkOrder is the order sinks are attempted in, which is not the order
@@ -104,8 +100,8 @@ type changeSource interface {
 var deliverySinkOrder = []coding.Sink{coding.SinkNewPullRequest, coding.SinkFollowUpCommit, coding.SinkPRComment}
 
 // prepareDelivery turns the run's output into a delivery plan for the mode's
-// sinks: it takes the changes out of the VM, commits them in the clone, and
-// writes down everything the publish steps will send. It returns nil when there
+// sinks: it commits what the agent did not commit in the clone, and writes
+// down everything the publish steps will send. It returns nil when there
 // is nothing to deliver.
 //
 // Only the publish steps talk to the forge. Everything here is local, so an
@@ -213,14 +209,17 @@ func (s *Service) prepareDelivery(ctx context.Context, req deliveryRequest) (*de
 // the push, the pull request and the comment that goes with it.
 func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest, plan *deliveryPlan) error {
 	log := req.log
-	// Check if there are any changes. A commit the run already recorded counts:
-	// a run that only merged its base branch has an empty trailing diff and a
-	// merge commit that must still reach the forge.
+	if req.sandbox == nil || req.commitTree == "" {
+		return fmt.Errorf("mode %q delivers commits, but the run has no work to commit", req.mode.Name)
+	}
+	// Check if there are any changes. The agent's own commits count: a run
+	// that only merged its base branch can have no changed files and still
+	// have a merge commit that must reach the forge.
 	changedFiles, err := req.sandbox.ChangedFiles(ctx)
 	if err != nil {
 		return fmt.Errorf("check changed files for submission: %w", err)
 	}
-	if len(changedFiles) == 0 && req.checkpoints == 0 {
+	if len(changedFiles) == 0 && !req.ownCommits {
 		log.Info("no changes to submit")
 		return nil
 	}
@@ -232,11 +231,6 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 	body := req.agentResult.Description
 
 	s.sessionMgr.UpdateState(ctx, req.sessionID, session.StateSubmitting, "Submitting changes")
-
-	// Extract changes from VM to host clone dir.
-	if err := req.sandbox.ExtractChanges(ctx, req.cloneDir); err != nil {
-		return fmt.Errorf("extract changes from VM: %w", err)
-	}
 
 	behavior := req.behavior
 	// The commit message and PR body share one body so the PR shows the same
@@ -320,24 +314,14 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 	return nil
 }
 
-// commitForDelivery makes the commit a delivery pushes on branch, with
-// message, as the configured commit author. With req.commitTree it is that
-// exact tree on top of the clone's HEAD; otherwise it is what the clone's
-// worktree holds.
+// commitForDelivery points branch at the commit a delivery pushes: the
+// exact tree req.commitTree on top of the clone's HEAD, with message, as the
+// configured commit author. When HEAD already has that tree, it is HEAD.
 func commitForDelivery(ctx context.Context, req deliveryRequest, branch, message string) (string, error) {
-	if req.commitTree != "" {
-		return gitscm.CommitTree(ctx, gitscm.TreeCommitOpts{
-			RepoDir:     req.cloneDir,
-			Branch:      branch,
-			Tree:        req.commitTree,
-			Message:     message,
-			AuthorName:  req.behavior.CommitAuthorName,
-			AuthorEmail: req.behavior.CommitAuthorEmail,
-		})
-	}
-	return req.forgeImpl.SCM().Commit(ctx, scm.CommitOpts{
+	return gitscm.CommitTree(ctx, gitscm.TreeCommitOpts{
 		RepoDir:     req.cloneDir,
 		Branch:      branch,
+		Tree:        req.commitTree,
 		Message:     message,
 		AuthorName:  req.behavior.CommitAuthorName,
 		AuthorEmail: req.behavior.CommitAuthorEmail,
@@ -350,23 +334,21 @@ func commitForDelivery(ctx context.Context, req deliveryRequest, branch, message
 func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan *deliveryPlan, extras *deliveryExtras) error {
 	log := req.log
 	pr := req.pr
-	// The VM cloned the PR head, so the changed set is the follow-up delta. A
-	// merge-only run has none and a merge commit waiting in the clone, so a
-	// commit already recorded counts as something to submit.
+	if req.sandbox == nil || req.commitTree == "" {
+		return fmt.Errorf("mode %q delivers commits, but the run has no work to commit", req.mode.Name)
+	}
+	// The VM cloned the PR head, so the changed set is the follow-up delta.
+	// The agent's own commits count as something to submit.
 	changedFiles, err := req.sandbox.ChangedFiles(ctx)
 	if err != nil {
 		return fmt.Errorf("check changed files for submission: %w", err)
 	}
-	if len(changedFiles) == 0 && req.checkpoints == 0 {
+	if len(changedFiles) == 0 && !req.ownCommits {
 		log.Info("no changes to submit")
 		return nil
 	}
 
 	s.sessionMgr.UpdateState(ctx, req.sessionID, session.StateSubmitting, "Submitting changes")
-
-	if err := req.sandbox.ExtractChanges(ctx, req.cloneDir); err != nil {
-		return fmt.Errorf("extract changes from VM: %w", err)
-	}
 
 	behavior := req.behavior
 	title := req.agentResult.Title
@@ -394,7 +376,8 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 	commitMsg = coding.ApplyTrailers(commitMsg,
 		renderPRTemplates(behavior.PullRequest.CommitTrailers, withLinks, missingKeyError, log))
 
-	// Pushing the PR's own branch name is a fast-forward of one new commit.
+	// Pushing the PR's own branch name is a fast-forward: the agent's
+	// commits build on the head the run started from.
 	sha, err := commitForDelivery(ctx, req, pr.headBranch, commitMsg)
 	if err != nil {
 		return fmt.Errorf("commit to %s: %w", pr.headBranch, err)

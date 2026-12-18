@@ -48,6 +48,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/sandbox/cache"
 	"github.com/aholstenson/kvarn/internal/sandbox/transfer"
 	"github.com/aholstenson/kvarn/internal/scm"
+	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/scm/mirror"
 	"github.com/aholstenson/kvarn/internal/session"
 	"github.com/aholstenson/kvarn/internal/vm"
@@ -375,10 +376,6 @@ type Sandbox interface {
 	ChangedFiles(ctx context.Context) ([]string, error)
 	// GetBaseCommit returns the revision change detection measures against.
 	GetBaseCommit() string
-	ExtractChanges(ctx context.Context, destDir string) error
-	// SetBaseCommit moves the revision change detection measures against, which
-	// is what a checkpoint does once the work so far has become a commit.
-	SetBaseCommit(sha string)
 	SaveCache(ctx context.Context) error
 	Close()
 }
@@ -1458,10 +1455,21 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	}
 	defer os.RemoveAll(cloneDir)
 
+	// A run whose mode writes changes gets a git endpoint as the guest's
+	// origin, and its agent commits its own work. prepareRun drops the
+	// endpoint for a read-only mode.
+	remote := s.newGitRemote(ctx, spec, cloneDir, func(context.Context) (string, error) {
+		if spec.pr != nil {
+			return spec.pr.headBranch, nil
+		}
+		return "", nil
+	}, log)
 	prep, err := s.prepareRun(ctx, spec, prepareOpts{
-		cloneDir:     cloneDir,
-		modeName:     modeName,
-		userDefaults: userDefaults,
+		cloneDir:           cloneDir,
+		modeName:           modeName,
+		userDefaults:       userDefaults,
+		git:                remote,
+		gitOnlyWhenWriting: true,
 	}, log)
 	if err != nil {
 		s.failRun(termCtx, rootCtx, sessionID, err)
@@ -1485,6 +1493,25 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 
 	worklog := &worklogCollector{}
 
+	// The commit the run started from: the guest checked it out, and the
+	// agent's commits build on it.
+	runStart, err := gitscm.ResolveRef(ctx, cloneDir, "HEAD")
+	if err != nil && prep.git != nil {
+		log.Error("could not read the commit the run starts from", "error", err)
+		s.failRun(termCtx, rootCtx, sessionID, fmt.Errorf("read the commit the run starts from: %w", err))
+		return
+	}
+	var gitWork *agent.GitWork
+	if prep.git != nil {
+		gitWork = &agent.GitWork{
+			BaseBranch:    spec.baseBranch,
+			RecentCommits: recentSubjects(ctx, cloneDir, spec.baseBranch, runStart, log),
+		}
+		if spec.pr != nil {
+			gitWork.HeadBranch = spec.pr.headBranch
+		}
+	}
+
 	agentCtx := &agent.Context{
 		ProjectName: proj.Name,
 		RepoURL:     proj.RepoURL,
@@ -1500,6 +1527,7 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		// Only the files the plan chose; the task message says which they are.
 		PromptAttachments: promptAttachments,
 		OnProgress:        s.makeProgressHandler(ctx, sessionID, worklog),
+		GitWork:           gitWork,
 	}
 
 	// Run the agent; if it modifies files and the project has validation
@@ -1538,8 +1566,17 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		log:        log,
 	}
 	var agentText string
+	// The validation fixes of every round share one limit, so a history fix
+	// that leads back to the validation gives it no new retries.
+	validationFixes := 0
 	if conv != nil {
-		loop.fix = func(ctx context.Context, _ int, followup string) error {
+		loop.fix = func(ctx context.Context, attempt int, followup string) error {
+			if attempt > 0 {
+				validationFixes++
+			}
+			if followup != "" && gitWork != nil {
+				followup += "\n\n" + fixCommitSentence
+			}
 			var err error
 			agentText, err = conv.Run(ctx, followup)
 			// Persist partial cost regardless of success: spend up to a
@@ -1552,8 +1589,7 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 			return nil
 		}
 	}
-	outcome, err := loop.run(ctx, s)
-	if err != nil {
+	failLoop := func(err error) {
 		var runErr *agentRunError
 		var valErr *validationRunError
 		switch {
@@ -1569,7 +1605,68 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		default:
 			s.sessionMgr.Fail(termCtx, sessionID, err)
 		}
+	}
+	outcome, err := loop.run(ctx, s)
+	if err != nil {
+		failLoop(err)
 		return
+	}
+
+	// The agent commits its own work, and the delivery pushes those commits.
+	// The host takes them out of the guest and checks them before anything
+	// else happens. A problem gets one fix for each kind, then the run fails
+	// with nothing delivered. A fix can change any file, so its result goes
+	// through the validation again.
+	var work *batchWork
+	if prep.git != nil && conv != nil && forgeImpl != nil && !outcome.requiredFailed {
+		work = &batchWork{
+			s:        s,
+			sb:       sess,
+			cloneDir: cloneDir,
+			start:    runStart,
+			policy:   commitPolicyFor(prBehavior, prep.git),
+			log:      log,
+		}
+		for {
+			if err := work.sync(ctx); err != nil {
+				log.Error("could not take the agent's work", "error", err)
+				s.failRun(termCtx, rootCtx, sessionID, err)
+				return
+			}
+			fix, refusal, err := work.check(ctx, !tracker.OverBudget())
+			if err != nil {
+				log.Error("could not check the agent's commits", "error", err)
+				s.failRun(termCtx, rootCtx, sessionID, err)
+				return
+			}
+			if refusal != "" {
+				log.Error("the agent's commits cannot be delivered", "reason", refusal)
+				s.failRun(termCtx, rootCtx, sessionID, errors.New(refusal))
+				return
+			}
+			if fix == "" {
+				break
+			}
+			s.sessionMgr.UpdateState(ctx, sessionID, session.StateRunning, "Fixing the agent's commits")
+			_, err = conv.Run(ctx, fix)
+			s.sessionMgr.UpdateCost(termCtx, sessionID, tracker.Snapshot())
+			if err != nil {
+				log.Error("agent failed", "error", err)
+				failLoop(&agentRunError{err})
+				return
+			}
+			loop.skipFirstFix = true
+			loop.maxRetries = max(0, costLimits.MaxValidationRetries-validationFixes)
+			if outcome, err = loop.run(ctx, s); err != nil {
+				failLoop(err)
+				return
+			}
+			if outcome.requiredFailed {
+				// The verdict is delivered without the changes.
+				work = nil
+				break
+			}
+		}
 	}
 	valResult, requiredFailed := outcome.result, outcome.requiredFailed
 
@@ -1618,10 +1715,9 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 	if userPrompt == "" {
 		userPrompt = agentPrompt
 	}
-	plan, extras, prepareErr := s.prepareDelivery(ctx, deliveryRequest{
+	req := deliveryRequest{
 		mode:        mode,
 		sessionID:   sessionID,
-		sandbox:     sess,
 		forgeImpl:   forgeImpl,
 		proj:        proj,
 		cfg:         cfg,
@@ -1642,7 +1738,20 @@ func (s *Service) runJob(rootCtx context.Context, cancelJob context.CancelCauseF
 		cost:             tracker.Snapshot(),
 		behavior:         prBehavior,
 		log:              log,
-	})
+	}
+	var prepareErr error
+	if work != nil {
+		prepareErr = work.ready().prepare(ctx, cloneDir, &req)
+	}
+	var plan *deliveryPlan
+	var extras *deliveryExtras
+	if prepareErr == nil {
+		plan, extras, prepareErr = s.prepareDelivery(ctx, req)
+	}
+	// The commit to push must hold exactly the work that passed the checks.
+	if prepareErr == nil && plan != nil && plan.Push != nil && work != nil {
+		prepareErr = checkDeliveredTree(ctx, cloneDir, plan.Push.Commit, work.validatedTree)
+	}
 
 	// Final cost snapshot. The agent has already populated the session with
 	// its partial snapshot above; this one captures any tail work, and the

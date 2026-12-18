@@ -349,11 +349,12 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 		return err
 	}
 	r.mu.Lock()
-	checkpoint, head := r.checkpoint, r.head
-	// The agent's own commits are delivered as they are. Without any, the
-	// workspace becomes one squash commit, as for a chat whose guest makes
-	// no commits.
-	ownCommits := r.syncsGit() && head != parent
+	work := readyCommits{from: parent, head: r.head, checkpoint: r.checkpoint}
+	// A chat whose agent does not commit delivers one squash commit of the
+	// workspace.
+	if !r.syncsGit() {
+		work.head = parent
+	}
 	texts := make([]string, len(r.requests))
 	var requestsThrough int64
 	for i, req := range r.requests {
@@ -365,26 +366,19 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 	worklog := r.worklog.snapshot()
 
 	if r.mode.WritesChanges() {
-		paths, err := gitscm.ChangedPaths(r.termCtx, r.clonePath, parent, checkpoint)
+		paths, err := gitscm.ChangedPaths(r.termCtx, r.clonePath, parent, work.checkpoint)
 		if err != nil {
 			return fmt.Errorf("compare with the last submit: %w", err)
 		}
-		if len(paths) == 0 && !ownCommits {
+		if len(paths) == 0 && work.head == parent {
 			r.endSubmit(submitID, session.SubmitNothingNew, "Nothing new to submit")
 			return nil
 		}
 	}
 
-	// The copy's HEAD is the last submitted commit, and the delivery commits
-	// the tree of the newest checkpoint on top of it: the squash of every
-	// turn since. With the agent's own commits, HEAD is the agent's head
-	// instead, so the delivery commits only what the agent left uncommitted,
-	// or nothing when the head already has that tree.
-	//
-	// The commit is made from objects only (gitscm.CommitTree), and the copy
-	// has no checkout. So no host git config, .gitattributes filter,
-	// end-of-line conversion or .gitignore rule acts on the guest's content,
-	// and the pushed tree is the tree that the submit checked.
+	// The delivery works in a copy of the clone (see readyCommits.prepare):
+	// the squash of every turn since the last submit, or the agent's own
+	// commits with what it left uncommitted on top.
 	copyDir, err := s.deliveries.newCloneDir()
 	if err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
@@ -398,17 +392,6 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 	if err := gitscm.CopyRepo(r.termCtx, r.clonePath, copyDir); err != nil {
 		return fmt.Errorf("prepare the delivery: %w", err)
 	}
-	tip := parent
-	if ownCommits {
-		tip = head
-	}
-	if err := gitscm.DetachHead(r.termCtx, copyDir, tip); err != nil {
-		return fmt.Errorf("prepare the delivery: %w", err)
-	}
-	checkpoints := 0
-	if ownCommits {
-		checkpoints = 1
-	}
 
 	// A revision of the pull request text is a model call, which a spent
 	// budget does not allow.
@@ -419,10 +402,9 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 	} else {
 		reviser, _ = conv.(agent.PullRequestReviser)
 	}
-	plan, extras, err := s.prepareDelivery(r.ctx, deliveryRequest{
+	req := deliveryRequest{
 		mode:           r.mode,
 		sessionID:      r.id,
-		sandbox:        &commitChanges{repoDir: copyDir, from: parent, to: checkpoint},
 		forgeImpl:      r.fr.impl,
 		proj:           r.spec.proj,
 		cfg:            r.cfg,
@@ -443,13 +425,14 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 			_, err := gitscm.ResolveRef(r.termCtx, r.clonePath, abandonedRefPrefix+branch)
 			return err == nil
 		},
-		cost:        r.tracker.Snapshot(),
-		behavior:    r.prBehavior,
-		ownCommits:  ownCommits,
-		commitTree:  checkpoint,
-		checkpoints: checkpoints,
-		log:         log,
-	})
+		cost:     r.tracker.Snapshot(),
+		behavior: r.prBehavior,
+		log:      log,
+	}
+	if err := work.prepare(r.termCtx, copyDir, &req); err != nil {
+		return err
+	}
+	plan, extras, err := s.prepareDelivery(r.ctx, req)
 	if err != nil {
 		return err
 	}
@@ -480,7 +463,7 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 		// it in its history now, so the agent's next commits build on what
 		// the forge gets, and nothing is left to commit. When this fails,
 		// the agent can still merge the commit from origin later.
-		if r.syncsGit() && plan.Push.Commit != head {
+		if r.syncsGit() && plan.Push.Commit != work.head {
 			if err := r.adoptHostCommit(r.termCtx, sb, plan.Push.Commit); err != nil {
 				log.Warn("the guest did not take the commit the host made", "commit", plan.Push.Commit, "error", err)
 			}
@@ -523,13 +506,6 @@ func (r *interactiveRun) remindToCommit(sb Sandbox) error {
 	return nil
 }
 
-// historyFixes records which kinds of history problem a submit already gave
-// the agent a fix turn for. Each kind gets one. regiven records that the
-// submit already tried to give the guest a delivered commit again.
-type historyFixes struct {
-	history, commits, regiven bool
-}
-
 // checkHistory checks the agent's history before a submit delivers it: it
 // must contain the commit that the forge has from the last submit, and its
 // new commits must pass the commit checks. It runs no turn itself. It
@@ -542,10 +518,10 @@ func (r *interactiveRun) checkHistory(sb Sandbox, fixes *historyFixes) (fix, ref
 	if err != nil {
 		return "", "", err
 	}
-	head, _ := r.currentHead()
-	ok, err := gitscm.IsAncestor(ctx, r.clonePath, from, head)
+	head, wip := r.currentHead()
+	ok, violations, err := checkGuestHistory(ctx, r.clonePath, from, head, wip, r.originTips(ctx), commitPolicyFor(r.prBehavior, r.git))
 	if err != nil {
-		return "", "", fmt.Errorf("compare with the last submit: %w", err)
+		return "", "", err
 	}
 	if !ok && !fixes.regiven {
 		// The guest can lack the commit only because it never got it. Then
@@ -567,10 +543,6 @@ func (r *interactiveRun) checkHistory(sb Sandbox, fixes *historyFixes) (fix, ref
 		fixes.history = true
 		return rewrittenHistoryMessage(from), "", nil
 	}
-	violations, err := r.checkAgentCommits(ctx, from)
-	if err != nil {
-		return "", "", err
-	}
 	if len(violations) > 0 {
 		if fixes.commits || r.tracker.OverBudget() {
 			return "", "Submit refused: kvarn does not accept these commits:\n" + describeViolations(violations), nil
@@ -579,22 +551,6 @@ func (r *interactiveRun) checkHistory(sb Sandbox, fixes *historyFixes) (fix, ref
 		return violationsMessage(violations), "", nil
 	}
 	return "", "", nil
-}
-
-// checkDeliveredTree makes sure that the commit a submit pushes holds the
-// work that passed the submit's checks: its tree must be validatedTree. A
-// difference means that something changed the work after the checks, and
-// that work must not reach the forge unchecked.
-func checkDeliveredTree(ctx context.Context, repoDir, commit, validatedTree string) error {
-	tree, err := gitscm.TreeOf(ctx, repoDir, commit)
-	if err != nil {
-		return fmt.Errorf("read the commit to deliver: %w", err)
-	}
-	if tree != validatedTree {
-		return fmt.Errorf("the commit to deliver (%s) does not hold the work that passed validation (tree %s, want %s); submit again",
-			shortSHA(commit), shortSHA(tree), shortSHA(validatedTree))
-	}
-	return nil
 }
 
 // currentCheckpoint returns the newest checkpoint commit.
@@ -630,20 +586,6 @@ func (r *interactiveRun) submitBase() (string, *prTarget, error) {
 	}
 	return parent, pr, nil
 }
-
-// commitChanges is the change between two commits of a delivery copy, in the
-// shape the delivery path reads from a sandbox. The delivery commits the tree
-// of the newer commit from objects, so there is nothing to extract.
-type commitChanges struct {
-	repoDir  string
-	from, to string
-}
-
-func (c *commitChanges) ChangedFiles(ctx context.Context) ([]string, error) {
-	return gitscm.ChangedPaths(ctx, c.repoDir, c.from, c.to)
-}
-
-func (c *commitChanges) ExtractChanges(context.Context, string) error { return nil }
 
 // noteInteractiveDelivery records how an interactive session's delivery
 // ended. The session is not finished by it: a live run shows the note when it

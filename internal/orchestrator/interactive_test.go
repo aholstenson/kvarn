@@ -1122,7 +1122,7 @@ preview:
 
 		It("points the guest's origin at the chat's git endpoint and tells the agent about it", func() {
 			serveGit = true
-			DeferCleanup(orchestrator.SetChatGitRefreshIntervalForTest(0))
+			DeferCleanup(orchestrator.SetGitRefreshIntervalForTest(0))
 			var mu sync.Mutex
 			var chatGit *agent.GitWork
 			chat.inTurn = func(_ context.Context, actx *agent.Context) {
@@ -1164,9 +1164,25 @@ preview:
 			Expect(gitIn(ws, "rev-parse", "refs/remotes/origin/main")).To(Equal(newTip))
 		})
 
-		It("gives a one-shot job no git endpoint and no git context", func() {
+		It("gives a one-shot job that writes changes a git endpoint and its git context", func() {
 			boot()
 			resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "batch work"})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(resp.SessionId, session.StateCompleted)
+
+			Expect(bootOpts).To(HaveLen(1))
+			Expect(bootOpts[0].GitHandler).NotTo(BeNil())
+			Expect(chat.batchContext()).NotTo(BeNil())
+			gw := chat.batchContext().GitWork
+			Expect(gw).NotTo(BeNil())
+			Expect(gw.BaseBranch).To(Equal("main"))
+			Expect(gw.HeadBranch).To(BeEmpty())
+			Expect(gw.RecentCommits).To(Equal([]string{"initial"}))
+		})
+
+		It("gives a read-only one-shot job no git endpoint and no git context", func() {
+			boot()
+			resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "look around", Mode: "research"})
 			Expect(err).NotTo(HaveOccurred())
 			settlesAs(resp.SessionId, session.StateCompleted)
 
