@@ -1153,6 +1153,16 @@ message InterruptSessionResponse {
 // response; exactly one of them per submit is final.
 message SubmitSessionRequest {
   string session_id = 1;
+  // Lets this submit revise the title and description of the session's pull
+  // request also where a person wrote or edited them. Without it, kvarn
+  // revises only text that it wrote and that nobody changed since. The agent
+  // revises the current text: it keeps what is still correct and changes
+  // what the work made wrong or incomplete. After the revision, kvarn records
+  // the text as its own, so later submits revise it while nobody edits it.
+  // It has no effect on a submit that opens a new pull request, or when the
+  // project's forge settings turn the revision of pull request text off. A
+  // session whose budget is spent cannot revise, and the submit says so.
+  bool revise_pull_request_text = 2;
 }
 
 message SubmitSessionResponse {

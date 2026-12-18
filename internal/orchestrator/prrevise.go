@@ -23,6 +23,9 @@ type prRevision struct {
 	cloneURL  string
 	creds     scm.CredentialSource
 	reviser   agent.PullRequestReviser
+	// byRequest marks a revision the user asked for with the submit. It may
+	// change text that a person wrote.
+	byRequest bool
 	// footer renders the operator's footer for a revised title and
 	// description, so the footer a revised body carries is rendered against the
 	// text it sits under, the same way a new pull request's is.
@@ -47,17 +50,32 @@ type prRevision struct {
 //     kvarn last wrote there. A person who edits the title keeps their title,
 //     and the body is still revised if it is untouched.
 //
+// A revision the user asked for (prRevision.byRequest) ignores both rules,
+// because the user decided that the text must change. It is still a
+// revision of the current text, so what a person wrote stays where it is
+// still correct. The text it leaves becomes kvarn's record, so later
+// revisions follow the two rules again from that text.
+//
 // Nothing here fails the run. The commit has already landed, and text that is
 // out of date is a smaller problem than a run reported as failed after its work
 // was delivered.
 func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) string {
 	log := in.log
+	// failed is the line for a revision that could not finish. A revision
+	// the user asked for must say that it did not happen; a revision on its
+	// own keeps quiet, as the text simply stays.
+	failed := func(reason string) string {
+		if in.byRequest {
+			return prRevisionSkippedNote(reason)
+		}
+		return ""
+	}
 	written, err := s.lastWrittenPRText(ctx, in.project, in.pr.ref)
 	if err != nil {
 		log.Warn("could not look up the pull request text kvarn wrote; leaving it alone", "error", err)
-		return ""
+		return failed("kvarn could not read its record of the text")
 	}
-	if written == nil {
+	if written == nil && !in.byRequest {
 		log.Info("leaving the pull request text alone: no session on record wrote it")
 		return ""
 	}
@@ -66,9 +84,16 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 	// session on the pull request always holds it. Retention prunes old
 	// sessions first, and a pull request that stays active must not lose its
 	// record because the session that opened it was pruned.
-	record := *written
+	var record *session.PullRequestText
+	if written != nil {
+		cp := *written
+		record = &cp
+	}
 	defer func() {
-		if err := s.sessionMgr.SetPullRequestWritten(context.WithoutCancel(ctx), in.sessionID, record); err != nil {
+		if record == nil {
+			return
+		}
+		if err := s.sessionMgr.SetPullRequestWritten(context.WithoutCancel(ctx), in.sessionID, *record); err != nil {
 			log.Warn("failed to record the pull request text", "error", err)
 		}
 	}()
@@ -77,22 +102,24 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 	current, err := in.forgeImpl.GetPullRequest(ctx, getOpts)
 	if err != nil {
 		log.Warn("could not read the pull request; leaving its text alone", "error", err)
-		return ""
+		return failed("kvarn could not read the pull request")
 	}
-	titleOurs := samePRText(current.Title, written.Title)
-	bodyOurs := samePRText(current.Body, written.Body)
-	if !titleOurs && !bodyOurs {
+	titleOurs := written != nil && samePRText(current.Title, written.Title)
+	bodyOurs := written != nil && samePRText(current.Body, written.Body)
+	if !titleOurs && !bodyOurs && !in.byRequest {
 		log.Info("leaving the pull request text alone: both fields were edited by hand")
 		return prRevisionNote(false, false, true, true)
 	}
 
 	// The revision starts from the description without its footer when the
-	// body is still kvarn's. A body a person edited is shown as it is, as
-	// context for the title only.
-	description := written.Description
-	if !bodyOurs {
-		description = current.Body
+	// body is still kvarn's. A body a person edited is shown as it is: as
+	// context for the title only, or, when the user asked for the revision,
+	// as the text to revise.
+	description := withoutWrittenFooter(current.Body, written)
+	if bodyOurs {
+		description = written.Description
 	}
+	titleMayChange, bodyMayChange := titleOurs || in.byRequest, bodyOurs || in.byRequest
 	diff, err := in.forgeImpl.GetPullRequestDiff(ctx, getOpts)
 	if err != nil {
 		log.Warn("could not read the pull request diff; revising without it", "error", err)
@@ -105,7 +132,7 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 	})
 	if err != nil {
 		log.Warn("could not revise the pull request text; leaving it alone", "error", err)
-		return ""
+		return failed("the agent could not write the revised text")
 	}
 
 	// Read again before writing. The revision was a model call, and a person
@@ -113,17 +140,17 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 	latest, err := in.forgeImpl.GetPullRequest(ctx, getOpts)
 	if err != nil {
 		log.Warn("could not read the pull request again; leaving its text alone", "error", err)
-		return ""
+		return failed("kvarn could not read the pull request")
 	}
-	titleOurs = titleOurs && samePRText(latest.Title, written.Title)
-	bodyOurs = bodyOurs && samePRText(latest.Body, written.Body)
+	titleMayChange = titleMayChange && samePRText(latest.Title, current.Title)
+	bodyMayChange = bodyMayChange && samePRText(latest.Body, current.Body)
 
 	update := forge.UpdatePROpts{RepoURL: in.cloneURL, PRRef: in.pr.ref, Credentials: in.creds}
 	title := strings.TrimSpace(revised.Title)
 	// The footer renders against the title the pull request will carry, which
 	// is the person's own when the title is not kvarn's to change.
 	finalTitle := latest.Title
-	if titleOurs && title != "" && !samePRText(title, latest.Title) {
+	if titleMayChange && title != "" && !samePRText(title, latest.Title) {
 		update.Title = &title
 		finalTitle = title
 	}
@@ -131,18 +158,31 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 	// run that wrote it, so it differs on every run, and a body rewritten only
 	// to change it would be noise in the pull request's history.
 	body := coding.ApplyFooter(revised.Description, in.footer(finalTitle, revised.Description))
-	if bodyOurs && strings.TrimSpace(revised.Description) != "" &&
-		!samePRText(revised.Description, written.Description) {
+	if bodyMayChange && strings.TrimSpace(revised.Description) != "" &&
+		!samePRText(revised.Description, description) {
 		update.Body = &body
 	}
 
+	if in.byRequest && (!titleMayChange || !bodyMayChange) {
+		// A person changed the text while the revision ran. Their change is
+		// newer than the request, so nothing is written.
+		log.Info("leaving the pull request text alone: it changed while the revision ran")
+		return failed("a person edited it while the agent revised it")
+	}
 	if update.Title == nil && update.Body == nil {
 		log.Info("pull request text is still accurate; leaving it as it is")
-		return prRevisionNote(false, false, !titleOurs, !bodyOurs)
+		if in.byRequest {
+			record = &session.PullRequestText{Title: latest.Title, Body: latest.Body, Description: description}
+			return prRevisionRequestedNote(false, false)
+		}
+		return prRevisionNote(false, false, !titleMayChange, !bodyMayChange)
 	}
 	if err := in.forgeImpl.UpdatePullRequest(ctx, update); err != nil {
 		log.Warn("failed to update the pull request text", "error", err)
-		return ""
+		return failed("the forge refused the update")
+	}
+	if in.byRequest {
+		record = &session.PullRequestText{Title: latest.Title, Body: latest.Body, Description: description}
 	}
 	if update.Title != nil {
 		record.Title = title
@@ -152,8 +192,11 @@ func (s *Service) revisePullRequestText(ctx context.Context, in prRevision) stri
 		record.Description = revised.Description
 	}
 	log.Info("updated the pull request text",
-		"title", update.Title != nil, "description", update.Body != nil)
-	return prRevisionNote(update.Title != nil, update.Body != nil, !titleOurs, !bodyOurs)
+		"title", update.Title != nil, "description", update.Body != nil, "by_request", in.byRequest)
+	if in.byRequest {
+		return prRevisionRequestedNote(update.Title != nil, update.Body != nil)
+	}
+	return prRevisionNote(update.Title != nil, update.Body != nil, !titleMayChange, !bodyMayChange)
 }
 
 // lastWrittenPRText returns the pull request text the newest session on record
@@ -200,6 +243,45 @@ func prRevisionNote(titleUpdated, bodyUpdated, titleEdited, bodyEdited bool) str
 		parts = append(parts, fmt.Sprintf("The %s %s edited by hand, so this run left %s.", edited, verb, pronoun))
 	}
 	return strings.Join(parts, " ")
+}
+
+// prRevisionRequestedNote is the line the follow-up comment carries about a
+// revision the user asked for. It names the request, because without it a
+// reader of the pull request cannot tell why kvarn changed text that a
+// person wrote.
+func prRevisionRequestedNote(titleUpdated, bodyUpdated bool) string {
+	if updated := prFieldNames(titleUpdated, bodyUpdated); updated != "" {
+		return fmt.Sprintf("At the user's request, kvarn replaced the pull request %s "+
+			"with a revision that matches the change as it is now.", updated)
+	}
+	return "At the user's request, kvarn checked the pull request title and description. " +
+		"They still match the change, so they stay as they are."
+}
+
+// prRevisionSkippedNote is the line for a revision the user asked for that
+// did not happen, with the reason.
+func prRevisionSkippedNote(reason string) string {
+	return fmt.Sprintf("The pull request title and description were not revised as the user asked: %s.", reason)
+}
+
+// withoutWrittenFooter removes the footer kvarn added under its last
+// description from body, when body still ends with it. A person who edits a
+// description kvarn wrote usually keeps that footer, and a revision of the
+// body must not carry it as text, because a new footer goes under the
+// revised description.
+func withoutWrittenFooter(body string, written *session.PullRequestText) string {
+	if written == nil {
+		return body
+	}
+	footer := strings.TrimSpace(strings.TrimPrefix(normalizePRText(written.Body), normalizePRText(written.Description)))
+	if footer == "" || footer == normalizePRText(written.Body) {
+		return body
+	}
+	text := normalizePRText(body)
+	if !strings.HasSuffix(text, footer) {
+		return body
+	}
+	return strings.TrimSpace(strings.TrimSuffix(text, footer))
 }
 
 func prFieldNames(title, body bool) string {

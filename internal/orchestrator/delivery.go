@@ -97,7 +97,21 @@ type pullRequestStep struct {
 // follow-up commit landed on in step with that commit. It needs the run's
 // agent, which only the first attempt has, so a delivery that resumes later
 // leaves the text as it is.
-type reviseStep struct{}
+type reviseStep struct {
+	// ByRequest marks a revision the user asked for with the submit. It may
+	// change text that a person wrote, which a revision on its own never
+	// does. It is stored with the plan, so that an attempt after a restart
+	// still knows of the request and can say that the text was not revised.
+	ByRequest bool `json:"by_request,omitempty"`
+	// Skipped, when set, says why a revision the user asked for cannot run
+	// at all, for example a spent budget. The step then only reports it.
+	Skipped string `json:"skipped,omitempty"`
+}
+
+// revisionResumedReason is why a revision the user asked for did not run in
+// a delivery attempt after the first. Only the first attempt has the agent
+// that writes the text.
+const revisionResumedReason = "the delivery was retried, and only its first attempt can ask the agent for the text"
 
 // commentKind says which comment a commentStep posts.
 type commentKind string
@@ -317,7 +331,11 @@ func (s *Service) publish(
 	}
 
 	if plan.Revise != nil && !p.Revised {
-		if extras != nil && extras.reviser != nil {
+		switch {
+		case plan.Revise.Skipped != "":
+			log.Info("leaving the pull request text alone", "reason", plan.Revise.Skipped)
+			p.Note = prRevisionSkippedNote(plan.Revise.Skipped)
+		case extras != nil && extras.reviser != nil:
 			p.Note = s.revisePullRequestText(ctx, prRevision{
 				sessionID: plan.SessionID,
 				project:   plan.Project,
@@ -326,11 +344,15 @@ func (s *Service) publish(
 				cloneURL:  env.cloneURL,
 				creds:     env.creds,
 				reviser:   extras.reviser,
+				byRequest: plan.Revise.ByRequest,
 				footer:    extras.footer,
 				log:       log,
 			})
-		} else {
+		default:
 			log.Info("leaving the pull request text alone: the delivery resumed after the run that could revise it")
+			if plan.Revise.ByRequest {
+				p.Note = prRevisionSkippedNote(revisionResumedReason)
+			}
 		}
 		p.Revised = true
 		if err := save(); err != nil {

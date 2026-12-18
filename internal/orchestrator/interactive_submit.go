@@ -18,6 +18,13 @@ import (
 	"github.com/aholstenson/kvarn/internal/session"
 )
 
+// submitOptions are the choices that a user makes for one submit.
+type submitOptions struct {
+	// revisePRText lets the submit revise the title and description of the
+	// session's pull request also where a person wrote or edited them.
+	revisePRText bool
+}
+
 // errSubmitStopped is a submit whose validation fix turn did not end with a
 // reply: the agent asked a question, was interrupted, or failed.
 var errSubmitStopped = errors.New("the agent did not finish fixing the validation failures")
@@ -76,7 +83,7 @@ const (
 //
 // Every way out of submit reports one SubmitResult for submitID, except a
 // hand-off to the delivery worker, which then reports the outcome itself.
-func (r *interactiveRun) submit(submitID string) {
+func (r *interactiveRun) submit(submitID string, opts submitOptions) {
 	s, log := r.s, r.log
 	end := func(outcome session.SubmitOutcome, msg string) {
 		r.endSubmit(submitID, outcome, msg)
@@ -239,7 +246,7 @@ func (r *interactiveRun) submit(submitID string) {
 		}
 	}
 
-	if err := r.deliver(submitID, sb, conv, result, outcome, validatedTree); err != nil {
+	if err := r.deliver(submitID, opts, sb, conv, result, outcome, validatedTree); err != nil {
 		log.Error("submit failed", "error", err)
 		end(session.SubmitFailed, "Submit failed: "+err.Error())
 	}
@@ -335,7 +342,7 @@ func (r *interactiveRun) summarize(conv agent.InteractiveConversation) *agent.Re
 // worker reports its own outcome through noteInteractiveDelivery.
 // validatedTree is the tree that the last validation and history check saw;
 // the commit to push must have exactly that tree.
-func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome, validatedTree string) error {
+func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome, validatedTree string) error {
 	s, log := r.s, r.log
 	parent, pr, err := r.submitBase()
 	if err != nil {
@@ -406,27 +413,32 @@ func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.Interac
 	// A revision of the pull request text is a model call, which a spent
 	// budget does not allow.
 	var reviser agent.PullRequestReviser
-	if !r.tracker.OverBudget() {
+	reviserMissing := ""
+	if r.tracker.OverBudget() {
+		reviserMissing = "the session's budget is spent"
+	} else {
 		reviser, _ = conv.(agent.PullRequestReviser)
 	}
 	plan, extras, err := s.prepareDelivery(r.ctx, deliveryRequest{
-		mode:        r.mode,
-		sessionID:   r.id,
-		sandbox:     &commitChanges{repoDir: copyDir, from: parent, to: checkpoint},
-		forgeImpl:   r.fr.impl,
-		proj:        r.spec.proj,
-		cfg:         r.cfg,
-		agentResult: result,
-		baseBranch:  r.branch,
-		cloneURL:    r.fr.cloneURL,
-		cloneDir:    copyDir,
-		creds:       r.fr.creds,
-		pr:          pr,
-		userPrompt:  requests,
-		metadata:    r.spec.metadata,
-		worklog:     worklog,
-		reviser:     reviser,
-		valResult:   outcome.result,
+		mode:           r.mode,
+		sessionID:      r.id,
+		sandbox:        &commitChanges{repoDir: copyDir, from: parent, to: checkpoint},
+		forgeImpl:      r.fr.impl,
+		proj:           r.spec.proj,
+		cfg:            r.cfg,
+		agentResult:    result,
+		baseBranch:     r.branch,
+		cloneURL:       r.fr.cloneURL,
+		cloneDir:       copyDir,
+		creds:          r.fr.creds,
+		pr:             pr,
+		userPrompt:     requests,
+		metadata:       r.spec.metadata,
+		worklog:        worklog,
+		reviser:        reviser,
+		revisePRText:   opts.revisePRText,
+		reviserMissing: reviserMissing,
+		valResult:      outcome.result,
 		branchTaken: func(branch string) bool {
 			_, err := gitscm.ResolveRef(r.termCtx, r.clonePath, abandonedRefPrefix+branch)
 			return err == nil
@@ -659,6 +671,11 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 		msg = "Submitted"
 		if url != "" {
 			msg = "Submitted: " + url
+		}
+		// The user asked for the revision of the pull request text, so the
+		// result says what came of it.
+		if plan.Revise != nil && plan.Revise.ByRequest && plan.Progress.Note != "" {
+			msg += ". " + plan.Progress.Note
 		}
 	case attemptCancelled:
 		outcome = session.SubmitCancelled

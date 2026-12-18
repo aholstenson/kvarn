@@ -219,7 +219,7 @@ func (s *Service) SubmitSession(ctx context.Context, req *v1.SubmitSessionReques
 	if err != nil {
 		return nil, err
 	}
-	submitID, err := run.requestSubmit()
+	submitID, err := run.requestSubmit(submitOptions{revisePRText: req.RevisePullRequestText})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err.Error())
 	}

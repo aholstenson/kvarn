@@ -43,6 +43,13 @@ type deliveryRequest struct {
 	// reviser revises the pull request's title and description after a
 	// follow-up commit. Nil when the run's agent cannot.
 	reviser agent.PullRequestReviser
+	// revisePRText is the user's request to revise the pull request's title
+	// and description with this delivery, also where a person wrote them. It
+	// matters only for a follow-up commit.
+	revisePRText bool
+	// reviserMissing says why reviser is nil, for the note that a requested
+	// revision did not run. Empty means that the agent cannot revise.
+	reviserMissing string
 	// userPrompt is what the requester asked for, quoted back in the comment a
 	// delivery posts.
 	userPrompt string
@@ -403,9 +410,24 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 
 	// Only a commit that changed files can make the pull request's text out of
 	// date. A run that only merged its base branch adds nothing the text
-	// describes.
-	if behavior.PullRequest.UpdateOnFollowUp && req.reviser != nil && len(changedFiles) > 0 {
-		plan.Revise = &reviseStep{}
+	// describes, unless the user asked for the revision.
+	switch {
+	case len(changedFiles) == 0 && !req.revisePRText:
+	case !behavior.PullRequest.UpdateOnFollowUp:
+		// The operator's setting is stronger than the user's request.
+		if req.revisePRText {
+			plan.Revise = &reviseStep{ByRequest: true, Skipped: "the project's forge settings turn the revision off"}
+		}
+	case req.reviser == nil:
+		if req.revisePRText {
+			reason := req.reviserMissing
+			if reason == "" {
+				reason = "the agent cannot revise pull request text"
+			}
+			plan.Revise = &reviseStep{ByRequest: true, Skipped: reason}
+		}
+	default:
+		plan.Revise = &reviseStep{ByRequest: req.revisePRText}
 		extras.reviser = req.reviser
 		extras.footer = func(title, description string) string {
 			data := withLinks

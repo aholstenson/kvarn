@@ -297,6 +297,8 @@ type runCommand struct {
 	reason string
 	// submitID identifies a submit in the SubmitResult events it reports.
 	submitID string
+	// submitOpts are the user's choices for a submit.
+	submitOpts submitOptions
 	// done, when set, is closed after the loop has handled the command.
 	done chan struct{}
 }
@@ -739,7 +741,7 @@ func (r *interactiveRun) loop() {
 			if err := r.ensureLive(resumeReasonSubmit); err != nil {
 				r.endSubmit(cmd.submitID, session.SubmitFailed, "Submit failed: the session could not resume: "+err.Error())
 			} else {
-				r.submit(cmd.submitID)
+				r.submit(cmd.submitID, cmd.submitOpts)
 			}
 		case commandSuspend:
 			r.suspend(cmd.reason)
@@ -1298,7 +1300,7 @@ func (r *interactiveRun) interrupt() bool {
 // requestSubmit puts a submit in the mailbox when the session waits for input
 // with nothing else to do, and returns the ID its SubmitResult events carry.
 // It returns why it refused otherwise.
-func (r *interactiveRun) requestSubmit() (string, error) {
+func (r *interactiveRun) requestSubmit(opts submitOptions) (string, error) {
 	if r.s.deliveries.owns(r.id) {
 		return "", errors.New("the previous submit is still being delivered; wait for it to finish")
 	}
@@ -1317,7 +1319,7 @@ func (r *interactiveRun) requestSubmit() (string, error) {
 	r.busy = activitySubmit
 	r.mu.Unlock()
 	id := newSubmitID()
-	if err := r.push(runCommand{kind: commandSubmit, submitID: id}); err != nil {
+	if err := r.push(runCommand{kind: commandSubmit, submitID: id, submitOpts: opts}); err != nil {
 		r.mu.Lock()
 		r.busy = activityIdle
 		r.mu.Unlock()
