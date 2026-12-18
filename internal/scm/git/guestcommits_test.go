@@ -336,3 +336,51 @@ var _ = Describe("Bundles", func() {
 		Expect(scmgit.VerifyBundle(ctx, host, path)).NotTo(Succeed())
 	})
 })
+
+var _ = Describe("CreateBundle", func() {
+	var (
+		ctx   context.Context
+		tmp   string
+		host  string
+		guest string
+		base  string
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		tmp = GinkgoT().TempDir()
+		host = filepath.Join(tmp, "host")
+		runGit(tmp, "init", "-q", "-b", "main", host)
+		writeFile(host, "a.txt", "a\n")
+		base = commitAs(host, "base")
+
+		guest = filepath.Join(tmp, "guest")
+		runGit(tmp, "clone", "-q", host, guest)
+	})
+
+	It("bundles a commit without the commits the receiver has", func() {
+		writeFile(host, "b.txt", "b\n")
+		tip := commitAs(host, "add b")
+		path := filepath.Join(tmp, "out.bundle")
+		missing := strings.Repeat("e", 40)
+
+		Expect(scmgit.CreateBundle(ctx, host, path, "refs/kvarn/adopt", tip, []string{base, missing, ""})).To(Succeed())
+		Expect(exec.Command("git", "-C", host, "rev-parse", "--verify", "--quiet", "refs/kvarn/adopt").Run()).NotTo(Succeed(),
+			"the temporary ref is removed")
+
+		runGit(guest, "fetch", "-q", path, "+refs/kvarn/adopt:refs/remotes/kvarn/adopt")
+		Expect(runGit(guest, "rev-parse", "refs/remotes/kvarn/adopt")).To(Equal(tip))
+		header, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(header)).To(ContainSubstring("-" + base))
+	})
+
+	It("fails when the receiver has the commit already", func() {
+		path := filepath.Join(tmp, "empty.bundle")
+		Expect(scmgit.CreateBundle(ctx, host, path, "refs/kvarn/adopt", base, []string{base})).NotTo(Succeed())
+	})
+
+	It("refuses a ref that is not a full ref name", func() {
+		Expect(scmgit.CreateBundle(ctx, host, filepath.Join(tmp, "x.bundle"), "adopt", base, nil)).NotTo(Succeed())
+	})
+})

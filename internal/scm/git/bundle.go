@@ -247,3 +247,55 @@ func readBundleHeader(path string) (bundleHeader, error) {
 		}
 	}
 }
+
+// CreateBundle writes a bundle to path that holds commit as ref and leaves
+// out every commit that exclude reaches. The receiver must hold the excluded
+// commits. An excluded commit that repoDir does not have is ignored, because
+// such a commit cannot be in the bundle anyway.
+//
+// git bundle names only refs, so ref points at commit while the bundle is
+// written, and is removed after. ref must not be in use in repoDir. When
+// exclude reaches commit, the bundle would be empty, and git refuses it.
+func CreateBundle(ctx context.Context, repoDir, path, ref, commit string, exclude []string) error {
+	if !strings.HasPrefix(ref, "refs/") {
+		return fmt.Errorf("bundle ref %q is not a full ref name", ref)
+	}
+	abs, err := absBundlePath(path)
+	if err != nil {
+		return err
+	}
+	oid, err := resolveCommit(ctx, repoDir, commit)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", commit, err)
+	}
+	// The values go in Flags, because git bundle create reads its revisions
+	// like rev-list and older git versions do not take --end-of-options
+	// there. Each one is an absolute path, a full ref name or an object id
+	// that resolveCommit returned, so none can be read as an option.
+	flags := []string{"create", abs, ref}
+	var not []string
+	for _, ex := range exclude {
+		if ex == "" {
+			continue
+		}
+		exOID, err := resolveCommit(ctx, repoDir, ex)
+		if err != nil {
+			continue
+		}
+		not = append(not, exOID)
+	}
+	if len(not) > 0 {
+		flags = append(append(flags, "--not"), not...)
+	}
+
+	if _, err := Run(ctx, Cmd{Dir: repoDir, Sub: "update-ref", Operands: []string{ref, oid}}); err != nil {
+		return fmt.Errorf("name the commit to bundle: %w", err)
+	}
+	defer func() {
+		_, _ = Run(context.WithoutCancel(ctx), Cmd{Dir: repoDir, Sub: "update-ref", Flags: []string{"-d"}, Operands: []string{ref}})
+	}()
+	if _, err := Run(ctx, Cmd{Dir: repoDir, Sub: "bundle", Flags: flags}); err != nil {
+		return fmt.Errorf("create bundle: %w", err)
+	}
+	return nil
+}
