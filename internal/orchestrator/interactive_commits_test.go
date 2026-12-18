@@ -380,6 +380,34 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(res.Outcome).To(Equal(session.SubmitDelivered))
 			Expect(gitIn(h.env.bareDir, "log", "-n", "1", "--format=%an", res.Commit)).To(Equal(agentName))
 		})
+		It("validates again after a fix turn that changes the work", func() {
+			h.env.commitFile("kvarn.yml", "version: 1\nvalidation:\n  required:\n    - name: Check\n      run: \"true\"\n")
+			onTurn(func(dir string, _ agent.UserMessage) {
+				commitAs(dir, "a.txt", "a\n", "Add a", "Someone", "someone@example.com")
+			}, func(dir string, msg agent.UserMessage) {
+				if strings.Contains(msg.Text, "refuses these commits") {
+					Expect(os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fix\n"), 0o644)).To(Succeed())
+					gitIn(dir, "add", "fix.txt")
+					gitIn(dir, "-c", "user.name="+agentName, "-c", "user.email="+agentEmail, "-c", "commit.gpgsign=false",
+						"commit", "-q", "--amend", "--no-edit", "--reset-author")
+				}
+			})
+			svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+
+			res := h.finalResult(id, h.submitFor(svc, id))
+			Expect(res.Outcome).To(Equal(session.SubmitDelivered))
+			runs := 0
+			for _, e := range h.events(id) {
+				if step, ok := e.(session.StepResultEvent); ok && step.Name == "Check" {
+					runs++
+				}
+			}
+			Expect(runs).To(Equal(2), "the fix turn's work is validated before it is delivered")
+			Expect(gitIn(h.env.bareDir, "ls-tree", "--name-only", res.Commit)).To(ContainSubstring("fix.txt"))
+			info := suspendInfo(id)
+			Expect(gitIn(info.ClonePath, "rev-parse", res.Commit+"^{tree}")).To(Equal(gitIn(info.ClonePath, "rev-parse", info.CheckpointCommit+"^{tree}")))
+		})
 	})
 
 	Describe("the push onto a pull request", func() {

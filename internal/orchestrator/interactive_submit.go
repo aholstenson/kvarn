@@ -48,13 +48,16 @@ const (
 //
 //  1. Changes the agent did not commit get one reminder turn to commit them.
 //  2. The validation runs, and each fix turn is told to commit its fix.
-//  3. The guest's history must contain what was delivered before, and its
+//  3. The workspace is stored, and its tree is the tree that passed.
+//  4. The guest's history must contain what was delivered before, and its
 //     new commits must pass the commit checks. A failure gets one fix turn
-//     each, then the submit is refused.
-//  4. The delivery pushes the agent's commits, with one host commit on top
+//     for each kind of problem, then the submit is refused. A fix turn can
+//     change files, so after it the submit goes back to step 2.
+//  5. The delivery pushes the agent's commits, with one host commit on top
 //     for changes that are still not committed. An agent that made no
-//     commits gets one squash commit with the summary title instead.
-//  5. A commit that the host made goes back into the guest's history.
+//     commits gets one squash commit with the summary title instead. The
+//     pushed commit must have the tree from step 3, else the submit fails.
+//  6. A commit that the host made goes back into the guest's history.
 //
 // Any other chat squashes the turns since the last submit into one commit;
 // the per-turn checkpoints stay internal to the host clone.
@@ -78,6 +81,9 @@ func (r *interactiveRun) submit(submitID string) {
 	end := func(outcome session.SubmitOutcome, msg string) {
 		r.endSubmit(submitID, outcome, msg)
 	}
+	interrupted := func() {
+		r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
+	}
 
 	r.mu.Lock()
 	conv, sb := r.conv, r.sandbox
@@ -89,7 +95,7 @@ func (r *interactiveRun) submit(submitID string) {
 	if r.syncsGit() {
 		err := r.remindToCommit(sb)
 		if r.ctx.Err() != nil {
-			r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
+			interrupted()
 			return
 		}
 		switch {
@@ -106,12 +112,15 @@ func (r *interactiveRun) submit(submitID string) {
 		log.Info("submitting over budget: no fix turns, prompt checks or summary")
 	}
 
+	// The validation fix turns of all rounds share one limit, so a history
+	// fix that leads back to the validation does not give it new retries.
+	maxRetries := r.costLimits.MaxValidationRetries
+	validationFixes := 0
 	loop := &validationLoop{
 		sessionID:    r.id,
 		mode:         r.mode,
 		sandbox:      sb,
 		cfg:          withRequestValidation(r.cfg, r.spec.validation),
-		maxRetries:   r.costLimits.MaxValidationRetries,
 		gateOnDiff:   r.mode.WritesChanges,
 		skipFirstFix: true,
 		tracker:      r.tracker,
@@ -122,6 +131,7 @@ func (r *interactiveRun) submit(submitID string) {
 		// A failure goes back to the agent as a turn of its own, so the user
 		// sees the fix happen like any other turn.
 		loop.fix = func(_ context.Context, _ int, followup string) error {
+			validationFixes++
 			if r.syncsGit() {
 				followup += "\n\n" + fixCommitSentence
 			}
@@ -134,48 +144,64 @@ func (r *interactiveRun) submit(submitID string) {
 			return nil
 		}
 	}
-	outcome, err := loop.run(r.ctx, s)
-	if r.ctx.Err() != nil {
-		r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
-		return
-	}
-	var runErr *validationRunError
-	switch {
-	case errors.Is(err, errSubmitStopped), errors.Is(err, errSubmitBudget):
-		end(session.SubmitStopped, "Submit stopped: "+err.Error())
-		return
-	case errors.As(err, &runErr):
-		end(session.SubmitFailed, "Submit failed: "+runErr.Error())
-		return
-	case overBudget && errors.Is(err, errValidationExhausted):
-		end(session.SubmitStopped, "Submit stopped: required validation steps failed, and the session's budget is spent, so the agent cannot fix them; raise the budget and submit again")
-		return
-	case err != nil:
-		end(session.SubmitStopped, "Submit stopped: "+err.Error())
-		return
-	case outcome.requiredFailed:
-		end(session.SubmitStopped, "Submit stopped: required validation steps failed")
-		return
-	}
 
-	// The submit delivers a checkpoint commit, so the workspace that passed
-	// validation becomes one now: a turn whose own checkpoint failed would
-	// otherwise be left out, and so would files the validation steps wrote.
-	r.mu.Lock()
-	previous := r.checkpoint
-	r.mu.Unlock()
-	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
-	if err != nil {
-		end(session.SubmitFailed, "Submit failed: the newest work could not be stored: "+err.Error())
-		return
-	}
-	if sha != previous {
-		r.emitCheckpoint(r.currentTurnNumber(), sha)
-	}
-	if r.syncsGit() {
-		refusal, err := r.checkHistory()
+	var (
+		outcome       validationOutcome
+		validatedTree string
+		fixes         historyFixes
+	)
+	for {
+		loop.maxRetries = max(0, maxRetries-validationFixes)
+		var err error
+		outcome, err = loop.run(r.ctx, s)
 		if r.ctx.Err() != nil {
-			r.emitSubmitResult(submitID, session.SubmitInterrupted, r.interruptedSubmitMessage())
+			interrupted()
+			return
+		}
+		var runErr *validationRunError
+		switch {
+		case errors.Is(err, errSubmitStopped), errors.Is(err, errSubmitBudget):
+			end(session.SubmitStopped, "Submit stopped: "+err.Error())
+			return
+		case errors.As(err, &runErr):
+			end(session.SubmitFailed, "Submit failed: "+runErr.Error())
+			return
+		case overBudget && errors.Is(err, errValidationExhausted):
+			end(session.SubmitStopped, "Submit stopped: required validation steps failed, and the session's budget is spent, so the agent cannot fix them; raise the budget and submit again")
+			return
+		case err != nil:
+			end(session.SubmitStopped, "Submit stopped: "+err.Error())
+			return
+		case outcome.requiredFailed:
+			end(session.SubmitStopped, "Submit stopped: required validation steps failed")
+			return
+		}
+
+		// The submit delivers a checkpoint commit, so the workspace that
+		// passed validation becomes one now: a turn whose own checkpoint
+		// failed would otherwise be left out, and so would files the
+		// validation steps wrote. Its tree is what the delivery must push.
+		previous := r.currentCheckpoint()
+		sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+		if err != nil {
+			end(session.SubmitFailed, "Submit failed: the newest work could not be stored: "+err.Error())
+			return
+		}
+		if sha != previous {
+			r.emitCheckpoint(r.currentTurnNumber(), sha)
+		}
+		validatedTree, err = gitscm.TreeOf(r.termCtx, r.clonePath, sha)
+		if err != nil {
+			end(session.SubmitFailed, "Submit failed: "+err.Error())
+			return
+		}
+		if !r.syncsGit() {
+			break
+		}
+
+		fix, refusal, err := r.checkHistory(sb, &fixes)
+		if r.ctx.Err() != nil {
+			interrupted()
 			return
 		}
 		switch {
@@ -185,7 +211,20 @@ func (r *interactiveRun) submit(submitID string) {
 		case refusal != "":
 			end(session.SubmitStopped, refusal)
 			return
+		case fix == "":
+			// The history can be delivered. A commit the check gave the
+			// guest holds the same tree, so validatedTree still holds.
+		default:
+			// The fix turn can change any file, so its result goes through
+			// the validation again before anything is delivered.
+			r.runTurn(runCommand{kind: commandMessage, text: fix})
+			if r.ctx.Err() != nil {
+				interrupted()
+				return
+			}
+			continue
 		}
+		break
 	}
 
 	var result *agent.Result
@@ -200,7 +239,7 @@ func (r *interactiveRun) submit(submitID string) {
 		}
 	}
 
-	if err := r.deliver(submitID, sb, conv, result, outcome); err != nil {
+	if err := r.deliver(submitID, sb, conv, result, outcome, validatedTree); err != nil {
 		log.Error("submit failed", "error", err)
 		end(session.SubmitFailed, "Submit failed: "+err.Error())
 	}
@@ -294,7 +333,9 @@ func (r *interactiveRun) summarize(conv agent.InteractiveConversation) *agent.Re
 // deliver hands the work since the last submit to the delivery path. It
 // returns an error only for a failure before the delivery worker has it; the
 // worker reports its own outcome through noteInteractiveDelivery.
-func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome) error {
+// validatedTree is the tree that the last validation and history check saw;
+// the commit to push must have exactly that tree.
+func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.InteractiveConversation, result *agent.Result, outcome validationOutcome, validatedTree string) error {
 	s, log := r.s, r.log
 	parent, pr, err := r.submitBase()
 	if err != nil {
@@ -401,6 +442,11 @@ func (r *interactiveRun) deliver(submitID string, sb Sandbox, conv agent.Interac
 		r.endSubmit(submitID, session.SubmitNothingDelivered, "Submit delivered nothing: the mode delivers nowhere, or the project has no forge to deliver to")
 		return nil
 	}
+	if plan.Push != nil {
+		if err := checkDeliveredTree(r.termCtx, copyDir, plan.Push.Commit, validatedTree); err != nil {
+			return err
+		}
+	}
 	plan.Interactive = true
 	plan.SubmitID = submitID
 	plan.ClonePath = r.clonePath
@@ -462,69 +508,63 @@ func (r *interactiveRun) remindToCommit(sb Sandbox) error {
 	return nil
 }
 
-// checkHistory checks the agent's history before a submit delivers it: it
-// must contain the commit that the forge has from the last submit, and its
-// new commits must pass the commit checks. Each kind of failure gets one fix
-// turn, after which the workspace is taken again and checked again. It
-// returns the refusal that the user sees when a failure remains, or "" when
-// the history can be delivered.
-func (r *interactiveRun) checkHistory() (string, error) {
-	ctx := r.termCtx
-	fixedHistory, fixedCommits := false, false
-	for {
-		from, _, err := r.submitBase()
-		if err != nil {
-			return "", err
-		}
-		head, _ := r.currentHead()
-		ok, err := gitscm.IsAncestor(ctx, r.clonePath, from, head)
-		if err != nil {
-			return "", fmt.Errorf("compare with the last submit: %w", err)
-		}
-		if !ok {
-			if fixedHistory || r.tracker.OverBudget() {
-				return fmt.Sprintf("Submit refused: the commit %s, which was delivered before, is not in the history of the agent's HEAD; "+
-					"ask the agent to put it back with git, then submit again", shortSHA(from)), nil
-			}
-			fixedHistory = true
-			if err := r.fixTurn(rewrittenHistoryMessage(from)); err != nil {
-				return "", err
-			}
-			continue
-		}
-		violations, err := r.checkAgentCommits(ctx, from)
-		if err != nil {
-			return "", err
-		}
-		if len(violations) > 0 {
-			if fixedCommits || r.tracker.OverBudget() {
-				return "Submit refused: kvarn does not accept these commits:\n" + describeViolations(violations), nil
-			}
-			fixedCommits = true
-			if err := r.fixTurn(violationsMessage(violations)); err != nil {
-				return "", err
-			}
-			continue
-		}
-		return "", nil
-	}
+// historyFixes records which kinds of history problem a submit already gave
+// the agent a fix turn for. Each kind gets one.
+type historyFixes struct {
+	history, commits bool
 }
 
-// fixTurn runs one turn with text and then stores the workspace, so the
-// next check sees what the turn did. The turn's outcome does not matter: the
-// check that follows decides.
-func (r *interactiveRun) fixTurn(text string) error {
-	r.runTurn(runCommand{kind: commandMessage, text: text})
-	if r.ctx.Err() != nil {
-		return r.ctx.Err()
-	}
-	previous := r.currentCheckpoint()
-	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+// checkHistory checks the agent's history before a submit delivers it: it
+// must contain the commit that the forge has from the last submit, and its
+// new commits must pass the commit checks. It runs no turn itself. It
+// returns the text of a fix turn when the agent can still fix a problem, the
+// refusal that the user sees when a problem remains after its fix turn, or
+// neither when the history can be delivered.
+func (r *interactiveRun) checkHistory(sb Sandbox, fixes *historyFixes) (fix, refusal string, err error) {
+	ctx := r.termCtx
+	from, _, err := r.submitBase()
 	if err != nil {
-		return fmt.Errorf("the newest work could not be stored: %w", err)
+		return "", "", err
 	}
-	if sha != previous {
-		r.emitCheckpoint(r.currentTurnNumber(), sha)
+	head, _ := r.currentHead()
+	ok, err := gitscm.IsAncestor(ctx, r.clonePath, from, head)
+	if err != nil {
+		return "", "", fmt.Errorf("compare with the last submit: %w", err)
+	}
+	if !ok {
+		if fixes.history || r.tracker.OverBudget() {
+			return "", fmt.Sprintf("Submit refused: the commit %s, which was delivered before, is not in the history of the agent's HEAD; "+
+				"ask the agent to put it back with git, then submit again", shortSHA(from)), nil
+		}
+		fixes.history = true
+		return rewrittenHistoryMessage(from), "", nil
+	}
+	violations, err := r.checkAgentCommits(ctx, from)
+	if err != nil {
+		return "", "", err
+	}
+	if len(violations) > 0 {
+		if fixes.commits || r.tracker.OverBudget() {
+			return "", "Submit refused: kvarn does not accept these commits:\n" + describeViolations(violations), nil
+		}
+		fixes.commits = true
+		return violationsMessage(violations), "", nil
+	}
+	return "", "", nil
+}
+
+// checkDeliveredTree makes sure that the commit a submit pushes holds the
+// work that passed the submit's checks: its tree must be validatedTree. A
+// difference means that something changed the work after the checks, and
+// that work must not reach the forge unchecked.
+func checkDeliveredTree(ctx context.Context, repoDir, commit, validatedTree string) error {
+	tree, err := gitscm.TreeOf(ctx, repoDir, commit)
+	if err != nil {
+		return fmt.Errorf("read the commit to deliver: %w", err)
+	}
+	if tree != validatedTree {
+		return fmt.Errorf("the commit to deliver (%s) does not hold the work that passed validation (tree %s, want %s); submit again",
+			shortSHA(commit), shortSHA(tree), shortSHA(validatedTree))
 	}
 	return nil
 }

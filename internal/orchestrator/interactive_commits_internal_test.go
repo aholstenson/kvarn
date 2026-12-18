@@ -1,7 +1,10 @@
 package orchestrator
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -36,5 +39,27 @@ var _ = Describe("stored chat conversations", func() {
 		Expect(got.checkpoint).To(Equal("cp1"))
 		Expect(got.head).To(BeEmpty())
 		Expect(got.consumed.MessagesThrough).To(Equal(int64(3)))
+	})
+})
+
+var _ = Describe("the tree a submit delivers", func() {
+	It("refuses a commit whose tree is not the validated tree", func() {
+		ctx := context.Background()
+		dir := GinkgoT().TempDir()
+		chatGitRun(dir, "init", "-q", "-b", "main")
+		Expect(os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a\n"), 0o644)).To(Succeed())
+		chatGitRun(dir, "add", "a.txt")
+		chatGitRun(dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Add a")
+		validated := chatGitRun(dir, "rev-parse", "HEAD^{tree}")
+		checked := chatGitRun(dir, "rev-parse", "HEAD")
+		Expect(os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b\n"), 0o644)).To(Succeed())
+		chatGitRun(dir, "add", "b.txt")
+		chatGitRun(dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Add b")
+		changed := chatGitRun(dir, "rev-parse", "HEAD")
+
+		Expect(checkDeliveredTree(ctx, dir, checked, validated)).To(Succeed())
+		err := checkDeliveredTree(ctx, dir, changed, validated)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("does not hold the work that passed validation"))
 	})
 })
