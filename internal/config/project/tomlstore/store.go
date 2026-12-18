@@ -44,6 +44,42 @@ type projectEntry struct {
 	Priority             *int                `toml:"priority,omitempty"`
 	PullRequest          *prEntry            `toml:"pull_request,omitempty"`
 	Preview              *previewEntry       `toml:"preview,omitempty"`
+	GuestGit             *guestGitEntry      `toml:"guest_git,omitempty"`
+}
+
+// guestGitEntry mirrors the `[projects.<name>.guest_git]` block. It is a
+// pointer so a config without the block round-trips through Put without
+// gaining an empty table.
+type guestGitEntry struct {
+	AllowSubmoduleChanges *bool `toml:"allow_submodule_changes,omitempty"`
+	AllowOtherIdentities  *bool `toml:"allow_other_identities,omitempty"`
+	AllowAllBranches      *bool `toml:"allow_all_branches,omitempty"`
+}
+
+// toGuestGit converts a parsed block to the domain type. A nil receiver is the
+// absent block and yields a zero GuestGit, which inherits everything.
+func (e *guestGitEntry) toGuestGit() project.GuestGit {
+	if e == nil {
+		return project.GuestGit{}
+	}
+	return project.GuestGit{
+		AllowSubmoduleChanges: e.AllowSubmoduleChanges,
+		AllowOtherIdentities:  e.AllowOtherIdentities,
+		AllowAllBranches:      e.AllowAllBranches,
+	}
+}
+
+// guestGitEntryFrom converts the domain type back to a parsed block, returning
+// nil when nothing is set.
+func guestGitEntryFrom(g project.GuestGit) *guestGitEntry {
+	if g == (project.GuestGit{}) {
+		return nil
+	}
+	return &guestGitEntry{
+		AllowSubmoduleChanges: g.AllowSubmoduleChanges,
+		AllowOtherIdentities:  g.AllowOtherIdentities,
+		AllowAllBranches:      g.AllowAllBranches,
+	}
 }
 
 // interactiveEntry mirrors the `[projects.<name>.interactive]` block. It is a
@@ -332,6 +368,7 @@ func entryToProject(name string, entry *projectEntry) (*project.Project, error) 
 		Priority:             entry.Priority,
 		PullRequest:          entry.PullRequest.toContent(),
 		Preview:              entry.Preview.toPreview(),
+		GuestGit:             entry.GuestGit.toGuestGit(),
 	}, nil
 }
 
@@ -370,6 +407,7 @@ func projectToEntry(p *project.Project) (string, *projectEntry) {
 		Priority:             p.Priority,
 		PullRequest:          prEntryFrom(p.PullRequest),
 		Preview:              previewEntryFrom(p.Preview),
+		GuestGit:             guestGitEntryFrom(p.GuestGit),
 	}
 }
 

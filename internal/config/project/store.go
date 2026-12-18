@@ -74,6 +74,10 @@ type Project struct {
 	// Preview is the `[projects.<name>.preview]` block: whether this project may
 	// have preview environments, and under which domain.
 	Preview Preview
+	// GuestGit is the `[projects.<name>.guest_git]` block: the trust options
+	// for the git work of a chat's guest in this project. Package
+	// internal/config/trust resolves it over the operator's [guest_git].
+	GuestGit GuestGit
 	// PullRequest is the `[projects.<name>.pull_request]` block: what the pull
 	// requests and comments this project's jobs produce should say. It is the
 	// most specific operator layer, above the forge and the global defaults.
@@ -136,6 +140,21 @@ type Preview struct {
 	// Empty means previews for this project start only when something asks for
 	// them by name, through `kvarn preview up` or the API.
 	AutoStart []string
+}
+
+// GuestGit is the per-project layer of the guest git trust options. Each
+// field is nil to inherit the operator's [guest_git] value, which in turn
+// defaults to false. A project can also set false to refuse what the host
+// allows.
+type GuestGit struct {
+	// AllowSubmoduleChanges accepts guest commits that add, remove or move a
+	// gitlink.
+	AllowSubmoduleChanges *bool
+	// AllowOtherIdentities accepts guest commits whose author or committer is
+	// not the configured commit author.
+	AllowOtherIdentities *bool
+	// AllowAllBranches lets the guest fetch every branch of the repository.
+	AllowAllBranches *bool
 }
 
 // Store provides CRUD operations for projects. Get and Delete return

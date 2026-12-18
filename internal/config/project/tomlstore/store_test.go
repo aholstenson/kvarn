@@ -313,6 +313,47 @@ max_turn_cost_usd = 6.0
 			Expect(err.Error()).To(ContainSubstring("max_turn_cost_usd"))
 		})
 	})
+	Describe("guest_git block", func() {
+		It("reads the trust options and leaves unset keys nil", func() {
+			path := filepath.Join(tmpDir, "projects.toml")
+			Expect(os.WriteFile(path, []byte(`[projects.app]
+repo = "org/app"
+
+[projects.app.guest_git]
+allow_submodule_changes = true
+allow_all_branches = false
+`), 0644)).To(Succeed())
+
+			proj, err := store.Get(ctx, "app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(proj.GuestGit.AllowSubmoduleChanges).To(HaveValue(BeTrue()))
+			Expect(proj.GuestGit.AllowAllBranches).To(HaveValue(BeFalse()))
+			Expect(proj.GuestGit.AllowOtherIdentities).To(BeNil())
+		})
+
+		It("round-trips through Put and adds no table when unset", func() {
+			path := filepath.Join(tmpDir, "projects.toml")
+			Expect(store.Put(ctx, &project.Project{Name: "plain", RepoURL: "org/plain"})).To(Succeed())
+			raw, err := os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(raw)).NotTo(ContainSubstring("guest_git"))
+
+			yes := true
+			Expect(store.Put(ctx, &project.Project{
+				Name: "app", RepoURL: "org/app",
+				GuestGit: project.GuestGit{AllowOtherIdentities: &yes},
+			})).To(Succeed())
+			raw, err = os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(raw)).To(ContainSubstring("guest_git"))
+
+			proj, err := store.Get(ctx, "app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(proj.GuestGit.AllowOtherIdentities).To(HaveValue(BeTrue()))
+			Expect(proj.GuestGit.AllowSubmoduleChanges).To(BeNil())
+			Expect(proj.GuestGit.AllowAllBranches).To(BeNil())
+		})
+	})
 })
 
 func intPtr(v int) *int { return &v }
