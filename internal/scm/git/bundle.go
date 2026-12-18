@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,60 @@ import (
 // limit keeps a corrupt or hostile file from making the host read a whole
 // pack as one header line.
 const maxBundleHeader = 16 << 20
+
+const (
+	// maxBundleRefs limits the refs of a bundle when the caller gives no
+	// allowed refs. A bundle from a guest names one ref per branch that the
+	// host takes, so a real bundle has a few.
+	maxBundleRefs = 1000
+	// maxBundlePrerequisites limits the prerequisite commits of a bundle.
+	// git checks that the host has each one, so the limit keeps that work
+	// small. A real bundle names a few commits of the host as its base.
+	maxBundlePrerequisites = 10000
+	// bundleAllocLimit is GIT_ALLOC_LIMIT for each git command that reads a
+	// bundle: git refuses to allocate more memory than this in one block. A
+	// pack is small on disk, but a delta in it can describe an object of any
+	// size, so without the limit a small bundle could make the host allocate
+	// gigabytes. 512 MiB is the default core.bigFileThreshold: git streams a
+	// blob above that size and does not hold it in memory, so only an object
+	// that a delta makes larger than 512 MiB is refused.
+	bundleAllocLimit = 512 << 20
+)
+
+// BundleOption changes what VerifyBundle and FetchBundle accept.
+type BundleOption func(*bundleOptions)
+
+type bundleOptions struct {
+	// allowedRefs is the set of ref names that the bundle may hold. Nil
+	// accepts any ref name.
+	allowedRefs map[string]bool
+}
+
+// AllowRefs accepts a bundle only when each ref that it names is one of
+// refs (full ref names, such as "refs/heads/main"). The bundle does not have
+// to name all of them. Without this option, a bundle can name any refs, up
+// to a fixed number.
+func AllowRefs(refs ...string) BundleOption {
+	return func(o *bundleOptions) {
+		o.allowedRefs = make(map[string]bool, len(refs))
+		for _, r := range refs {
+			o.allowedRefs[r] = true
+		}
+	}
+}
+
+func bundleOpts(opts []BundleOption) bundleOptions {
+	var o bundleOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
+// bundleEnv is the environment of each git command that reads a bundle.
+func bundleEnv() []string {
+	return []string{"GIT_ALLOC_LIMIT=" + strconv.Itoa(bundleAllocLimit)}
+}
 
 // bundleHeader is the text part of a git bundle file.
 type bundleHeader struct {
@@ -27,12 +82,15 @@ type bundleHeader struct {
 // the header is a format the host supports, and repoDir holds every
 // prerequisite commit. A bundle from a guest is untrusted, so the orchestrator
 // calls this before it fetches anything from one.
-func VerifyBundle(ctx context.Context, repoDir, bundlePath string) error {
+//
+// The header must have no more than a fixed number of refs and prerequisites,
+// and no ref name two times. With AllowRefs, each ref must be an allowed one.
+func VerifyBundle(ctx context.Context, repoDir, bundlePath string, opts ...BundleOption) error {
 	path, err := absBundlePath(bundlePath)
 	if err != nil {
 		return err
 	}
-	if _, err := readBundleHeader(path); err != nil {
+	if _, err := readBundleHeader(path, bundleOpts(opts)); err != nil {
 		return err
 	}
 	// The path goes in Flags and not in Operands because it is absolute, so
@@ -40,6 +98,7 @@ func VerifyBundle(ctx context.Context, repoDir, bundlePath string) error {
 	// --end-of-options after "bundle verify".
 	if _, err := Run(ctx, Cmd{
 		Dir:   repoDir,
+		Env:   bundleEnv(),
 		Sub:   "bundle",
 		Flags: []string{"verify", path},
 	}); err != nil {
@@ -58,11 +117,13 @@ func VerifyBundle(ctx context.Context, repoDir, bundlePath string) error {
 // that passes does the real fetch run, with transfer.fsckObjects and
 // fetch.fsckObjects on, so a new git checks the objects a second time.
 //
-// A bundle whose prerequisites repoDir does not hold is refused. Tags are not
+// A bundle that VerifyBundle refuses with the same opts is refused. Each git
+// command that reads the bundle runs with GIT_ALLOC_LIMIT, so that a delta
+// cannot make the host allocate an object of unlimited size. Tags are not
 // fetched. The fetch writes FETCH_HEAD, because --no-write-fetch-head needs
 // git 2.29 and the host floor is older. Nothing reads FETCH_HEAD in a host
 // clone.
-func FetchBundle(ctx context.Context, repoDir, bundlePath string, refspecs []string) error {
+func FetchBundle(ctx context.Context, repoDir, bundlePath string, refspecs []string, opts ...BundleOption) error {
 	if len(refspecs) == 0 {
 		return errors.New("at least one refspec is required")
 	}
@@ -70,10 +131,11 @@ func FetchBundle(ctx context.Context, repoDir, bundlePath string, refspecs []str
 	if err != nil {
 		return err
 	}
-	if err := VerifyBundle(ctx, repoDir, path); err != nil {
+	o := bundleOpts(opts)
+	if err := VerifyBundle(ctx, repoDir, path, opts...); err != nil {
 		return err
 	}
-	if err := fsckBundle(ctx, repoDir, path); err != nil {
+	if err := fsckBundle(ctx, repoDir, path, o); err != nil {
 		return err
 	}
 
@@ -83,6 +145,7 @@ func FetchBundle(ctx context.Context, repoDir, bundlePath string, refspecs []str
 			"transfer.fsckObjects=true",
 			"fetch.fsckObjects=true",
 		},
+		Env:      bundleEnv(),
 		Sub:      "fetch",
 		Flags:    []string{"--no-tags", "--no-recurse-submodules", "--quiet"},
 		Operands: append([]string{path}, refspecs...),
@@ -94,8 +157,8 @@ func FetchBundle(ctx context.Context, repoDir, bundlePath string, refspecs []str
 
 // fsckBundle indexes the pack of a bundle with fsck on, in a quarantine object
 // directory that is removed after. repoDir gets no object from it.
-func fsckBundle(ctx context.Context, repoDir, path string) error {
-	header, err := readBundleHeader(path)
+func fsckBundle(ctx context.Context, repoDir, path string, o bundleOptions) error {
+	header, err := readBundleHeader(path, o)
 	if err != nil {
 		return err
 	}
@@ -127,10 +190,10 @@ func fsckBundle(ctx context.Context, repoDir, path string) error {
 
 	if _, err := Run(ctx, Cmd{
 		Dir: repoDir,
-		Env: []string{
-			"GIT_OBJECT_DIRECTORY=" + quarantine,
-			"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objects,
-		},
+		Env: append(bundleEnv(),
+			"GIT_OBJECT_DIRECTORY="+quarantine,
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES="+objects,
+		),
 		Sub:   "index-pack",
 		Flags: []string{"--stdin", "--fix-thin", "--strict"},
 		Input: f,
@@ -179,7 +242,8 @@ func absBundlePath(p string) (string, error) {
 // capability lines ("@<key>=<value>") after the signature. Only the
 // object-format capability is accepted: a filtered bundle ("@filter") does
 // not hold all the objects of its commits, so the host could not use it.
-func readBundleHeader(path string) (bundleHeader, error) {
+// The limits of VerifyBundle apply here.
+func readBundleHeader(path string, o bundleOptions) (bundleHeader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return bundleHeader{}, fmt.Errorf("open bundle: %w", err)
@@ -213,7 +277,8 @@ func readBundleHeader(path string) (bundleHeader, error) {
 		return bundleHeader{}, errors.New("file is not a v2 or v3 git bundle")
 	}
 
-	refs := 0
+	refs := map[string]bool{}
+	prerequisites := 0
 	for {
 		line, err := readLine()
 		if err != nil {
@@ -221,7 +286,7 @@ func readBundleHeader(path string) (bundleHeader, error) {
 		}
 		switch {
 		case line == "":
-			if refs == 0 {
+			if len(refs) == 0 {
 				return bundleHeader{}, errors.New("bundle has no refs")
 			}
 			return bundleHeader{packOffset: offset}, nil
@@ -238,12 +303,25 @@ func readBundleHeader(path string) (bundleHeader, error) {
 			if !isObjectID(oid) {
 				return bundleHeader{}, fmt.Errorf("bundle prerequisite %q is not an object id", oid)
 			}
+			prerequisites++
+			if prerequisites > maxBundlePrerequisites {
+				return bundleHeader{}, fmt.Errorf("bundle has more than %d prerequisites", maxBundlePrerequisites)
+			}
 		default:
 			oid, ref, ok := strings.Cut(line, " ")
 			if !ok || !isObjectID(oid) || ref == "" {
 				return bundleHeader{}, fmt.Errorf("bundle header line %q is not a ref", line)
 			}
-			refs++
+			if o.allowedRefs != nil && !o.allowedRefs[ref] {
+				return bundleHeader{}, fmt.Errorf("bundle ref %q is not allowed", ref)
+			}
+			if refs[ref] {
+				return bundleHeader{}, fmt.Errorf("bundle names the ref %q more than once", ref)
+			}
+			if len(refs) >= maxBundleRefs {
+				return bundleHeader{}, fmt.Errorf("bundle has more than %d refs", maxBundleRefs)
+			}
+			refs[ref] = true
 		}
 	}
 }
