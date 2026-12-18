@@ -145,10 +145,9 @@ func (g *Git) Commit(ctx context.Context, opts scm.CommitOpts) (string, error) {
 		return "", fmt.Errorf("stage changes: %w", err)
 	}
 
-	// A run can arrive here with commits already recorded and nothing left over
-	// — a job that only merged its base branch, whose merge commit MergeCommit
-	// has already made. Committing an empty tree change on top would add a
-	// commit saying nothing, and refusing to deliver would drop the merge.
+	// A clone can arrive here with commits already recorded and nothing left
+	// over. Committing an empty tree change on top would add a commit saying
+	// nothing, and refusing to deliver would drop the commits.
 	staged, err := Run(ctx, Cmd{
 		Dir:      opts.RepoDir,
 		Sub:      "diff",

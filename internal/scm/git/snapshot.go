@@ -17,10 +17,8 @@ type SnapshotCommitOpts struct {
 }
 
 // SnapshotCommit records the whole worktree as a commit on top of HEAD and
-// moves HEAD onto it. It is the single-parent form of MergeCommit: the
-// worktree holds files extracted from a VM, and the commit only writes them
-// down, so the index and the worktree are not touched by anything but the
-// staging.
+// moves HEAD onto it. The commit only writes the worktree down, so the index
+// and the worktree are not touched by anything but the staging.
 //
 // A worktree that does not differ from HEAD records nothing. SnapshotCommit
 // then returns HEAD and false, because a commit that changes nothing only

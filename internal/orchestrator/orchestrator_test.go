@@ -269,12 +269,6 @@ func (m *testSandbox) ChangedFiles(ctx context.Context) ([]string, error) {
 	return sandbox.ChangedFiles(ctx, m.runner, m.workingDir, m.baseCommit)
 }
 
-func (m *testSandbox) ExtractChanges(ctx context.Context, destDir string) error {
-	return sandbox.ExtractChanges(ctx, m.runner, m.workingDir, destDir, m.baseCommit)
-}
-
-func (m *testSandbox) SetBaseCommit(sha string) { m.baseCommit = sha }
-
 func (m *testSandbox) SnapshotWorkspace(ctx context.Context) (string, error) {
 	return sandbox.SnapshotWorkspace(ctx, m.runner, m.workingDir)
 }

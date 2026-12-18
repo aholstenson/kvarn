@@ -178,10 +178,12 @@ var _ = Describe("Delivery retries", func() {
 		Expect(forgeInst.labelCalls).To(Equal(1))
 		Expect(forgeInst.comments).To(HaveLen(1))
 		Expect(vmClosedFirst).To(BeTrue(), "the VM goes back to the pool before the forge is asked for anything")
-		Expect(pendingClones()).To(BeEmpty())
-		deliveries, err := sessionMgr.ListDeliveries(context.Background())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(deliveries).To(BeEmpty())
+		// The worker sets the state before it removes the clone and the
+		// stored delivery.
+		Eventually(pendingClones, 5*time.Second).Should(BeEmpty())
+		Eventually(func() ([]*session.Delivery, error) {
+			return sessionMgr.ListDeliveries(context.Background())
+		}, 5*time.Second).Should(BeEmpty())
 	})
 
 	It("finds a pull request whose create was answered with an error, and opens no second one", func() {
@@ -243,7 +245,7 @@ var _ = Describe("Delivery retries", func() {
 		Expect(sess.Error).To(ContainSubstring("Could not resolve host"))
 		Expect(sess.Error).To(MatchRegexp(`gave up after \d+ attempts`))
 		Expect(forgeInst.prCalls).To(BeZero())
-		Expect(pendingClones()).To(BeEmpty())
+		Eventually(pendingClones, 5*time.Second).Should(BeEmpty())
 		branches, err := sessionMgr.ListAbandonedBranches(context.Background(), time.Now().Add(time.Second))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(branches).To(BeEmpty(), "nothing reached the forge")
@@ -267,10 +269,12 @@ var _ = Describe("Delivery retries", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(stateOf(id)()).To(Equal(session.StateCancelled))
-		Expect(pendingClones()).To(BeEmpty())
-		deliveries, err := sessionMgr.ListDeliveries(context.Background())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(deliveries).To(BeEmpty())
+		// The worker sets the state before it removes the clone and the
+		// stored delivery.
+		Eventually(pendingClones, 5*time.Second).Should(BeEmpty())
+		Eventually(func() ([]*session.Delivery, error) {
+			return sessionMgr.ListDeliveries(context.Background())
+		}, 5*time.Second).Should(BeEmpty())
 	})
 
 	It("resumes a waiting delivery in the next process", func() {

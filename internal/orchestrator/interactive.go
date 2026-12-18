@@ -419,14 +419,10 @@ func (r *interactiveRun) start() bool {
 
 	r.initGitRemote()
 
-	// A chat gets no merge tools: its agent commits and merges with git in
-	// the guest itself, and fetches the base branch from the chat's git
-	// endpoint.
 	prep, err := s.prepareRun(r.ctx, spec, prepareOpts{
 		cloneDir:     r.clonePath,
 		modeName:     modeName,
 		userDefaults: userDefaults,
-		noMerge:      true,
 		git:          r.git,
 	}, log)
 	if err != nil {

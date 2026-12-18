@@ -449,13 +449,6 @@ func (s *Session) ChangedFiles(ctx context.Context) ([]string, error) {
 // could not be resolved.
 func (s *Session) GetBaseCommit() string { return s.BaseCommit }
 
-// SetBaseCommit moves the anchor every later change detection measures against.
-//
-// It is what a checkpoint does: once the host has turned the guest's work so far
-// into a commit of its own, the next extraction must describe what came after
-// that commit rather than repeating everything since the run began.
-func (s *Session) SetBaseCommit(sha string) { s.BaseCommit = sha }
-
 // SaveCache creates tarballs from cached guest paths and stores them via the
 // cache provider. Should be called explicitly by the caller after job
 // completion (even on job failure), but not on infrastructure failures.

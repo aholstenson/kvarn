@@ -781,7 +781,6 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 		cloneDir:     r.clonePath,
 		modeName:     r.mode.Name,
 		userDefaults: s.loadUserDefaults(r.ctx, log),
-		noMerge:      true,
 		git:          r.git,
 		rehydrate: &rehydrateOpts{
 			cfg:         r.cfg,

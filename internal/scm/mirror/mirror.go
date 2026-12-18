@@ -400,35 +400,6 @@ func (s *Store) Clone(ctx context.Context, opts CloneOpts) error {
 	return nil
 }
 
-// FetchInto brings branch into an existing job clone, taking the objects from
-// the mirror rather than from the forge.
-//
-// It is how a clone made `--single-branch` gains a second branch — the base of
-// the pull request it is about to merge. Going through the mirror keeps that a
-// local copy rather than another round trip to the forge, and the shared lock
-// is the same one Clone takes: any number of jobs may read a mirror at once,
-// none while it is being fetched into or repacked.
-func (s *Store) FetchInto(ctx context.Context, ref Ref, branch, destRepo string) error {
-	if destRepo == "" {
-		return errors.New("destination repository is required")
-	}
-	if err := s.refresh(ctx, ref, branch, ""); err != nil {
-		return err
-	}
-
-	lock, err := s.lock(ctx, ref.Project, false)
-	if err != nil {
-		return err
-	}
-	defer lock.Release()
-
-	return gitscm.FetchBranch(ctx, gitscm.FetchBranchOpts{
-		RepoDir: destRepo,
-		Source:  s.mirrorPath(ref.Project),
-		Branch:  branch,
-	})
-}
-
 // refspecChunk is the largest number of refspecs one fetch gets. A
 // repository can have thousands of branches, and a command line has a size
 // limit.

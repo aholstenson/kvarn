@@ -190,15 +190,8 @@ func (s *snapSandbox) AfterResume(context.Context, *vm.VM, *vm.RunnerConn) error
 	return nil
 }
 
-func (s *snapSandbox) ExtractChanges(ctx context.Context, destDir string) error {
-	if s.failExtract.Load() {
-		return errors.New("extraction fails in this test")
-	}
-	return s.testSandbox.ExtractChanges(ctx, destDir)
-}
-
-// ExportCommits fails with ExtractChanges: a chat that keeps the guest's
-// commits takes its checkpoint as an export.
+// ExportCommits fails when failExtract is set: a chat takes its checkpoint
+// as an export.
 func (s *snapSandbox) ExportCommits(ctx context.Context, snap sandbox.WorkspaceSnapshot, exclude []string, maxBytes int64, w io.Writer) (bool, error) {
 	if s.failExtract.Load() {
 		return false, errors.New("export fails in this test")

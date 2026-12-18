@@ -32,7 +32,9 @@ const (
 	// Config is reading kvarn.yml, settling the mode, planning the prompt
 	// attachments and resolving the pull request behavior.
 	Config = "config"
-	// MergeBase is the fetch of a pull request's base branch into the clone.
+	// MergeBase is the fetch of the branches of the run's git endpoint into
+	// the clone, which includes the base branch and the history down to its
+	// merge base with the work.
 	MergeBase = "merge_base"
 	// Admission is the wait in the scheduler for capacity.
 	Admission = "admission"

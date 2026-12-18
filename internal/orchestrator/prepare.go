@@ -49,12 +49,9 @@ type preparedRun struct {
 	promptAttachments []attachment.File
 	agentPrompt       string
 	prBehavior        forgeconfig.Behavior
-	// mergeBaseSHA is the base branch commit fetched into the clone for the
-	// agent to merge, or empty when the run cannot merge.
-	mergeBaseSHA string
-	lease        scheduler.Lease
-	rc           *repocontext.RepoContext
-	sandbox      Sandbox
+	lease             scheduler.Lease
+	rc                *repocontext.RepoContext
+	sandbox           Sandbox
 	// preview is a chat's preview decision with its addresses for this boot.
 	// It is off for every run that is not a chat.
 	preview chatPreviewPlan
@@ -72,9 +69,6 @@ type prepareOpts struct {
 	// modeName is the mode the run asked for, never empty.
 	modeName     string
 	userDefaults modelcfg.Defaults
-	// noMerge leaves the base branch out of a continuation's clone, so the
-	// agent gets no merge tools.
-	noMerge bool
 	// git is the run's git endpoint. Its first refresh runs before the
 	// boot, the VM serves its handler, and the guest's origin points at it.
 	// A chat always has one. A batch run has one only when its mode writes
@@ -261,23 +255,10 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	}
 	stopConfig()
 
-	// A run on a pull request that may commit is the one that can be asked to
-	// merge, so its base branch is fetched into the clone before the transfer
-	// ships that clone into the VM. A read-only run skips the work: it has
-	// nothing to merge with.
-	//
-	// A fork's base branch lives in another repository, so it is neither ours to
-	// merge from nor pushable — but a fork never reaches here, because a pull
-	// request from one is refused when the job is submitted.
-	mergeBaseSHA := ""
-	if spec.pr != nil && mode.WritesChanges() && !opts.noMerge {
-		stopMergeBase := timing.Measure(boottime.MergeBase)
-		mergeBaseSHA = s.prepareMergeBase(ctx, proj, cloneURL, cloneDir, branch, spec.baseBranch, creds, log)
-		stopMergeBase()
-	}
 	// The branches of the git endpoint go into the clone before the
 	// transfer, so the guest's first fetch from it only gets what changed
-	// since.
+	// since. The refresh also completes the clone's history to the merge
+	// base of the work and its base branch, so the agent can merge.
 	if opts.git != nil {
 		stopMergeBase := timing.Measure(boottime.MergeBase)
 		opts.git.populate(ctx)
@@ -329,7 +310,6 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		promptAttachments: promptAttachments,
 		agentPrompt:       agentPrompt,
 		prBehavior:        prBehavior,
-		mergeBaseSHA:      mergeBaseSHA,
 		lease:             lease,
 		rc:                rc,
 		sandbox:           sess,

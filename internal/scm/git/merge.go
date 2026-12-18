@@ -4,164 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"regexp"
 	"strings"
 
 	"github.com/aholstenson/kvarn/internal/scm"
 )
-
-// MergeCommitOpts configures recording the worktree as a merge commit.
-type MergeCommitOpts struct {
-	RepoDir string
-	Message string
-	// MergeParent is the second parent: a commit already present in RepoDir.
-	// It must be the base tip that was shipped into the VM rather than whatever
-	// the base ref points at now, or the commit claims a parent the agent never
-	// merged.
-	MergeParent string
-	AuthorName  string
-	AuthorEmail string
-}
-
-// MergeCommit records the current worktree as a commit with two parents and
-// moves HEAD onto it.
-//
-// It exists because a merge made inside the VM cannot travel back as a commit:
-// changes come out of the guest as a flat diff, and committing that on the host
-// would produce a single-parent commit claiming to be a merge. The forge would
-// never see the pull request as merged with its base — a silent lie. So the
-// merge is rebuilt here, from the guest's tree and the base commit the guest
-// was given, which is the only pair that makes the parentage honest.
-//
-// Nothing is pushed. The commit stays in the clone until delivery, so a run
-// that goes wrong after the merge leaves nothing behind on the forge.
-func MergeCommit(ctx context.Context, opts MergeCommitOpts) (string, error) {
-	if opts.RepoDir == "" {
-		return "", errors.New("repo dir is required")
-	}
-	if opts.Message == "" {
-		return "", errors.New("commit message is required")
-	}
-	if opts.MergeParent == "" {
-		return "", errors.New("merge parent is required")
-	}
-
-	head, err := resolveCommit(ctx, opts.RepoDir, "HEAD")
-	if err != nil {
-		return "", fmt.Errorf("resolve HEAD: %w", err)
-	}
-	parent, err := resolveCommit(ctx, opts.RepoDir, opts.MergeParent)
-	if err != nil {
-		return "", fmt.Errorf("resolve merge parent %q: %w", opts.MergeParent, err)
-	}
-
-	if _, err := Run(ctx, Cmd{
-		Dir:   opts.RepoDir,
-		Sub:   "add",
-		Flags: []string{"-A"},
-	}); err != nil {
-		return "", fmt.Errorf("stage merge result: %w", err)
-	}
-
-	tree, err := Run(ctx, Cmd{
-		Dir: opts.RepoDir,
-		Sub: "write-tree",
-	})
-	if err != nil {
-		return "", fmt.Errorf("write tree: %w", err)
-	}
-	treeOID := strings.TrimSpace(tree)
-	if !isObjectID(treeOID) {
-		return "", fmt.Errorf("write-tree returned %q, want an object id", treeOID)
-	}
-
-	// commit-tree rather than commit, because commit would refuse to record a
-	// second parent that the repository has no MERGE_HEAD for. The object ids
-	// are git's own output or have been through rev-parse, so they are safe as
-	// options; the message goes on stdin, as in Commit, so an agent-written
-	// body never has to survive argv.
-	out, err := Run(ctx, Cmd{
-		Dir: opts.RepoDir,
-		Config: []string{
-			"user.name=" + opts.AuthorName,
-			"user.email=" + opts.AuthorEmail,
-			"commit.gpgsign=false",
-		},
-		Sub:   "commit-tree",
-		Flags: []string{treeOID, "-p", head, "-p", parent, "-F", "-"},
-		Stdin: opts.Message,
-	})
-	if err != nil {
-		return "", fmt.Errorf("create merge commit: %w", err)
-	}
-	sha := strings.TrimSpace(out)
-	if !isObjectID(sha) {
-		return "", fmt.Errorf("commit-tree returned %q, want an object id", sha)
-	}
-
-	// A ref write rather than `git reset`, for the same reason Commit
-	// uses one: the index and worktree already hold the merge result and must
-	// not be touched.
-	if _, err := Run(ctx, Cmd{
-		Dir:      opts.RepoDir,
-		Sub:      "update-ref",
-		Operands: []string{"HEAD", sha},
-	}); err != nil {
-		return "", fmt.Errorf("move HEAD onto the merge commit: %w", err)
-	}
-
-	slog.Info("recorded merge commit", "sha", sha, "merge_parent", parent)
-	return sha, nil
-}
-
-// FetchBranchOpts configures bringing one branch into an existing repository.
-type FetchBranchOpts struct {
-	RepoDir string
-	// Source is where the objects come from: a mirror path on the host, or the
-	// forge URL when there is no mirror. The clone has no remote of its own —
-	// see SanitizeClone — so it is always named explicitly.
-	Source      string
-	Branch      string
-	Credentials scm.CredentialSource
-}
-
-// FetchBranch brings Branch into RepoDir as refs/heads/<branch>.
-//
-// It is how the base branch of a pull request reaches a job clone that was made
-// `--single-branch`: the branch is simply not there otherwise, and a merge has
-// nothing to merge from. The clone's whole .git travels into the VM, so a ref
-// fetched here arrives in the guest with it.
-func FetchBranch(ctx context.Context, opts FetchBranchOpts) error {
-	if opts.RepoDir == "" {
-		return errors.New("repo dir is required")
-	}
-	if opts.Source == "" {
-		return errors.New("source is required")
-	}
-	if opts.Branch == "" {
-		return errors.New("branch is required")
-	}
-
-	auth, err := ResolveAuth(ctx, opts.Source, opts.Credentials)
-	if err != nil {
-		return err
-	}
-	defer auth.Close()
-
-	refspec := "+refs/heads/" + opts.Branch + ":refs/heads/" + opts.Branch
-	if _, err := Run(ctx, Cmd{
-		Dir:      opts.RepoDir,
-		Config:   auth.Config,
-		Env:      auth.Env,
-		Sub:      "fetch",
-		Flags:    []string{"--no-tags"},
-		Operands: []string{opts.Source, refspec},
-	}); err != nil {
-		return fmt.Errorf("fetch branch %s: %w", opts.Branch, err)
-	}
-	return nil
-}
 
 // UnshallowOpts configures completing a shallow repository's history.
 type UnshallowOpts struct {
@@ -256,19 +103,86 @@ func HasMergeBase(ctx context.Context, repoDir, a, b string) (bool, error) {
 	return false, fmt.Errorf("merge-base %s %s: %w", a, b, err)
 }
 
-// DeleteBranch removes a local branch ref, used to undo a base branch that
-// turned out not to be usable rather than shipping a repository whose refs
-// promise more than they hold.
-func DeleteBranch(ctx context.Context, repoDir, branch string) error {
-	if _, err := Run(ctx, Cmd{
-		Dir:      repoDir,
-		Sub:      "update-ref",
-		Flags:    []string{"-d"},
-		Operands: []string{"refs/heads/" + branch},
-	}); err != nil {
-		return fmt.Errorf("delete branch %s: %w", branch, err)
+// OnlyMerges reports whether every commit on the first-parent line from from
+// to to is a merge commit. It is false when there is no such commit. The
+// commits that a merge brings in are not on that line, so they do not count.
+//
+// A delivery uses it to tell a run that only merged its base branch from a
+// run that changed the work: a merge brings in changes that the pull request
+// text does not describe, so they give no reason to revise that text.
+func OnlyMerges(ctx context.Context, repoDir, from, to string) (bool, error) {
+	fromOID, err := resolveCommit(ctx, repoDir, from)
+	if err != nil {
+		return false, fmt.Errorf("resolve %q: %w", from, err)
 	}
-	return nil
+	toOID, err := resolveCommit(ctx, repoDir, to)
+	if err != nil {
+		return false, fmt.Errorf("resolve %q: %w", to, err)
+	}
+	if fromOID == toOID {
+		return false, nil
+	}
+	out, err := Run(ctx, Cmd{
+		Dir:      repoDir,
+		Sub:      "rev-list",
+		Flags:    []string{"--first-parent", "--no-merges", "--max-count=1"},
+		Operands: []string{toOID, "^" + fromOID},
+	})
+	if err != nil {
+		return false, fmt.Errorf("list commits after %s: %w", fromOID, err)
+	}
+	return strings.TrimSpace(out) == "", nil
+}
+
+// conflictMarkerPattern matches the first and the last line of a conflict
+// that git writes into a file it could not merge.
+const conflictMarkerPattern = "^(<<<<<<<|>>>>>>>)( |$)"
+
+// conflictGrepChunk is the largest number of paths one grep gets, because a
+// command line has a size limit.
+const conflictGrepChunk = 256
+
+// ConflictMarkerFiles returns the paths that differ between from and to and
+// that hold a conflict marker in to. A file in that list is the result of a
+// merge that nobody finished, and delivering it would put the markers in the
+// pull request. Only the changed paths are read, so a file that holds such a
+// line on purpose and that the work did not touch does not count.
+func ConflictMarkerFiles(ctx context.Context, repoDir, from, to string) ([]string, error) {
+	toOID, err := resolveCommit(ctx, repoDir, to)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %q: %w", to, err)
+	}
+	paths, err := ChangedPaths(ctx, repoDir, from, toOID)
+	if err != nil {
+		return nil, err
+	}
+	var found []string
+	for len(paths) > 0 {
+		chunk := paths[:min(conflictGrepChunk, len(paths))]
+		paths = paths[len(chunk):]
+		out, err := Run(ctx, Cmd{
+			Dir: repoDir,
+			// The paths are names, not patterns.
+			Env:      []string{"GIT_LITERAL_PATHSPECS=1"},
+			Sub:      "grep",
+			Flags:    []string{"-l", "-z", "-I", "-E", "-e", conflictMarkerPattern},
+			Operands: append([]string{toOID, "--"}, chunk...),
+		})
+		if err != nil {
+			// grep exits 1 when nothing matches.
+			if isExitCode(err, 1) {
+				continue
+			}
+			return nil, fmt.Errorf("look for conflict markers: %w", err)
+		}
+		for _, entry := range strings.Split(out, "\x00") {
+			if entry == "" {
+				continue
+			}
+			found = append(found, strings.TrimPrefix(entry, toOID+":"))
+		}
+	}
+	return found, nil
 }
 
 // ResolveRef returns the object id of the commit a revision names.

@@ -23,153 +23,7 @@ func runGit(dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-var _ = Describe("MergeCommit", func() {
-	var (
-		ctx      context.Context
-		tmpDir   string
-		bareDir  string
-		cloneDir string
-		baseTip  string
-	)
-
-	BeforeEach(func() {
-		ctx = context.Background()
-		tmpDir = GinkgoT().TempDir()
-
-		// A repository with a base branch that has moved on since the feature
-		// branch left it — the shape of a pull request that has fallen behind.
-		bareDir = filepath.Join(tmpDir, "bare.git")
-		runGit(tmpDir, "init", "--bare", "-b", "main", bareDir)
-
-		seed := filepath.Join(tmpDir, "seed")
-		runGit(tmpDir, "clone", bareDir, seed)
-		runGit(seed, "config", "user.email", "test@test.com")
-		runGit(seed, "config", "user.name", "Test")
-
-		Expect(os.WriteFile(filepath.Join(seed, "shared.txt"), []byte("one\n"), 0o644)).To(Succeed())
-		runGit(seed, "add", "-A")
-		runGit(seed, "commit", "-m", "initial")
-		runGit(seed, "push", "origin", "main")
-
-		runGit(seed, "checkout", "-b", "feature")
-		Expect(os.WriteFile(filepath.Join(seed, "feature.txt"), []byte("feature\n"), 0o644)).To(Succeed())
-		runGit(seed, "add", "-A")
-		runGit(seed, "commit", "-m", "feature work")
-		runGit(seed, "push", "origin", "feature")
-
-		runGit(seed, "checkout", "main")
-		Expect(os.WriteFile(filepath.Join(seed, "shared.txt"), []byte("two\n"), 0o644)).To(Succeed())
-		runGit(seed, "add", "-A")
-		runGit(seed, "commit", "-m", "move base on")
-		runGit(seed, "push", "origin", "main")
-		baseTip = runGit(seed, "rev-parse", "HEAD")
-
-		// The job clone: the feature branch, with the base branch fetched in the
-		// way prepareMergeBase does.
-		cloneDir = filepath.Join(tmpDir, "clone")
-		runGit(tmpDir, "clone", "--branch", "feature", bareDir, cloneDir)
-		Expect(scmgit.FetchBranch(ctx, scmgit.FetchBranchOpts{
-			RepoDir: cloneDir,
-			Source:  bareDir,
-			Branch:  "main",
-		})).To(Succeed())
-	})
-
-	It("records the worktree with both parents", func() {
-		head := runGit(cloneDir, "rev-parse", "HEAD")
-
-		// The worktree as the VM would hand it back: the merged content, with no
-		// index or MERGE_HEAD to explain it.
-		Expect(os.WriteFile(filepath.Join(cloneDir, "shared.txt"), []byte("two\n"), 0o644)).To(Succeed())
-
-		sha, err := scmgit.MergeCommit(ctx, scmgit.MergeCommitOpts{
-			RepoDir:     cloneDir,
-			Message:     "Merge branch 'main' into 'feature'",
-			MergeParent: baseTip,
-			AuthorName:  "kvarn",
-			AuthorEmail: "kvarn@noreply",
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		Expect(runGit(cloneDir, "rev-list", "--parents", "-n", "1", sha)).
-			To(Equal(strings.Join([]string{sha, head, baseTip}, " ")))
-		Expect(runGit(cloneDir, "rev-parse", "HEAD")).To(Equal(sha))
-		Expect(runGit(cloneDir, "log", "-1", "--format=%s", sha)).
-			To(Equal("Merge branch 'main' into 'feature'"))
-
-		// The commit's tree is the worktree it was made from, and the worktree is
-		// left clean rather than still showing the change as pending.
-		Expect(runGit(cloneDir, "status", "--porcelain")).To(BeEmpty())
-		Expect(runGit(cloneDir, "show", sha+":shared.txt")).To(Equal("two"))
-		Expect(runGit(cloneDir, "show", sha+":feature.txt")).To(Equal("feature"))
-	})
-
-	It("refuses a merge parent the repository does not hold", func() {
-		_, err := scmgit.MergeCommit(ctx, scmgit.MergeCommitOpts{
-			RepoDir:     cloneDir,
-			Message:     "Merge something absent",
-			MergeParent: "0123456789012345678901234567890123456789",
-			AuthorName:  "kvarn",
-			AuthorEmail: "kvarn@noreply",
-		})
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("resolve merge parent"))
-	})
-
-	It("pushes a recorded commit when the trailing diff is empty", func() {
-		sha, err := scmgit.MergeCommit(ctx, scmgit.MergeCommitOpts{
-			RepoDir:     cloneDir,
-			Message:     "Merge branch 'main' into 'feature'",
-			MergeParent: baseTip,
-			AuthorName:  "kvarn",
-			AuthorEmail: "kvarn@noreply",
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		g := &scmgit.Git{}
-		Expect(commitAndPush(ctx, g, commitPushOpts{
-			RepoDir:     cloneDir,
-			RemoteURL:   bareDir,
-			Branch:      "feature",
-			Message:     "Address review feedback",
-			AuthorName:  "kvarn",
-			AuthorEmail: "kvarn@noreply",
-		})).To(Succeed())
-
-		// Exactly the merge reached the remote: no empty commit on top of it.
-		Expect(runGit(bareDir, "rev-parse", "refs/heads/feature")).To(Equal(sha))
-	})
-
-	It("pushes the merge and a trailing commit in that order", func() {
-		mergeSHA, err := scmgit.MergeCommit(ctx, scmgit.MergeCommitOpts{
-			RepoDir:     cloneDir,
-			Message:     "Merge branch 'main' into 'feature'",
-			MergeParent: baseTip,
-			AuthorName:  "kvarn",
-			AuthorEmail: "kvarn@noreply",
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		// What the agent did after finishing the merge.
-		Expect(os.WriteFile(filepath.Join(cloneDir, "feature.txt"), []byte("fixed\n"), 0o644)).To(Succeed())
-
-		g := &scmgit.Git{}
-		Expect(commitAndPush(ctx, g, commitPushOpts{
-			RepoDir:     cloneDir,
-			RemoteURL:   bareDir,
-			Branch:      "feature",
-			Message:     "Fix the thing",
-			AuthorName:  "kvarn",
-			AuthorEmail: "kvarn@noreply",
-		})).To(Succeed())
-
-		tip := runGit(bareDir, "rev-parse", "refs/heads/feature")
-		Expect(runGit(bareDir, "log", "-1", "--format=%s", tip)).To(Equal("Fix the thing"))
-		Expect(runGit(bareDir, "rev-parse", tip+"^")).To(Equal(mergeSHA))
-	})
-})
-
-var _ = Describe("Fetching a base branch", func() {
+var _ = Describe("Completing a shallow history", func() {
 	var (
 		ctx     context.Context
 		tmpDir  string
@@ -207,11 +61,7 @@ var _ = Describe("Fetching a base branch", func() {
 		cloneDir := filepath.Join(tmpDir, "shallow")
 		runGit(tmpDir, "clone", "--no-local", "--depth", "1", "--branch", "feature", "file://"+bareDir, cloneDir)
 
-		Expect(scmgit.FetchBranch(ctx, scmgit.FetchBranchOpts{
-			RepoDir: cloneDir,
-			Source:  bareDir,
-			Branch:  "main",
-		})).To(Succeed())
+		runGit(cloneDir, "fetch", "-q", "--depth", "1", "file://"+bareDir, "+refs/heads/main:refs/heads/main")
 
 		Expect(scmgit.IsShallow(ctx, cloneDir)).To(BeTrue())
 		Expect(scmgit.HasMergeBase(ctx, cloneDir, "HEAD", "refs/heads/main")).To(BeFalse())
@@ -235,5 +85,88 @@ var _ = Describe("Fetching a base branch", func() {
 			Source:  bareDir,
 			Refs:    []string{"refs/heads/feature"},
 		})).To(Succeed())
+	})
+})
+
+var _ = Describe("OnlyMerges", func() {
+	var (
+		ctx  context.Context
+		repo string
+		base string
+	)
+
+	commit := func(file, body string) string {
+		GinkgoHelper()
+		Expect(os.WriteFile(filepath.Join(repo, file), []byte(body), 0o644)).To(Succeed())
+		runGit(repo, "add", file)
+		runGit(repo, "-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", file)
+		return runGit(repo, "rev-parse", "HEAD")
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		repo = GinkgoT().TempDir()
+		runGit(repo, "init", "-q", "-b", "main")
+		base = commit("a.txt", "a\n")
+		runGit(repo, "checkout", "-q", "-b", "other")
+		commit("b.txt", "b\n")
+		runGit(repo, "checkout", "-q", "main")
+	})
+
+	It("is true when the only new commit is a merge", func() {
+		runGit(repo, "-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", "other")
+		Expect(scmgit.OnlyMerges(ctx, repo, base, "HEAD")).To(BeTrue())
+	})
+
+	It("is false when a new commit is not a merge", func() {
+		runGit(repo, "-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", "other")
+		commit("c.txt", "c\n")
+		Expect(scmgit.OnlyMerges(ctx, repo, base, "HEAD")).To(BeFalse())
+	})
+
+	It("is false when there is no new commit", func() {
+		Expect(scmgit.OnlyMerges(ctx, repo, base, base)).To(BeFalse())
+	})
+})
+
+var _ = Describe("ConflictMarkerFiles", func() {
+	var (
+		ctx  context.Context
+		repo string
+		base string
+	)
+
+	commitFiles := func(files map[string]string) string {
+		GinkgoHelper()
+		for name, body := range files {
+			Expect(os.MkdirAll(filepath.Dir(filepath.Join(repo, name)), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(repo, name), []byte(body), 0o644)).To(Succeed())
+		}
+		runGit(repo, "add", "-A")
+		runGit(repo, "-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "change")
+		return runGit(repo, "rev-parse", "HEAD")
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		repo = GinkgoT().TempDir()
+		runGit(repo, "init", "-q", "-b", "main")
+		base = commitFiles(map[string]string{
+			"docs/git.md": "<<<<<<< HEAD\nan example\n>>>>>>> other\n",
+			"a.txt":       "a\n",
+		})
+	})
+
+	It("lists a changed file that holds conflict markers", func() {
+		head := commitFiles(map[string]string{
+			"a.txt":      "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> origin/main\n",
+			":weird.txt": "fine\n",
+		})
+		Expect(scmgit.ConflictMarkerFiles(ctx, repo, base, head)).To(ConsistOf("a.txt"))
+	})
+
+	It("ignores a file the change did not touch", func() {
+		head := commitFiles(map[string]string{"a.txt": "resolved\n"})
+		Expect(scmgit.ConflictMarkerFiles(ctx, repo, base, head)).To(BeEmpty())
 	})
 })
