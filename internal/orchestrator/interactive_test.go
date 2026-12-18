@@ -327,9 +327,8 @@ var _ = Describe("Interactive sessions", func() {
 			if err != nil {
 				return nil, err
 			}
-			cp := exec.Command("cp", "-a", opts.SourceDir+"/.", wsDir)
-			if out, err := cp.CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("copy source: %s: %w", out, err)
+			if err := shipSource(opts, wsDir); err != nil {
+				return nil, err
 			}
 			proxy := &localRunnerProxy{handler: runner.NewUnprivilegedHandler()}
 			resp, err := proxy.CreateSession(context.Background(), &v1.CreateSessionRequest{WorkingDir: wsDir})

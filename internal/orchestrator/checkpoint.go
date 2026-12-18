@@ -18,10 +18,6 @@ import (
 // the merge actually had. Nothing is pushed — the clone stays local until
 // delivery, so the property that nothing leaves the host mid-run is preserved,
 // and a run that fails after a merge leaves the pull request untouched.
-//
-// An interactive session uses the same seam for the end of each turn, with an
-// empty MergeParent: the workspace becomes an ordinary commit on top of the
-// previous one, so the host clone always holds the work so far.
 type runCheckpointer struct {
 	sess        Sandbox
 	cloneDir    string

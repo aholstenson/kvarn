@@ -89,9 +89,13 @@ type prepareOpts struct {
 }
 
 // rehydrateOpts are what a cold resume of an interactive session brings to
-// prepareRun. cloneDir already holds the repository with its worktree at the
-// commit the guest is to start from, so there is nothing to clone, and the
-// run already knows its config and its first message.
+// prepareRun. cloneDir already holds the repository, and its HEAD names the
+// commit the guest is to start from, so there is nothing to clone. The run
+// already knows its config, its repository context and its first message.
+//
+// The clone's worktree is not the commit the guest starts from: the host
+// never checks out a guest's commit (see bootOpts.cloneDir). Nothing here
+// reads the worktree.
 type rehydrateOpts struct {
 	// cfg is the config the session resolved when it started. It is not read
 	// again from the clone, whose kvarn.yml the agent may have changed.
@@ -346,11 +350,6 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 			return nil, err
 		}
 	}
-	rc, err := repocontext.Load(opts.cloneDir)
-	if err != nil {
-		log.Warn("failed to load repo context", "error", err)
-		rc = &repocontext.RepoContext{}
-	}
 	previewPlan := s.chatPreviewPlanFor(spec, cfg, log)
 	sess, err := s.bootSandbox(ctx, spec, bootOpts{
 		cloneDir:    opts.cloneDir,
@@ -374,7 +373,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		mode:       mode,
 		prBehavior: prBehavior,
 		lease:      lease,
-		rc:         rc,
+		rc:         &repocontext.RepoContext{},
 		sandbox:    sess,
 		preview:    previewPlan,
 	}, nil
@@ -382,6 +381,10 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 
 // bootOpts are the inputs of bootSandbox.
 type bootOpts struct {
+	// cloneDir is the repository the VM gets. Only its .git is shipped, and
+	// the guest checks out the commit that its HEAD names. The worktree is
+	// the forge's checkout of a new clone, or for a cold resume of a chat a
+	// stale one that is not shipped.
 	cloneDir    string
 	cfg         *projconfig.Config
 	prBehavior  forgeconfig.Behavior
@@ -457,8 +460,10 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 		Config:     cfg,
 		Transferer: s.transferer,
 		SourceDir:  opts.cloneDir,
-		// The clone is untouched at this point, so its worktree is exactly
-		// HEAD: ship the repository alone and let the guest write the files.
+		// Ship the repository alone and let the guest write the files. For a
+		// new clone the worktree is HEAD, so nothing is lost. For a cold
+		// resume of a chat, this is what keeps the guest's commits out of a
+		// checkout on the host.
 		PristineClone: true,
 		Preview:       opts.preview.on,
 		// The same author the host commits and pushes under, so a commit the

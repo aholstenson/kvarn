@@ -123,10 +123,9 @@ type interactiveRun struct {
 	// The tracker takes it when it is made. Zero when there is none.
 	pendingMaxUSD float64
 	// The live half. All nil while the run is detached from a VM.
-	sandbox      Sandbox
-	lease        scheduler.Lease
-	conv         agent.InteractiveConversation
-	checkpointer *runCheckpointer
+	sandbox Sandbox
+	lease   scheduler.Lease
+	conv    agent.InteractiveConversation
 	// git is the chat's git endpoint, the guest's origin. It is made once,
 	// when the clone path is final, and every VM of the run gets its handler.
 	git *chatGitRemote
@@ -154,10 +153,6 @@ type interactiveRun struct {
 	// gitNotice opens the next message to the agent: news about the chat's
 	// branches that its system prompt does not have yet.
 	gitNotice string
-	// extractBase is the commit in the clone whose tree the guest's workspace
-	// started from: the base commit after the first boot, the checkpoint
-	// commit a cold resume booted from after that.
-	extractBase string
 	// durableStale is set when the newest checkpoint or conversation could
 	// not be stored, so the stored pair is older than the live session.
 	durableStale bool
@@ -454,7 +449,6 @@ func (r *interactiveRun) start() bool {
 	r.baseCommit = base
 	r.checkpoint = base
 	r.head = base
-	r.extractBase = base
 	r.setTracker(r.newTracker(cost.Report{}))
 	if err := r.saveSuspendInfo(); err != nil {
 		log.Warn("failed to record where the session's work is", "error", err)
@@ -479,9 +473,6 @@ func (r *interactiveRun) start() bool {
 
 // attach installs the live half of the run: a sandbox on a VM, the lease that
 // pays for the VM, and a conversation whose runner is that sandbox's.
-//
-// The guest's workspace started from the tree of r.extractBase, which the
-// caller sets before.
 func (r *interactiveRun) attach(sb Sandbox, lease scheduler.Lease, conv agent.InteractiveConversation) {
 	ca := proxyCAOf(sb)
 	r.mu.Lock()
@@ -491,14 +482,6 @@ func (r *interactiveRun) attach(sb Sandbox, lease scheduler.Lease, conv agent.In
 	r.conv = conv
 	r.proxyCA = ca
 	r.caNotAfter = certNotAfter(ca)
-	r.checkpointer = &runCheckpointer{
-		sess:        sb,
-		cloneDir:    r.clonePath,
-		authorName:  r.prBehavior.CommitAuthorName,
-		authorEmail: r.prBehavior.CommitAuthorEmail,
-		log:         r.log,
-		extractBase: r.extractBase,
-	}
 }
 
 // detach drops the live half of the run: it closes the conversation and the
@@ -509,7 +492,7 @@ func (r *interactiveRun) attach(sb Sandbox, lease scheduler.Lease, conv agent.In
 func (r *interactiveRun) detach() {
 	r.mu.Lock()
 	conv, sb, lease, parked := r.conv, r.sandbox, r.lease, r.parked
-	r.conv, r.sandbox, r.lease, r.checkpointer, r.parked = nil, nil, nil, nil, nil
+	r.conv, r.sandbox, r.lease, r.parked = nil, nil, nil, nil
 	r.mu.Unlock()
 	if conv != nil {
 		_ = conv.Close()
@@ -1104,22 +1087,26 @@ func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 
 // persist stores the session's work as a pair that a resume can trust: the
 // workspace as a checkpoint commit in the host clone, then the conversation
-// together with the name of that commit. For a chat that keeps the guest's
-// commits, the checkpoint is a sync (syncWorkspace), and the conversation
-// also names the guest's head. A resume restores the conversation
+// together with the name of that commit and of the guest's head. The
+// checkpoint is a sync (syncWorkspace) in every mode, also in one where the
+// agent does not commit: the host then only moves refs and never puts the
+// guest's files into a worktree of its own, where a .gitattributes filter of
+// the host's git config could run on them. A resume restores the conversation
 // and boots from the commit it names, so the agent never sees a workspace
 // that differs from what it remembers, even when this process stops between
 // the two writes. When the checkpoint fails, the conversation is not stored
 // either: the stored pair stays the previous one. The commits of the stored
 // pair keep a ref (storedHeadRef, storedWIPRef) until the next pair is
 // stored, so no git gc can delete them between the two writes. It returns the
-// checkpoint commit, or why one of the two writes did not land.
-func (r *interactiveRun) persist(ctx context.Context, message string) (string, error) {
+// checkpoint commit, or why one of the two writes did not land. The second
+// argument names the occasion for the callers' sake only: the WIP commit of a
+// sync has a fixed message, and nothing reads it.
+func (r *interactiveRun) persist(ctx context.Context, _ string) (string, error) {
 	s, log := r.s, r.log
 	r.mu.Lock()
-	cp, conv, sb := r.checkpointer, r.conv, r.sandbox
+	conv, sb := r.conv, r.sandbox
 	r.mu.Unlock()
-	if cp == nil || conv == nil || sb == nil {
+	if conv == nil || sb == nil {
 		return "", errors.New("the session has no VM")
 	}
 	fail := func(err error) (string, error) {
@@ -1129,23 +1116,14 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 		return "", err
 	}
 
-	var sha, head string
-	if r.syncsGit() {
-		snap, err := r.syncWorkspace(ctx, sb)
-		if err != nil {
-			log.Error("failed to take the guest's work to the host", "error", err)
-			return fail(err)
-		}
-		head, sha = snap.Head, snap.WIP
-		if sha == "" {
-			sha = head
-		}
-	} else {
-		var err error
-		if sha, _, err = cp.checkpointTurn(ctx, message); err != nil {
-			log.Error("failed to checkpoint the session's work", "error", err)
-			return fail(err)
-		}
+	snap, err := r.syncWorkspace(ctx, sb)
+	if err != nil {
+		log.Error("failed to take the guest's work to the host", "error", err)
+		return fail(err)
+	}
+	head, sha := snap.Head, snap.WIP
+	if sha == "" {
+		sha = head
 	}
 	// The marker is read before the state, so a message that reaches the
 	// agent in between is run again after a restore rather than lost.
@@ -1163,24 +1141,16 @@ func (r *interactiveRun) persist(ctx context.Context, message string) (string, e
 		log.Error("failed to store the conversation", "error", err)
 		return fail(fmt.Errorf("store the conversation: %w", err))
 	}
-	if head != "" {
-		// The new pair is stored, so the refs that keep its commits move to
-		// it. A failure only leaves them at the pair before: chatHeadRef and
-		// chatWIPRef keep the new commits.
-		wip := ""
-		if sha != head {
-			wip = sha
-		}
-		if err := setStoredRefs(ctx, r.clonePath, head, wip); err != nil {
-			log.Warn("failed to record the stored head", "error", err)
-		}
+	// The new pair is stored, so the refs that keep its commits move to it.
+	// A failure only leaves them at the pair before: chatHeadRef and
+	// chatWIPRef keep the new commits.
+	if err := setStoredRefs(ctx, r.clonePath, head, snap.WIP); err != nil {
+		log.Warn("failed to record the stored head", "error", err)
 	}
 
 	r.mu.Lock()
 	r.checkpoint = sha
-	if head != "" {
-		r.head = head
-	}
+	r.head = head
 	r.durableStale = false
 	r.mu.Unlock()
 	// The stored conversation already names the commit, so a record that

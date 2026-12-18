@@ -109,12 +109,10 @@ type snapshotRecord struct {
 	// ProxyCAPEM is the egress proxy CA the guest trusts, so a resume can
 	// tell when the provider replaced it.
 	ProxyCAPEM []byte `json:"proxy_ca_pem,omitempty"`
-	// ExtractBase is the clone commit whose tree the guest started from.
-	ExtractBase string `json:"extract_base"`
 	// Checkpoint is the checkpoint commit the stored conversation names.
 	Checkpoint string `json:"checkpoint"`
-	// Head is the guest's head commit the stored conversation names, or ""
-	// for a chat that does not keep the guest's commits.
+	// Head is the guest's head commit the stored conversation names. It is
+	// "" in a record of a version that did not keep the guest's commits.
 	Head string `json:"head,omitempty"`
 	// Consistent is set when the VM's workspace and the stored conversation
 	// are the same as the checkpoint. Only then can another process use the
@@ -292,7 +290,6 @@ func (r *interactiveRun) suspend(reason string) {
 		return
 	}
 	sb, conv, lease := r.sandbox, r.conv, r.lease
-	extractBase := r.extractBase
 	r.mu.Unlock()
 
 	// Nothing may route into a VM that is about to stop, and a bring-up in
@@ -314,9 +311,6 @@ func (r *interactiveRun) suspend(reason string) {
 	}
 	head := r.head
 	r.mu.Unlock()
-	if !r.syncsGit() {
-		head = ""
-	}
 
 	method := session.LifecycleCheckpoint
 	var snapErr error
@@ -331,7 +325,6 @@ func (r *interactiveRun) suspend(reason string) {
 	default:
 		var err error
 		vmGone, err = r.snapshot(suspender, ssb, &snapshotRecord{
-			ExtractBase:   extractBase,
 			Checkpoint:    checkpoint,
 			Head:          head,
 			Consistent:    consistent,
@@ -345,7 +338,7 @@ func (r *interactiveRun) suspend(reason string) {
 	}
 
 	r.mu.Lock()
-	r.sandbox, r.conv, r.lease, r.checkpointer = nil, nil, nil, nil
+	r.sandbox, r.conv, r.lease = nil, nil, nil
 	r.caNotAfter = time.Time{}
 	if method == session.LifecycleMemorySnapshot {
 		r.parked = &parkedVM{sandbox: ssb, conv: conv}
@@ -592,7 +585,6 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 	r.mu.Lock()
 	parked := r.parked
 	prevCA := r.proxyCA
-	extractBase := r.extractBase
 	r.mu.Unlock()
 	var rec *snapshotRecord
 	if parked == nil {
@@ -603,7 +595,7 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 		if !rec.Consistent {
 			return errors.New("the snapshot is newer than the stored conversation")
 		}
-		prevCA, extractBase = rec.ProxyCAPEM, rec.ExtractBase
+		prevCA = rec.ProxyCAPEM
 	}
 
 	network, err := s.resumeNetwork(ctx, r.spec, r.cfg, r.git.Handler(), log)
@@ -688,7 +680,6 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 	}
 
 	r.mu.Lock()
-	r.extractBase = extractBase
 	if rec != nil {
 		// The guest's repository is the one of the snapshot, so its head is
 		// the one the record names.
@@ -754,32 +745,29 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 		}
 	}
 
-	// The guest starts from the commit the clone's HEAD names, so the clone's
-	// HEAD and worktree must be exactly that commit before they are shipped:
-	// the checkpoint, or for a chat that keeps the guest's commits the head,
-	// with the uncommitted changes put back after the checkout. A checkpoint
-	// made after the stored conversation is dropped here: the agent does not
-	// know about it.
-	boot, wip := checkpoint, ""
-	if r.syncsGit() {
-		boot = head
-		if checkpoint != head {
-			wip = checkpoint
-		}
-		if err := setChatRefs(r.termCtx, r.clonePath, head, wip); err != nil {
-			lease.Release()
-			return err
-		}
-		if err := setStoredRefs(r.termCtx, r.clonePath, head, wip); err != nil {
-			lease.Release()
-			return err
-		}
+	// The guest starts at the head, and the uncommitted changes go back
+	// after its checkout. A checkpoint made after the stored conversation is
+	// dropped here: the agent does not know about it.
+	wip := ""
+	if checkpoint != head {
+		wip = checkpoint
 	}
-	if err := gitscm.ResetWorktree(r.termCtx, r.clonePath, boot); err != nil {
+	if err := setChatRefs(r.termCtx, r.clonePath, head, wip); err != nil {
 		lease.Release()
 		return err
 	}
-	if err := gitscm.SetRef(r.termCtx, r.clonePath, "HEAD", boot); err != nil {
+	if err := setStoredRefs(r.termCtx, r.clonePath, head, wip); err != nil {
+		lease.Release()
+		return err
+	}
+	// The boot ships only the clone's .git, and the guest checks out the
+	// commit that the clone's HEAD names. So the host moves only the branch
+	// that HEAD names, and never checks out the guest's commits itself: a
+	// checkout on the host would run the filters, smudge commands and
+	// end-of-line rules of the host's git config on the guest's files. The
+	// clone's own index and worktree stay at the commit of the first boot,
+	// and nothing reads them.
+	if err := gitscm.SetRef(r.termCtx, r.clonePath, "HEAD", head); err != nil {
 		lease.Release()
 		return err
 	}
@@ -821,10 +809,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 
 	r.mu.Lock()
 	r.checkpoint = checkpoint
-	r.extractBase = checkpoint
-	if r.syncsGit() {
-		r.head = head
-	}
+	r.head = head
 	r.mu.Unlock()
 	if err := r.saveSuspendInfo(); err != nil {
 		log.Warn("failed to record the checkpoint", "error", err)
@@ -977,7 +962,6 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 	if r.checkpoint == "" {
 		r.checkpoint = r.baseCommit
 	}
-	r.extractBase = r.checkpoint
 	// A record without a head is of a chat whose guest made no commits of
 	// its own: its workspace is the checkpoint on top of what it submitted.
 	r.head = info.HeadCommit
@@ -1026,7 +1010,7 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 		// The record can lag behind the conversation, which names the
 		// newest pair.
 		if stored.checkpoint != "" {
-			r.checkpoint, r.extractBase = stored.checkpoint, stored.checkpoint
+			r.checkpoint = stored.checkpoint
 			r.head = stored.head
 			if r.head == "" {
 				r.head = r.legacyHead(ctx)
@@ -1145,7 +1129,10 @@ func (s *Service) answerPendingChats(ctx context.Context) {
 }
 
 // loadBaseConfig reads kvarn.yml and the repository context at the session's
-// base commit, from a throwaway copy of the host clone.
+// base commit, from a throwaway copy of the host clone. The base commit is the
+// forge's commit that the session started from, and the first boot checked it
+// out on the host already. So the checkout of the copy runs no host filter on
+// content that the guest wrote.
 func loadBaseConfig(ctx context.Context, clonePath, base string) (*projconfig.Config, *repocontext.RepoContext, error) {
 	tmp, err := os.MkdirTemp(filepath.Dir(clonePath), ".config-")
 	if err != nil {

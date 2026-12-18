@@ -14,9 +14,9 @@ import (
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 )
 
-// A chat whose mode writes changes keeps the guest's own git history. At the
-// end of each turn the host takes the guest's new commits as a git bundle
-// into the chat's clone. Two refs there name what the guest has:
+// A chat keeps the guest's own git history, in every mode. At the end of each
+// turn the host takes the guest's new commits as a git bundle into the
+// chat's clone. Two refs there name what the guest has:
 //
 //   - chatHeadRef is the guest's HEAD commit.
 //   - chatWIPRef is a commit on top of it whose tree is the whole worktree,
@@ -24,10 +24,11 @@ import (
 //     when the worktree is clean.
 //
 // The run's checkpoint is the WIP commit, or the head when there is none, so
-// its tree is always the guest's workspace. The clone's HEAD and worktree are
-// the commit that the newest cold boot shipped into its VM; nothing else
-// reads them, and a cold resume moves them to the head before it ships the
-// clone again.
+// its tree is always the guest's workspace. The clone's HEAD names the commit
+// that the newest cold boot shipped into its VM, and a cold resume moves it
+// to the head before it ships the clone again. The clone's index and
+// worktree stay at the checkout of the first boot: the host never checks out
+// a guest's commit, and nothing reads them.
 const (
 	chatHeadRef = "refs/kvarn/head"
 	chatWIPRef  = "refs/kvarn/wip"
@@ -89,9 +90,10 @@ func importGuestCommits(ctx context.Context, sb Sandbox, bundle io.Reader, size 
 	return sandbox.ImportCommits(ctx, bareRunner(sb), sb.GetWorkingDir(), bundle, size, refspecs)
 }
 
-// syncsGit reports whether the run keeps the guest's own commits. A chat in
-// a mode that writes changes does: its agent commits with git. A read-only
-// mode records the workspace as flat checkpoint commits instead.
+// syncsGit reports whether the chat's agent commits its own work with git: a
+// chat in a mode that writes changes. Every chat syncs the guest's git state
+// at the end of a turn; this decides the agent's git context and what a
+// submit checks and delivers.
 func (r *interactiveRun) syncsGit() bool {
 	return r.mode != nil && r.mode.WritesChanges()
 }

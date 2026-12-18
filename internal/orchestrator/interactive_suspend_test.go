@@ -297,6 +297,28 @@ func (c *stubbornConversation) Interrupt() bool {
 	return c.chatConversation.Interrupt()
 }
 
+// shipSource puts the source of a boot into wsDir as sandbox.Start does: for
+// a pristine clone only .git is copied, and the "guest" checks out HEAD
+// itself, with the LFS overrides of sandbox.CheckoutWorktree. Otherwise the
+// whole directory is copied.
+func shipSource(opts sandbox.Opts, wsDir string) error {
+	if !opts.PristineClone {
+		if out, err := exec.Command("cp", "-a", opts.SourceDir+"/.", wsDir).CombinedOutput(); err != nil {
+			return fmt.Errorf("copy source: %s: %w", out, err)
+		}
+		return nil
+	}
+	if out, err := exec.Command("cp", "-a", filepath.Join(opts.SourceDir, ".git"), wsDir).CombinedOutput(); err != nil {
+		return fmt.Errorf("copy the repository: %s: %w", out, err)
+	}
+	checkout := exec.Command("git", "-c", "filter.lfs.smudge=cat", "-c", "filter.lfs.required=false", "reset", "-q", "--hard", "HEAD")
+	checkout.Dir = wsDir
+	if out, err := checkout.CombinedOutput(); err != nil {
+		return fmt.Errorf("check out the worktree: %s: %w", out, err)
+	}
+	return nil
+}
+
 // suspendEnv is one orchestrator process over a store and directories that a
 // second process can take over.
 type suspendEnv struct {
@@ -532,9 +554,8 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 		if err != nil {
 			return nil, err
 		}
-		cp := exec.Command("cp", "-a", opts.SourceDir+"/.", wsDir)
-		if out, err := cp.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("copy source: %s: %w", out, err)
+		if err := shipSource(opts, wsDir); err != nil {
+			return nil, err
 		}
 		sb, err := e.newSandbox(fmt.Sprintf("vm-%d-%s", n.Add(1), filepath.Base(wsDir)), wsDir)
 		if err != nil {
@@ -1156,5 +1177,103 @@ var _ = Describe("Suspending and resuming interactive sessions", func() {
 		_, err = svc.EndSession(ctx, &v1.EndSessionRequest{SessionId: sess.ID})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(clone).NotTo(BeADirectory())
+	})
+})
+
+var _ = Describe("A cold resume of a chat", func() {
+	var h *chatHarness
+
+	BeforeEach(func() {
+		h = newChatHarness()
+		h.env.provider.unsupported = true
+	})
+
+	// armFilter defines the filter "evil" in the config of the host clone of
+	// id. Each run of the filter writes its directory into the file that it
+	// returns.
+	armFilter := func(id string) string {
+		GinkgoHelper()
+		info, err := h.env.sessionMgr.GetSuspendInfo(h.ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		marker := filepath.Join(h.env.tmpDir, "filtered")
+		cmd := "pwd >> '" + marker + "'; cat"
+		gitIn(info.ClonePath, "config", "filter.evil.smudge", cmd)
+		gitIn(info.ClonePath, "config", "filter.evil.clean", cmd)
+		return marker
+	}
+	filtered := func(marker string) []string {
+		GinkgoHelper()
+		data, err := os.ReadFile(marker)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		Expect(err).NotTo(HaveOccurred())
+		return strings.Fields(string(data))
+	}
+	coldResume := func(svc *orchestrator.Service, id string) {
+		GinkgoHelper()
+		_, err := svc.SuspendSession(h.ctx, &v1.SuspendSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		h.settlesAs(id, session.StateSuspended)
+		_, err = svc.ResumeSession(h.ctx, &v1.ResumeSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		h.settlesAs(id, session.StateAwaitingInput)
+	}
+	writeEvil := func(dir string) {
+		GinkgoHelper()
+		Expect(os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("* filter=evil\n"), 0o644)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a\n"), 0o644)).To(Succeed())
+	}
+
+	It("never runs a filter of the host's git config on the guest's commits", func() {
+		h.env.chat.onTurn = func(dir string, _ agent.UserMessage) {
+			defer GinkgoRecover()
+			writeEvil(dir)
+			gitIn(dir, "add", ".gitattributes", "a.txt")
+			gitIn(dir, "-c", "user.name=kvarn", "-c", "user.email=kvarn@noreply", "-c", "commit.gpgsign=false",
+				"commit", "-q", "-m", "Add a filter")
+		}
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+		marker := armFilter(id)
+
+		coldResume(svc, id)
+		sbs := h.env.allSandboxes()
+		Expect(sbs).To(HaveLen(2))
+		ws := sbs[1].workingDir
+		Expect(filepath.Join(ws, "a.txt")).To(BeAnExistingFile(), "the guest checks out the guest's commit")
+		Expect(gitIn(ws, "status", "--porcelain")).To(BeEmpty())
+
+		lines := filtered(marker)
+		Expect(lines).To(ContainElement(HaveSuffix(filepath.Base(ws))),
+			"the filter works: the guest's own checkout ran it")
+		Expect(lines).NotTo(ContainElement(HaveSuffix(filepath.Join("interactive", id))),
+			"the host clone never ran it")
+	})
+
+	It("never runs a filter of the host's git config in a mode that does not commit", func() {
+		h.env.chat.onTurn = func(dir string, _ agent.UserMessage) {
+			defer GinkgoRecover()
+			writeEvil(dir)
+		}
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		resp, err := svc.StartJob(h.ctx, &v1.StartJobRequest{
+			Project: "test-project", Prompt: "how does it work?", Mode: "research", Interactive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		id := resp.SessionId
+		h.settlesAs(id, session.StateAwaitingInput)
+		marker := armFilter(id)
+
+		// The end of a turn and the suspend take the workspace to the host.
+		h.turn(svc, id, "look again")
+		coldResume(svc, id)
+		sbs := h.env.allSandboxes()
+		Expect(sbs).To(HaveLen(2))
+		ws := sbs[1].workingDir
+		Expect(filepath.Join(ws, "a.txt")).To(BeAnExistingFile(), "the guest gets its uncommitted files back")
+
+		Expect(filtered(marker)).NotTo(ContainElement(HaveSuffix(filepath.Join("interactive", id))),
+			"the host clone never ran it")
 	})
 })
