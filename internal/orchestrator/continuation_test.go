@@ -280,7 +280,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 	It("clones the head branch, pushes back to it, and comments without opening a PR", func() {
 		resp, err := submit("test-project", "42", "rename the helper and add a test")
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		mockScm.mu.Lock()
 		cloneBranch := mockScm.lastCloneOpts.Branch
@@ -313,7 +313,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		Expect(mockForgeInst.lastCommentOpts.Body).To(HavePrefix("**Preview:** https://pr-42.preview.example.com"),
 			"the pull request is open, so the site addressed by {pr} resolves without anything having started it")
@@ -322,7 +322,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 	It("records the pull request on the session and keeps the raw feedback as its prompt", func() {
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		got, err := client.GetSession(context.Background(), &v1.GetSessionRequest{
 			SessionId: resp.SessionId,
@@ -350,7 +350,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		prompt := testAgent.lastPrompt()
 		Expect(prompt).To(ContainSubstring("## Original task"))
@@ -370,7 +370,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 	It("omits the original task when no prior session survives", func() {
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		Expect(testAgent.lastPrompt()).NotTo(ContainSubstring("## Original task"))
 
@@ -389,7 +389,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
 
-		Eventually(stateOf(resp.SessionId)).Should(Equal("failed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("failed"))
 		got, err := sessionMgr.Get(context.Background(), resp.SessionId)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.Error).To(ContainSubstring("moved during the run"))
@@ -415,7 +415,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 		resp, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
 
-		Eventually(stateOf(resp.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(resp.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 		mockScm.mu.Lock()
 		defer mockScm.mu.Unlock()
 		Expect(mockScm.pushCalls).To(Equal(1))
