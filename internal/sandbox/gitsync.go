@@ -126,25 +126,59 @@ const (
 	exportWIPRef  = "refs/kvarn/export/wip"
 )
 
-// exportScript writes a bundle of the commits that the host does not have.
-// $1 is the head commit or "", $2 the WIP commit or "", the other arguments
-// are commits the host has.
+// gitTransferRoot holds the transfer directories of ExportCommits and
+// ImportCommits. Its parent, /var/lib, is writable only by root, so the
+// unprivileged user cannot make or replace a path below it. A variable so
+// that tests can use a directory of their own.
+var gitTransferRoot = "/var/lib/kvarn-git"
+
+// gitTransferUser is the user that the agent's commands run as.
+var gitTransferUser = "kvarn"
+
+// The runner reads and writes a streamed file as root and follows symlinks.
+// A file that the agent can replace must therefore never be streamed: the
+// agent could put a symlink to a root-only file in its place, and root would
+// read that file out of the guest, or write over it. Each transfer uses a
+// directory of its own below gitTransferRoot, which root makes and removes:
+//
+//	<root>/export.XXXXXX/       root, 0711, later 0700
+//	<root>/export.XXXXXX/work/  the agent's user, 0700: git writes the bundle here
+//	<root>/import.XXXXXX/       root, 0755: the runner writes the bundle here
+//
+// The agent's user cannot rename, replace or add entries in a directory that
+// root owns, so of every path it can change only what is inside work/.
+
+// transferPrepareScript makes a transfer directory as root. $1 is the root,
+// $2 the kind (export or import), $3 the user that writes into work/.
+const transferPrepareScript = `set -e
+umask 022
+mkdir -p "$1"
+chmod 0755 "$1"
+t=$(mktemp -d "$1/$2.XXXXXX")
+if [ "$2" = export ]; then
+	chmod 0711 "$t"
+	mkdir -m 0700 "$t/work"
+	chown "$3" "$t/work"
+else
+	chmod 0755 "$t"
+fi
+echo "kvarn-transfer $t"`
+
+// exportScript writes a bundle of the commits that the host does not have,
+// as the agent's user. $1 is the work directory, $2 the head commit or "",
+// $3 the WIP commit or "", the other arguments are commits the host has.
 //
 // An excluded commit that the guest does not have is dropped: the agent can
 // rewrite its history, and git then prunes the old commits. A commit that
 // the guest does not have cannot be in the bundle, so nothing is lost.
 //
-// The export refs are deleted on exit, also on failure. The temporary
-// directory stays only when the bundle is complete, because the caller
-// streams it out and then removes it.
+// The export refs are deleted on exit, also on failure.
 const exportScript = `set -e
-head=$1 wip=$2
-shift 2
-out=
+work=$1 head=$2 wip=$3
+shift 3
 cleanup() {
 	git update-ref -d ` + exportHeadRef + ` 2>/dev/null || true
 	git update-ref -d ` + exportWIPRef + ` 2>/dev/null || true
-	if [ -n "$out" ] && [ ! -f "$out/done" ]; then rm -rf "$out"; fi
 }
 trap cleanup EXIT
 not=
@@ -159,11 +193,27 @@ if [ "$count" = 0 ]; then
 	echo "kvarn-export empty"
 	exit 0
 fi
-out=$(mktemp -d "${TMPDIR:-/tmp}/kvarn-export.XXXXXX")
-git bundle create -q "$out/export.bundle" $refs --not --remotes=origin $not
-size=$(wc -c < "$out/export.bundle")
-touch "$out/done"
-echo "kvarn-export $out $size"`
+git bundle create -q "$work/export.bundle" $refs --not --remotes=origin $not
+echo "kvarn-export ready"`
+
+// exportSealScript takes the bundle away from the agent's user, as root. $1
+// is the transfer directory, $2 the user that wrote the bundle.
+//
+// After the chmod the user cannot reach the transfer directory any more, so
+// the bundle that mv takes out of work/ is the entry that the checks see and
+// that the runner later opens. mv moves a symlink as a symlink, and find
+// does not follow one, so a symlink fails the check instead of being read.
+// One link and the user's ownership refuse a hard link to a file of root.
+// A process that kept the file open can still make it longer; the size
+// limit of the transfer covers that.
+const exportSealScript = `set -e
+chmod 0700 "$1"
+mv -f -- "$1/work/export.bundle" "$1/export.bundle"
+if [ -z "$(find "$1/export.bundle" -prune -type f -user "$2" -links 1)" ]; then
+	echo "the bundle is not a regular file of $2 with one link" >&2
+	exit 3
+fi
+echo "kvarn-sealed" $(wc -c < "$1/export.bundle")`
 
 // ErrBundleTooLarge is the error ExportCommits returns when the bundle is
 // larger than its limit.
@@ -183,11 +233,13 @@ var ErrBundleTooLarge = errors.New("the commits are larger than the export limit
 //
 // empty is true when the host has every commit already; then nothing is
 // written to w. A bundle larger than maxBytes gives ErrBundleTooLarge; the
-// limit is checked before the transfer and again while it runs, because the
-// agent can write to the file in between. maxBytes of 0 or less is no
-// limit. On an error w can hold part of the bundle.
+// limit is checked before the transfer and again while it runs. maxBytes of
+// 0 or less is no limit. On an error w can hold part of the bundle.
 //
-// The export refs and the temporary bundle are removed before ExportCommits
+// git runs as the agent's user, and root streams the bundle out only after
+// it has moved the file where that user cannot reach it (see
+// gitTransferRoot). A bundle that is not a regular file is refused. The
+// export refs and the transfer directory are removed before ExportCommits
 // returns. The agent's index, HEAD, branches and reflogs do not change. Two
 // exports of one repository must not run at the same time, because they
 // share the export refs.
@@ -206,7 +258,13 @@ func ExportCommits(ctx context.Context, runner RunnerProxy, dir string, snap Wor
 		}
 	}
 
-	args := append([]string{"-c", exportScript, "sh", snap.Head, snap.WIP}, exclude...)
+	transfer, err := prepareTransfer(ctx, runner, "export")
+	if err != nil {
+		return false, fmt.Errorf("export commits: %w", err)
+	}
+	defer removeTransfer(ctx, runner, transfer)
+
+	args := append([]string{"-c", exportScript, "sh", transfer + "/work", snap.Head, snap.WIP}, exclude...)
 	resp, err := runner.Exec(ctx, &v1.ExecRequest{
 		Command:        "sh",
 		Args:           args,
@@ -220,18 +278,33 @@ func ExportCommits(ctx context.Context, runner RunnerProxy, dir string, snap Wor
 		return false, fmt.Errorf("export commits failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
 	}
 	fields, ok := markedLine(resp.Stdout, "kvarn-export")
-	if ok && len(fields) == 1 && fields[0] == "empty" {
-		return true, nil
-	}
-	if !ok || len(fields) != 2 || !isGuestTempPath(fields[0], "kvarn-export.") {
+	if !ok || len(fields) != 1 || (fields[0] != "empty" && fields[0] != "ready") {
 		return false, fmt.Errorf("export commits: unexpected output %q", strings.TrimSpace(resp.Stdout))
 	}
-	tmpDir := fields[0]
-	defer removeGuestTemp(ctx, runner, dir, tmpDir, true)
+	if fields[0] == "empty" {
+		return true, nil
+	}
 
-	size, err := strconv.ParseInt(fields[1], 10, 64)
+	resp, err = runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "sh",
+		Args:           []string{"-c", exportSealScript, "sh", transfer, gitTransferUser},
+		WorkingDir:     "/",
+		TimeoutSeconds: liveReadTimeout,
+		Privileged:     true,
+	})
 	if err != nil {
-		return false, fmt.Errorf("export commits: unexpected bundle size %q", fields[1])
+		return false, fmt.Errorf("export commits: %w", err)
+	}
+	if resp.ExitCode != 0 {
+		return false, fmt.Errorf("export commits: take the bundle failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	fields, ok = markedLine(resp.Stdout, "kvarn-sealed")
+	if !ok || len(fields) != 1 {
+		return false, fmt.Errorf("export commits: unexpected output %q", strings.TrimSpace(resp.Stdout))
+	}
+	size, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("export commits: unexpected bundle size %q", fields[0])
 	}
 	if maxBytes > 0 && size > maxBytes {
 		return false, fmt.Errorf("%w: the bundle is %d bytes, the limit is %d", ErrBundleTooLarge, size, maxBytes)
@@ -246,7 +319,7 @@ func ExportCommits(ctx context.Context, runner RunnerProxy, dir string, snap Wor
 	if maxBytes <= 0 {
 		cw.left = -1
 	}
-	err = runner.StreamFromGuest(streamCtx, tmpDir+"/export.bundle", cw)
+	err = runner.StreamFromGuest(streamCtx, transfer+"/export.bundle", cw)
 	if cw.exceeded {
 		return false, fmt.Errorf("%w: the bundle grew past %d bytes during the transfer", ErrBundleTooLarge, maxBytes)
 	}
@@ -350,8 +423,13 @@ func ConfigureRemote(ctx context.Context, runner RunnerProxy, dir, url string) e
 
 // ImportCommits copies bundle, a git bundle of size bytes that the host
 // made, into the guest and fetches refspecs from it into the repository in
-// dir. The bundle goes to a temporary file outside the worktree, which is
-// removed before ImportCommits returns.
+// dir.
+//
+// The runner writes the bundle as root, so it goes into a transfer directory
+// that root owns (see gitTransferRoot): in a directory of the agent's user, a
+// symlink in place of the file would make root write somewhere else. git
+// then reads it as the agent's user. The directory is removed before
+// ImportCommits returns.
 //
 // git refuses a refspec that writes to the branch that is checked out, which
 // keeps an import from changing the agent's worktree under it. FETCH_HEAD
@@ -366,33 +444,19 @@ func ImportCommits(ctx context.Context, runner RunnerProxy, dir string, bundle i
 		}
 	}
 
-	// mktemp runs as the unprivileged user, so the file belongs to it, and
-	// the runner writes into that file without a change of owner.
-	resp, err := runner.Exec(ctx, &v1.ExecRequest{
-		Command:        "sh",
-		Args:           []string{"-c", `f=$(mktemp "${TMPDIR:-/tmp}/kvarn-import.XXXXXX") && echo "kvarn-import $f"`},
-		WorkingDir:     dir,
-		TimeoutSeconds: liveReadTimeout,
-	})
+	transfer, err := prepareTransfer(ctx, runner, "import")
 	if err != nil {
 		return fmt.Errorf("import commits: %w", err)
 	}
-	if resp.ExitCode != 0 {
-		return fmt.Errorf("import commits: create a temporary file failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
-	}
-	fields, ok := markedLine(resp.Stdout, "kvarn-import")
-	if !ok || len(fields) != 1 || !isGuestTempPath(fields[0], "kvarn-import.") {
-		return fmt.Errorf("import commits: unexpected output %q", strings.TrimSpace(resp.Stdout))
-	}
-	path := fields[0]
-	defer removeGuestTemp(ctx, runner, dir, path, false)
+	defer removeTransfer(ctx, runner, transfer)
 
+	path := transfer + "/import.bundle"
 	if err := runner.StreamToGuest(ctx, path, bundle, size); err != nil {
 		return fmt.Errorf("import commits: %w", err)
 	}
 
 	args := append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", path}, refspecs...)
-	resp, err = runner.Exec(ctx, &v1.ExecRequest{
+	resp, err := runner.Exec(ctx, &v1.ExecRequest{
 		Command:        "git",
 		Args:           args,
 		WorkingDir:     dir,
@@ -458,36 +522,54 @@ func requireCommit(ctx context.Context, runner RunnerProxy, dir, sha string) err
 	return nil
 }
 
-// guestTempRe matches a path that mktemp made in a temp directory. Only such
-// a path is removed, so output that a login shell adds cannot make the
-// cleanup remove something else.
-var guestTempRe = regexp.MustCompile(`^/[A-Za-z0-9._/-]*/kvarn-[a-z]+\.[A-Za-z0-9]+$`)
+// transferDirRe matches the name of a transfer directory that mktemp made.
+var transferDirRe = regexp.MustCompile(`^(export|import)\.[A-Za-z0-9]+$`)
 
-func isGuestTempPath(path, prefix string) bool {
-	if !guestTempRe.MatchString(path) || strings.Contains(path, "/../") {
-		return false
+// prepareTransfer makes a transfer directory of kind as root and returns its
+// path. See gitTransferRoot.
+func prepareTransfer(ctx context.Context, runner RunnerProxy, kind string) (string, error) {
+	resp, err := runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "sh",
+		Args:           []string{"-c", transferPrepareScript, "sh", gitTransferRoot, kind, gitTransferUser},
+		WorkingDir:     "/",
+		TimeoutSeconds: liveReadTimeout,
+		Privileged:     true,
+	})
+	if err != nil {
+		return "", fmt.Errorf("make a transfer directory: %w", err)
 	}
-	base := path[strings.LastIndexByte(path, '/')+1:]
-	return strings.HasPrefix(base, prefix)
+	if resp.ExitCode != 0 {
+		return "", fmt.Errorf("make a transfer directory failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	fields, ok := markedLine(resp.Stdout, "kvarn-transfer")
+	if !ok || len(fields) != 1 || !isTransferDir(fields[0], kind) {
+		return "", fmt.Errorf("make a transfer directory: unexpected output %q", strings.TrimSpace(resp.Stdout))
+	}
+	return fields[0], nil
 }
 
-// removeGuestTemp removes a temporary file or directory of the guest, as the
-// unprivileged user that made it. It runs also when ctx is cancelled, so a
-// stopped transfer does not leave a bundle in the guest. A failure is not
-// reported: a file that stays is in the temp directory, outside the
-// worktree, where it changes nothing that the agent or the host reads.
-func removeGuestTemp(ctx context.Context, runner RunnerProxy, dir, path string, recursive bool) {
+// isTransferDir reports whether path is a transfer directory of kind
+// directly below gitTransferRoot. Only such a path is removed, so output
+// that a login shell adds cannot make the cleanup remove something else.
+func isTransferDir(path, kind string) bool {
+	name, ok := strings.CutPrefix(path, gitTransferRoot+"/")
+	return ok && transferDirRe.MatchString(name) && strings.HasPrefix(name, kind+".")
+}
+
+// removeTransfer removes a transfer directory as root. rm does not follow
+// the symlinks that the agent can put in work/. It runs also when ctx is
+// cancelled, so a stopped transfer does not leave a bundle in the guest. A
+// failure is not reported: a directory that stays is outside the worktree,
+// where it changes nothing that the agent or the host reads.
+func removeTransfer(ctx context.Context, runner RunnerProxy, path string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitCleanupTimeout)
 	defer cancel()
-	flag := "-f"
-	if recursive {
-		flag = "-rf"
-	}
 	_, _ = runner.Exec(ctx, &v1.ExecRequest{
 		Command:        "rm",
-		Args:           []string{flag, "--", path},
-		WorkingDir:     dir,
+		Args:           []string{"-rf", "--", path},
+		WorkingDir:     "/",
 		TimeoutSeconds: uint32(gitCleanupTimeout / time.Second),
+		Privileged:     true,
 	})
 }
 

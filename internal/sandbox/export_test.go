@@ -95,3 +95,12 @@ func NewBridgedSessionForTest(provider vm.Provider, instance *vm.VM, listener ne
 	sess.addCloser(link.closeListener)
 	return sess, nil
 }
+
+// SetGitTransferForTest replaces the directory that holds the git transfer
+// directories and the user that the agent's commands run as, so specs can
+// run the transfers without root. It returns a function that restores both.
+func SetGitTransferForTest(root, user string) func() {
+	prevRoot, prevUser := gitTransferRoot, gitTransferUser
+	gitTransferRoot, gitTransferUser = root, user
+	return func() { gitTransferRoot, gitTransferUser = prevRoot, prevUser }
+}

@@ -6,9 +6,11 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/sandbox"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -34,6 +36,33 @@ func (g *growingRunner) StreamFromGuest(ctx context.Context, srcPath string, des
 		return err
 	}
 	return g.gitRunnerProxy.StreamFromGuest(ctx, srcPath, dest)
+}
+
+// swappingRunner replaces the bundle that the export writes as the agent's
+// user, after git wrote it and before the host takes it, the way an agent can
+// try to make root read another file.
+type swappingRunner struct {
+	*gitRunnerProxy
+	swap func(bundle string)
+}
+
+func (s *swappingRunner) Exec(ctx context.Context, req *v1.ExecRequest) (*v1.ExecResponse, error) {
+	resp, err := s.gitRunnerProxy.Exec(ctx, req)
+	if err == nil && !req.Privileged && len(req.Args) > 3 && strings.Contains(req.Args[1], "git bundle create") {
+		s.swap(filepath.Join(req.Args[3], "export.bundle"))
+	}
+	return resp, err
+}
+
+// recordingRunner records where the runner writes a streamed file.
+type recordingRunner struct {
+	*gitRunnerProxy
+	written []string
+}
+
+func (r *recordingRunner) StreamToGuest(ctx context.Context, destPath string, src io.Reader, size int64) error {
+	r.written = append(r.written, destPath)
+	return r.gitRunnerProxy.StreamToGuest(ctx, destPath, src, size)
 }
 
 // initRepo makes a repository in dir that never signs and has an identity,
@@ -76,12 +105,13 @@ func bundlePrerequisites(path string) []string {
 
 var _ = Describe("Guest git sync", func() {
 	var (
-		ctx    context.Context
-		runner *gitRunnerProxy
-		root   string
-		tmp    string
-		ws     string
-		base   string
+		ctx      context.Context
+		runner   *gitRunnerProxy
+		root     string
+		tmp      string
+		transfer string
+		ws       string
+		base     string
 	)
 
 	BeforeEach(func() {
@@ -102,6 +132,12 @@ var _ = Describe("Guest git sync", func() {
 				os.Unsetenv("TMPDIR")
 			}
 		})
+
+		// The transfers run without root here, as the user of the test.
+		transfer = filepath.Join(root, "transfer")
+		me, err := user.Current()
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(sandbox.SetGitTransferForTest(transfer, me.Username))
 
 		ws = filepath.Join(root, "workspace")
 		initRepo(ws)
@@ -127,14 +163,20 @@ var _ = Describe("Guest git sync", func() {
 		git(dir, "add", "staged.txt")
 	}
 
-	// tempLeft lists what the guest left in its temp directory.
+	// tempLeft lists what the guest left in its temp directory and in the
+	// transfer directory.
 	tempLeft := func() []string {
 		GinkgoHelper()
-		entries, err := os.ReadDir(tmp)
-		Expect(err).NotTo(HaveOccurred())
 		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
+		for _, d := range []string{tmp, transfer} {
+			entries, err := os.ReadDir(d)
+			if os.IsNotExist(err) {
+				continue
+			}
+			Expect(err).NotTo(HaveOccurred())
+			for _, e := range entries {
+				names = append(names, filepath.Join(d, e.Name()))
+			}
 		}
 		return names
 	}
@@ -331,6 +373,55 @@ var _ = Describe("Guest git sync", func() {
 			Expect(tempLeft()).To(BeEmpty())
 		})
 
+		Describe("a bundle that the agent replaces", func() {
+			var (
+				snap   sandbox.WorkspaceSnapshot
+				secret string
+			)
+
+			BeforeEach(func() {
+				writeFile(ws, "plain.txt", "first change\n", 0o644)
+				git(ws, "commit", "-q", "-am", "one")
+				var err error
+				snap, err = sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				secret = filepath.Join(root, "secret")
+				Expect(os.WriteFile(secret, []byte("root only\n"), 0o600)).To(Succeed())
+			})
+
+			refused := func(swap func(bundle string)) {
+				GinkgoHelper()
+				swapper := &swappingRunner{gitRunnerProxy: runner, swap: swap}
+				var buf bytes.Buffer
+				_, err := sandbox.ExportCommits(ctx, swapper, ws, snap, []string{base}, 0, &buf)
+				Expect(err).To(MatchError(ContainSubstring("not a regular file")))
+				Expect(buf.Len()).To(BeZero(), "nothing is read")
+				Expect(tempLeft()).To(BeEmpty())
+				Expect(os.ReadFile(secret)).To(Equal([]byte("root only\n")))
+			}
+
+			It("refuses a symlink", func() {
+				refused(func(bundle string) {
+					Expect(os.Remove(bundle)).To(Succeed())
+					Expect(os.Symlink(secret, bundle)).To(Succeed())
+				})
+			})
+
+			It("refuses a hard link", func() {
+				refused(func(bundle string) {
+					Expect(os.Remove(bundle)).To(Succeed())
+					Expect(os.Link(secret, bundle)).To(Succeed())
+				})
+			})
+
+			It("refuses a directory", func() {
+				refused(func(bundle string) {
+					Expect(os.Remove(bundle)).To(Succeed())
+					Expect(os.Mkdir(bundle, 0o700)).To(Succeed())
+				})
+			})
+		})
+
 		It("stops a bundle that grows past the limit during the transfer", func() {
 			writeFile(ws, "plain.txt", "first change\n", 0o644)
 			git(ws, "commit", "-q", "-am", "one")
@@ -421,8 +512,13 @@ var _ = Describe("Guest git sync", func() {
 
 			data, err := os.ReadFile(path)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(sandbox.ImportCommits(ctx, runner, ws, bytes.NewReader(data), int64(len(data)),
+			recorder := &recordingRunner{gitRunnerProxy: runner}
+			Expect(sandbox.ImportCommits(ctx, recorder, ws, bytes.NewReader(data), int64(len(data)),
 				[]string{"+refs/heads/main:refs/remotes/origin/main"})).To(Succeed())
+
+			By("writing the bundle only into a transfer directory")
+			Expect(recorder.written).To(HaveLen(1))
+			Expect(recorder.written[0]).To(MatchRegexp(`^` + transfer + `/import\.[A-Za-z0-9]+/import\.bundle$`))
 
 			Expect(gitOut(ws, "rev-parse", "refs/remotes/origin/main")).To(Equal(upstream))
 			Expect(gitOut(ws, "rev-parse", "HEAD")).To(Equal(base), "the agent's branch does not move")
