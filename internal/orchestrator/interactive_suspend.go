@@ -551,6 +551,7 @@ func (r *interactiveRun) resumeFailed(err error) error {
 // snapshotToUse returns the snapshot directory a resume should try, or "".
 // A snapshot needs a provider that can resume it, and one made by another
 // process also needs its record and a stored conversation that matches it.
+// For a chat that keeps the guest's commits, that record must name a head.
 func (r *interactiveRun) snapshotToUse() string {
 	if _, ok := r.s.provider.(vm.Suspender); !ok {
 		return ""
@@ -561,6 +562,19 @@ func (r *interactiveRun) snapshotToUse() string {
 	}
 	if _, err := os.Stat(filepath.Join(info.SnapshotDir, vmSnapshotDir)); err != nil {
 		return ""
+	}
+	r.mu.Lock()
+	parked := r.parked
+	r.mu.Unlock()
+	if parked == nil && r.syncsGit() {
+		// A record with no head is from a version that did not keep the
+		// guest's commits: its guest has no origin remote for the chat's git
+		// endpoint, and its HEAD is not the head the host knows. A cold
+		// resume builds the guest again from the stored head.
+		if rec, err := readSnapshotRecord(info.SnapshotDir); err == nil && rec.Head == "" {
+			r.log.Info("the snapshot predates the guest's own commits; resuming from the checkpoint")
+			return ""
+		}
 	}
 	return info.SnapshotDir
 }

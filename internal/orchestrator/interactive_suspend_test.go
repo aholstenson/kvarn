@@ -839,6 +839,37 @@ var _ = Describe("Suspending and resuming interactive sessions", func() {
 		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
 	})
 
+	It("boots from the checkpoint instead of a snapshot whose record names no head", func() {
+		first := env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := startIdle(first)
+		suspendNow(first, id)
+		stop(first)
+
+		// A record as a version that did not keep the guest's commits wrote
+		// it: its guest has no origin remote and an old HEAD.
+		path := filepath.Join(suspendInfo(id).SnapshotDir, "resume.json")
+		data, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		var rec map[string]any
+		Expect(json.Unmarshal(data, &rec)).To(Succeed())
+		Expect(rec).To(HaveKey("head"))
+		delete(rec, "head")
+		data, err = json.Marshal(rec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.WriteFile(path, data, 0o600)).To(Succeed())
+
+		second := env.boot(orchestrator.InteractivePolicy{}, nil)
+		send(second, id, "add a farewell")
+		Eventually(turnsEnded(id), "20s").Should(Equal(2))
+		settlesAs(id, session.StateAwaitingInput)
+
+		Expect(env.reattachCount()).To(BeZero())
+		events := lifecycle(id)
+		Expect(events[len(events)-1].Method).To(Equal(session.LifecycleCheckpoint))
+		Expect(env.allSandboxes()).To(HaveLen(2), "a new VM boots")
+		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
 	Describe("the chat's git endpoint", func() {
 		bootGit := func() []http.Handler {
 			env.mu.Lock()
