@@ -180,6 +180,79 @@ var _ = Describe("Store", func() {
 		})
 	})
 
+	Describe("FetchBranchesInto", func() {
+		var dest string
+		tipOf := func(branch string) string {
+			return strings.TrimSpace(outputIn(workDir, "git", "rev-parse", "refs/remotes/origin/"+branch))
+		}
+		destRef := func(name string) string {
+			out, err := exec.Command("git", "-C", dest, "rev-parse", "--verify", "--quiet", name).Output()
+			if err != nil {
+				return ""
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		BeforeEach(func() {
+			runIn(workDir, "git", "checkout", "-b", "feature")
+			commit(workDir, "f.txt", "f\n", "feature")
+			runIn(workDir, "git", "push", "origin", "feature")
+			runIn(workDir, "git", "checkout", "main")
+			runIn(workDir, "git", "fetch", "origin")
+
+			dest = filepath.Join(tmpDir, "dest")
+			Expect(store.Clone(ctx, mirror.CloneOpts{Ref: ref, Branch: "main", Destination: dest})).To(Succeed())
+		})
+
+		It("writes each branch under the prefix and records it in the mirror", func() {
+			tips := map[string]string{"main": tipOf("main"), "feature": tipOf("feature")}
+			Expect(store.FetchBranchesInto(ctx, ref, tips, dest, "refs/namespaces/origin/refs/heads/")).To(Succeed())
+
+			Expect(destRef("refs/namespaces/origin/refs/heads/main")).To(Equal(tips["main"]))
+			Expect(destRef("refs/namespaces/origin/refs/heads/feature")).To(Equal(tips["feature"]))
+			// No local branch is made for a branch that only the prefix names.
+			Expect(destRef("refs/heads/feature")).To(BeEmpty())
+			entries, err := store.List()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(entries[0].Branches).To(ConsistOf("main", "feature"))
+		})
+
+		It("does not reach the forge for branches whose mirror ref is at the tip", func() {
+			tips := map[string]string{"main": tipOf("main"), "feature": tipOf("feature")}
+			Expect(store.FetchBranchesInto(ctx, ref, tips, dest, "refs/kvarn/test/")).To(Succeed())
+
+			Expect(os.RemoveAll(bareDir)).To(Succeed())
+			Expect(store.FetchBranchesInto(ctx, ref, tips, dest, "refs/kvarn/other/")).To(Succeed())
+			Expect(destRef("refs/kvarn/other/feature")).To(Equal(tips["feature"]))
+		})
+
+		It("fetches a branch that moved", func() {
+			tips := map[string]string{"main": tipOf("main")}
+			Expect(store.FetchBranchesInto(ctx, ref, tips, dest, "refs/kvarn/test/")).To(Succeed())
+
+			commit(workDir, "m.txt", "m\n", "moved")
+			runIn(workDir, "git", "push", "origin", "HEAD:main")
+			runIn(workDir, "git", "fetch", "origin")
+			tips["main"] = tipOf("main")
+
+			Expect(store.FetchBranchesInto(ctx, ref, tips, dest, "refs/kvarn/test/")).To(Succeed())
+			Expect(destRef("refs/kvarn/test/main")).To(Equal(tips["main"]))
+			Expect(mirrorRef(storeIn, "demo", "main")).To(Equal(tips["main"]))
+		})
+
+		It("fails for a branch that the forge does not have, and keeps the mirror", func() {
+			Expect(store.Refresh(ctx, ref, "main")).To(Succeed())
+			err := store.FetchBranchesInto(ctx, ref, map[string]string{"gone": tipOf("main")}, dest, "refs/kvarn/test/")
+			Expect(err).To(HaveOccurred())
+			Expect(mirrorRef(storeIn, "demo", "main")).NotTo(BeEmpty())
+		})
+
+		It("refuses a prefix outside refs/", func() {
+			err := store.FetchBranchesInto(ctx, ref, map[string]string{"main": tipOf("main")}, dest, "heads/")
+			Expect(err).To(HaveOccurred())
+		})
+	})
+
 	Describe("Prune and GC", func() {
 		It("drops branch refs no job has asked for recently", func() {
 			runIn(workDir, "git", "checkout", "-b", "stale")

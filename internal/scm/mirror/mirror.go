@@ -429,6 +429,210 @@ func (s *Store) FetchInto(ctx context.Context, ref Ref, branch, destRepo string)
 	})
 }
 
+// refspecChunk is the largest number of refspecs one fetch gets. A
+// repository can have thousands of branches, and a command line has a size
+// limit.
+const refspecChunk = 256
+
+// FetchBranchesInto brings each branch of tips into destRepo as the ref
+// destPrefix+<branch>, and takes the objects from the mirror.
+//
+// tips maps each branch to the commit that the caller read from the forge
+// just before. The mirror fetches from the forge only the branches whose
+// mirror ref is not at that commit, all in one fetch, so a branch that did
+// not move costs no network. The destination refs get the tips of the
+// mirror, which are the same as tips or newer.
+//
+// Give only branches that exist on the forge. A fetch that fails is an
+// error, and unlike Refresh it does not rebuild the mirror: a branch that
+// the forge deleted after the caller read tips also makes the fetch fail,
+// and that is no reason to throw the mirror away.
+func (s *Store) FetchBranchesInto(ctx context.Context, ref Ref, tips map[string]string, destRepo, destPrefix string) error {
+	if destRepo == "" {
+		return errors.New("destination repository is required")
+	}
+	if destPrefix == "" || !strings.HasPrefix(destPrefix, "refs/") || !strings.HasSuffix(destPrefix, "/") {
+		return fmt.Errorf("destination prefix %q must start with refs/ and end with /", destPrefix)
+	}
+	if ref.Project == "" {
+		return errors.New("project is required")
+	}
+	if ref.URL == "" {
+		return errors.New("repository URL is required")
+	}
+	if len(tips) == 0 {
+		return nil
+	}
+	branches := make([]string, 0, len(tips))
+	for b := range tips {
+		if b == "" {
+			return errors.New("branch is required")
+		}
+		branches = append(branches, b)
+	}
+	sort.Strings(branches)
+	if err := s.ensureProjectDir(ref); err != nil {
+		return err
+	}
+	log := s.logger(ctx, ref.Project)
+	mirrorPath := s.mirrorPath(ref.Project)
+
+	// The exclusive lock is needed anyway for the metadata write, so the
+	// comparison is made under it too.
+	exclusive, err := s.lock(ctx, ref.Project, true)
+	if err != nil {
+		return err
+	}
+	current, err := mirrorTips(ctx, mirrorPath)
+	if err != nil {
+		exclusive.Release()
+		return err
+	}
+	var stale []string
+	for _, b := range branches {
+		if current[b] != tips[b] {
+			stale = append(stale, b)
+		}
+	}
+	if len(stale) > 0 {
+		if !isMirror(mirrorPath) {
+			log.Info("creating repository mirror",
+				"url", gitscm.RedactURL(ref.URL), "path", mirrorPath, "depth", ref.Depth)
+			if err := initMirror(ctx, mirrorPath); err != nil {
+				exclusive.Release()
+				return err
+			}
+		}
+		fetchStart := time.Now()
+		if err := s.fetchBranches(ctx, ref, stale); err != nil {
+			exclusive.Release()
+			return err
+		}
+		log.Info("fetched branches into the mirror",
+			"branches", len(stale), "duration", logging.Elapsed(fetchStart))
+		if current, err = mirrorTips(ctx, mirrorPath); err != nil {
+			exclusive.Release()
+			return err
+		}
+	}
+	err = s.writeTouchMany(ref, branches, current, stale)
+	exclusive.Release()
+	if err != nil {
+		return err
+	}
+
+	shared, err := s.lock(ctx, ref.Project, false)
+	if err != nil {
+		return err
+	}
+	defer shared.Release()
+	refspecs := make([]string, len(branches))
+	for i, b := range branches {
+		refspecs[i] = "+refs/heads/" + b + ":" + destPrefix + b
+	}
+	for start := 0; start < len(refspecs); start += refspecChunk {
+		chunk := refspecs[start:min(start+refspecChunk, len(refspecs))]
+		if _, err := gitscm.Run(ctx, gitscm.Cmd{
+			Dir:      destRepo,
+			Sub:      "fetch",
+			Flags:    []string{"--no-tags"},
+			Operands: append([]string{mirrorPath}, chunk...),
+		}); err != nil {
+			return fmt.Errorf("fetch branches from mirror %s: %w", ref.Project, err)
+		}
+	}
+	return nil
+}
+
+// fetchBranches brings several branches into the mirror with one fetch for
+// each chunk of refspecs. The caller holds the exclusive lock.
+func (s *Store) fetchBranches(ctx context.Context, ref Ref, branches []string) error {
+	auth, err := gitscm.ResolveAuth(ctx, ref.URL, ref.Credentials)
+	if err != nil {
+		return err
+	}
+	defer auth.Close()
+
+	flags := []string{"--no-tags"}
+	if ref.Depth > 0 {
+		flags = append(flags, "--depth", strconv.Itoa(ref.Depth))
+	}
+	for start := 0; start < len(branches); start += refspecChunk {
+		chunk := branches[start:min(start+refspecChunk, len(branches))]
+		operands := []string{ref.URL}
+		for _, b := range chunk {
+			operands = append(operands, "+refs/heads/"+b+":refs/heads/"+b)
+		}
+		if _, err := gitscm.Run(ctx, gitscm.Cmd{
+			Dir:      s.mirrorPath(ref.Project),
+			Config:   auth.Config,
+			Env:      auth.Env,
+			Sub:      "fetch",
+			Flags:    flags,
+			Operands: operands,
+		}); err != nil {
+			return fmt.Errorf("fetch %s (%d branches): %w", ref.Project, len(chunk), err)
+		}
+	}
+	return nil
+}
+
+// mirrorTips returns the commit of each branch of the mirror at mirrorPath,
+// or nothing when the mirror does not exist yet.
+func mirrorTips(ctx context.Context, mirrorPath string) (map[string]string, error) {
+	tips := map[string]string{}
+	if !isMirror(mirrorPath) {
+		return tips, nil
+	}
+	out, err := gitscm.Run(ctx, gitscm.Cmd{
+		Dir:      mirrorPath,
+		Sub:      "for-each-ref",
+		Flags:    []string{"--format=%(objectname) %(refname)"},
+		Operands: []string{"refs/heads/"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list mirror branches: %w", err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		sha, name, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if b, ok := strings.CutPrefix(name, "refs/heads/"); ok {
+			tips[b] = sha
+		}
+	}
+	return tips, nil
+}
+
+// writeTouchMany records that branches were used, and that the ones in
+// fetched were fetched, with one write of the metadata. The caller holds the
+// exclusive lock.
+func (s *Store) writeTouchMany(ref Ref, branches []string, tips map[string]string, fetched []string) error {
+	now := time.Now()
+	m := s.readMeta(ref.Project)
+	m.URL = gitscm.RedactURL(ref.URL)
+	m.Depth = ref.Depth
+	m.LastUsed = now
+	if m.Branches == nil {
+		m.Branches = map[string]branchMeta{}
+	}
+	wasFetched := make(map[string]bool, len(fetched))
+	for _, b := range fetched {
+		wasFetched[b] = true
+	}
+	for _, b := range branches {
+		bm := m.Branches[b]
+		bm.SHA = tips[b]
+		bm.LastUsed = now
+		if wasFetched[b] {
+			bm.LastFetch = now
+		}
+		m.Branches[b] = bm
+	}
+	return s.writeMeta(ref.Project, m)
+}
+
 // UnshallowFrom completes a job clone's history out of the mirror, for the case
 // where the commit two branches parted at lies deeper than the clone's depth.
 //
