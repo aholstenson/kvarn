@@ -41,6 +41,12 @@ import (
 // so a real request stays far below it.
 const DefaultMaxRequestBytes = 32 << 20
 
+// DefaultMaxConcurrent is the number of upload-pack processes that a handler
+// runs at the same time when Options.MaxConcurrent is zero. A guest has one
+// repository and fetches from it one time at a time, so two are sufficient,
+// and the limit keeps a guest from starting many pack processes on the host.
+const DefaultMaxConcurrent = 2
+
 // Options configures a handler.
 type Options struct {
 	// RepoDir is the repository whose objects are served.
@@ -60,6 +66,10 @@ type Options struct {
 	// MaxRequestBytes is the largest request body, after decompression.
 	// Zero uses DefaultMaxRequestBytes.
 	MaxRequestBytes int64
+	// MaxConcurrent is the largest number of upload-pack processes that run
+	// at the same time. A request over it waits for a free place until its
+	// context ends. Zero uses DefaultMaxConcurrent.
+	MaxConcurrent int
 }
 
 // PublicError is a Refresh error whose Message the guest can see.
@@ -82,6 +92,7 @@ const (
 	pushRefusedMessage   = "kvarn: pushing is not possible from this workspace, and it is not necessary. " +
 		"Commit your work. The host takes your commits, and the user submits them."
 	dumbRefusedMessage = "kvarn: this server supports only the smart HTTP protocol of git."
+	busyMessage        = "kvarn: the server is busy. Try again later."
 )
 
 // NewHandler serves read-only smart HTTP (upload-pack only). receive-pack is
@@ -94,12 +105,30 @@ func NewHandler(opts Options) http.Handler {
 	if opts.MaxRequestBytes <= 0 {
 		opts.MaxRequestBytes = DefaultMaxRequestBytes
 	}
-	return &handler{opts: opts}
+	if opts.MaxConcurrent <= 0 {
+		opts.MaxConcurrent = DefaultMaxConcurrent
+	}
+	return &handler{opts: opts, slots: make(chan struct{}, opts.MaxConcurrent)}
 }
 
 type handler struct {
 	opts Options
+	// slots holds one value for each upload-pack process that runs.
+	slots chan struct{}
 }
+
+// acquire waits for a free place to run upload-pack. It returns false when
+// ctx ends first. A true result must be followed by a call to release.
+func (h *handler) acquire(ctx context.Context) bool {
+	select {
+	case h.slots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (h *handler) release() { <-h.slots }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
@@ -159,6 +188,12 @@ func (h *handler) advertise(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !h.acquire(ctx) {
+		textError(w, http.StatusServiceUnavailable, busyMessage)
+		return
+	}
+	defer h.release()
+
 	protocol := gitProtocol(r)
 	var out bytes.Buffer
 	// The advertisement is small, so it is held whole. Thus a failure of git
@@ -188,54 +223,97 @@ func (h *handler) uploadPack(w http.ResponseWriter, r *http.Request) {
 		textError(w, http.StatusUnsupportedMediaType, "kvarn: unexpected content type")
 		return
 	}
-
-	body, err := h.readBody(w, r)
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			textError(w, http.StatusRequestEntityTooLarge, "kvarn: the request is too large")
-			return
-		}
-		h.opts.Log.Warn("read git request failed", "error", err)
-		textError(w, http.StatusBadRequest, "kvarn: the request could not be read")
+	ctx := r.Context()
+	if !h.acquire(ctx) {
+		textError(w, http.StatusServiceUnavailable, busyMessage)
 		return
 	}
+	defer h.release()
+
+	body, err := h.openBody(w, r)
+	if err != nil {
+		h.bodyError(w, err)
+		return
+	}
+	defer body.Close()
 
 	hdr := w.Header()
 	noCache(hdr)
 	hdr.Set("Content-Type", "application/x-git-upload-pack-result")
 	out := &responseWriter{w: w}
-	// The request context stops git when the client goes away.
-	_, err = scmgit.Run(r.Context(), h.cmd(gitProtocol(r), []string{"--stateless-rpc"}, bytes.NewReader(body), out))
-	if err != nil {
-		if r.Context().Err() == nil {
+	// The body goes to git while git runs, so the host never holds a whole
+	// request. The request context stops git when the client goes away.
+	_, err = scmgit.Run(ctx, h.cmd(gitProtocol(r), []string{"--stateless-rpc"}, body, out))
+	if out.started {
+		if err != nil && ctx.Err() == nil {
 			h.opts.Log.Warn("git upload-pack failed", "error", err)
 		}
-		if !out.started {
-			textError(w, http.StatusInternalServerError, "kvarn: the server could not send the objects")
+		return
+	}
+	// git can stop before it reads the whole body, for example at a
+	// protocol error. The rest of the body is read here, up to the limit,
+	// so that a body over the limit always gets the same answer.
+	_, _ = io.Copy(io.Discard, body)
+	if body.err != nil {
+		h.bodyError(w, body.err)
+		return
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			h.opts.Log.Warn("git upload-pack failed", "error", err)
 		}
+		textError(w, http.StatusInternalServerError, "kvarn: the server could not send the objects")
 	}
 }
 
-// readBody reads the whole request body, gzip or plain, up to the limit. git
-// sends a large request with Content-Encoding: gzip. The limit applies after
+// bodyError answers a request whose body could not be read.
+func (h *handler) bodyError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		textError(w, http.StatusRequestEntityTooLarge, "kvarn: the request is too large")
+		return
+	}
+	h.opts.Log.Warn("read git request failed", "error", err)
+	textError(w, http.StatusBadRequest, "kvarn: the request could not be read")
+}
+
+// requestBody is the request body as git reads it. It records the first
+// read error other than io.EOF, because the command that reads it does not
+// pass that error on when git stops first.
+type requestBody struct {
+	r     io.Reader
+	close func() error
+	err   error
+}
+
+func (b *requestBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && b.err == nil {
+		b.err = err
+	}
+	return n, err
+}
+
+func (b *requestBody) Close() error { return b.close() }
+
+// openBody opens the request body, gzip or plain, with the limit. git sends
+// a large request with Content-Encoding: gzip. The limit applies after
 // decompression too, so a small compressed body cannot expand without end.
-func (h *handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+func (h *handler) openBody(w http.ResponseWriter, r *http.Request) (*requestBody, error) {
 	limit := h.opts.MaxRequestBytes
-	var body io.ReadCloser = http.MaxBytesReader(w, r.Body, limit)
+	raw := http.MaxBytesReader(w, r.Body, limit)
 	switch enc := r.Header.Get("Content-Encoding"); enc {
 	case "", "identity":
+		return &requestBody{r: raw, close: raw.Close}, nil
 	case "gzip", "x-gzip":
-		gz, err := gzip.NewReader(body)
+		gz, err := gzip.NewReader(raw)
 		if err != nil {
 			return nil, err
 		}
-		defer gz.Close()
-		body = http.MaxBytesReader(w, gz, limit)
+		return &requestBody{r: http.MaxBytesReader(w, gz, limit), close: gz.Close}, nil
 	default:
 		return nil, fmt.Errorf("content encoding %q is not supported", enc)
 	}
-	return io.ReadAll(body)
 }
 
 // cmd builds the upload-pack command line.
@@ -244,10 +322,14 @@ func (h *handler) cmd(protocol string, flags []string, in io.Reader, out io.Writ
 		// In protocol v0 a client can then ask only for objects that the
 		// advertised refs reach, whatever the configuration of the
 		// repository says.
+		//
+		// One thread per pack keeps the CPU that one guest can use on the
+		// host small; the number of processes is limited by the handler.
 		Config: []string{
 			"uploadpack.allowTipSHA1InWant=false",
 			"uploadpack.allowReachableSHA1InWant=false",
 			"uploadpack.allowAnySHA1InWant=false",
+			"pack.threads=1",
 		},
 		// Both are always set, so that a value in the environment of the
 		// host process cannot change what the guest sees.

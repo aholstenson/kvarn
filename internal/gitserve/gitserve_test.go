@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -58,6 +59,8 @@ var _ = Describe("Handler", func() {
 		refresh  func(ctx context.Context) error
 		refreshN atomic.Int32
 		maxBody  int64
+		maxConc  int
+		entered  atomic.Int32
 	)
 
 	// gitRun runs the client git and returns its combined output and error.
@@ -100,6 +103,8 @@ var _ = Describe("Handler", func() {
 		refreshN.Store(0)
 		refresh = func(context.Context) error { return nil }
 		maxBody = 0
+		maxConc = 0
+		entered.Store(0)
 	})
 
 	JustBeforeEach(func() {
@@ -111,8 +116,12 @@ var _ = Describe("Handler", func() {
 				return refresh(ctx)
 			},
 			MaxRequestBytes: maxBody,
+			MaxConcurrent:   maxConc,
 		})
-		srv = httptest.NewServer(h)
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			entered.Add(1)
+			h.ServeHTTP(w, r)
+		}))
 		DeferCleanup(srv.Close)
 		url = srv.URL + "/repo.git"
 	})
@@ -213,6 +222,68 @@ var _ = Describe("Handler", func() {
 			Expect(resp.StatusCode).To(Equal(http.StatusOK), string(out))
 			Expect(string(out)).To(ContainSubstring(devTip + " refs/heads/develop"))
 			Expect(string(out)).NotTo(ContainSubstring("secret"))
+		})
+
+		Context("with requests over the concurrency limit", func() {
+			// lsRefs sends a v2 ls-refs request with body and returns the
+			// status, or an error when the client gives up first.
+			lsRefs := func(client *http.Client, body io.Reader) (int, error) {
+				req, err := http.NewRequest(http.MethodPost, url+"/git-upload-pack", body)
+				Expect(err).NotTo(HaveOccurred())
+				req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+				req.Header.Set("Git-Protocol", "version=2")
+				resp, err := client.Do(req)
+				if err != nil {
+					return 0, err
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				return resp.StatusCode, nil
+			}
+			const complete = "0014command=ls-refs\n00010000"
+
+			It("runs at most two upload-pack processes and makes the others wait", func() {
+				// Each held request sends only its command line, so git
+				// waits for the rest of the body and keeps its place.
+				var holds []*io.PipeWriter
+				var held []chan int
+				for range gitserve.DefaultMaxConcurrent {
+					pr, pw := io.Pipe()
+					holds = append(holds, pw)
+					done := make(chan int, 1)
+					held = append(held, done)
+					go func() {
+						defer GinkgoRecover()
+						status, _ := lsRefs(http.DefaultClient, pr)
+						done <- status
+					}()
+					_, err := io.WriteString(pw, "0014command=ls-refs\n")
+					Expect(err).NotTo(HaveOccurred())
+				}
+				DeferCleanup(func() {
+					for _, pw := range holds {
+						_ = pw.Close()
+					}
+				})
+				Eventually(entered.Load).Should(BeEquivalentTo(gitserve.DefaultMaxConcurrent))
+
+				// A request whose context ends while it waits gets nothing.
+				_, err := lsRefs(&http.Client{Timeout: 300 * time.Millisecond}, strings.NewReader(complete))
+				Expect(err).To(HaveOccurred())
+
+				waiting := make(chan int, 1)
+				go func() {
+					defer GinkgoRecover()
+					status, err := lsRefs(http.DefaultClient, strings.NewReader(complete))
+					Expect(err).NotTo(HaveOccurred())
+					waiting <- status
+				}()
+				Consistently(waiting, 300*time.Millisecond).ShouldNot(Receive())
+
+				Expect(holds[0].Close()).To(Succeed())
+				Eventually(held[0], 5*time.Second).Should(Receive())
+				Eventually(waiting, 5*time.Second).Should(Receive(Equal(http.StatusOK)))
+			})
 		})
 
 		Context("with a small body limit", func() {
