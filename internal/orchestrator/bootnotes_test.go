@@ -112,6 +112,19 @@ var _ = Describe("Boot notes in the session", func() {
 		Expect(runToFailure()).NotTo(ContainElement(HavePrefix("kvarn.yml: ")))
 	})
 
+	It("boots a repository that has no kvarn.yml", func() {
+		opts = newOpts("")
+		opts.ForgeTypes = map[string]forge.Forge{"mock": &mockForge{scmImpl: &mockSCM{}}}
+		booted := false
+		opts.SandboxFactory = func(context.Context, sandbox.Opts) (orchestrator.Sandbox, error) {
+			booted = true
+			return nil, errors.New("this spec does not start VMs")
+		}
+
+		Expect(runToFailure()).NotTo(ContainElement(HavePrefix("kvarn.yml: ")))
+		Expect(booted).To(BeTrue(), "the job gets as far as the VM")
+	})
+
 	It("names each cache path that was not restored before the summary", func() {
 		opts = newOpts("version: 1\n")
 		opts.SandboxFactory = func(_ context.Context, o sandbox.Opts) (orchestrator.Sandbox, error) {

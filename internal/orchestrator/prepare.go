@@ -211,9 +211,12 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 	}
 	// Load drops a part of kvarn.yml that it cannot use and continues. Each
 	// warning goes to the session, so the person who reads the job sees that
-	// the job does less than kvarn.yml asks for, and why.
-	for _, w := range cfg.Warnings {
-		s.sessionMgr.UpdateState(ctx, sessionID, session.StateCloning, "kvarn.yml: "+w)
+	// the job does less than kvarn.yml asks for, and why. A repository
+	// without kvarn.yml has no config and no warnings.
+	if cfg != nil {
+		for _, w := range cfg.Warnings {
+			s.sessionMgr.UpdateState(ctx, sessionID, session.StateCloning, "kvarn.yml: "+w)
+		}
 	}
 
 	// The repository is on disk, so its `modes:` block is finally readable and
