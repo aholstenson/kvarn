@@ -186,7 +186,9 @@ type consumedMessages struct {
 var allConsumed = consumedMessages{Prompt: true, MessagesThrough: math.MaxInt64}
 
 // Formats of a stored conversation. Format 1 has no Consumed and format 2
-// no Head; both are still read.
+// no Head; both are still read. A version that does not know format 3 reads
+// it as raw agent state, so a downgrade after a chat stored format 3 is not
+// supported.
 const (
 	storedConversationFormat   = 3
 	storedConversationFormatV2 = 2
