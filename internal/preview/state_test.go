@@ -215,7 +215,9 @@ func stateArchive(members ...tar.Header) []byte {
 	Expect(err).NotTo(HaveOccurred())
 	tw := tar.NewWriter(enc)
 	for _, m := range members {
-		m.Mode = 0o755
+		if m.Mode == 0 {
+			m.Mode = 0o755
+		}
 		Expect(tw.WriteHeader(&m)).To(Succeed())
 	}
 	Expect(tw.Close()).To(Succeed())
@@ -612,6 +614,18 @@ var _ = Describe("Preview state", func() {
 
 			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
 			Expect(err).To(MatchError(ContainSubstring("hard link")))
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("refuses an archive with a set-user-ID file that root owns", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				tar.Header{Name: "home/kvarn/state/sh", Typeflag: tar.TypeReg, Mode: 0o4755},
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("set-user-ID")))
 			Expect(guest.call(" -xf ")).To(BeNil())
 		})
 

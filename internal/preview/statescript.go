@@ -192,6 +192,12 @@ func nestsUnder(p, root string) bool {
 	return p == root || strings.HasPrefix(p, strings.TrimSuffix(root, "/")+"/")
 }
 
+// The set-user-ID and set-group-ID bits of a tar header mode.
+const (
+	cISUID = 0o4000
+	cISGID = 0o2000
+)
+
 // errBadStateArchive is the error of a state archive that a restore refuses.
 var errBadStateArchive = errors.New("preview state archive is not safe to unpack")
 
@@ -201,7 +207,10 @@ var errBadStateArchive = errors.New("preview state archive is not safe to unpack
 //
 // It refuses an archive with a member name or a hard link target that has a
 // ".." element, and a hard link that points outside the extracted roots: tar
-// would make that link to any file of the guest.
+// would make that link to any file of the guest. It also refuses a set-user-ID
+// or set-group-ID member that root owns, because the restore keeps owners and
+// modes, and such a file in a directory of the kvarn user would give that user
+// root. A capture of the kvarn user's files does not make one.
 func archiveRoots(r io.Reader, roots []string) ([]string, error) {
 	dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
 	if err != nil {
@@ -234,6 +243,9 @@ func archiveRoots(r io.Reader, roots []string) ([]string, error) {
 			continue
 		}
 		present[i] = true
+		if hdr.Mode&(cISUID|cISGID) != 0 && (hdr.Uid == 0 || hdr.Gid == 0) {
+			return nil, fmt.Errorf("%w: member %q is set-user-ID or set-group-ID root", errBadStateArchive, hdr.Name)
+		}
 		if hdr.Typeflag == tar.TypeLink {
 			links = append(links, hdr.Linkname)
 		}
