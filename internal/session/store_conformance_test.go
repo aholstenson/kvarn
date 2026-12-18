@@ -1586,6 +1586,7 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 						ClonePath:        "/var/lib/kvarn/sessions/chat",
 						BaseCommit:       "base000",
 						CheckpointCommit: "ckpt111",
+						HeadCommit:       "head111",
 					}
 					Expect(store.SaveSuspendInfo(ctx, info)).To(Succeed())
 					Expect(info.UpdatedAt.IsZero()).To(BeFalse())
@@ -1597,11 +1598,13 @@ func DescribeStore(name string, newStore func() session.Store) bool {
 					// A cold-only suspend clears the snapshot directory.
 					info.SnapshotDir = ""
 					info.CheckpointCommit = "ckpt222"
+					info.HeadCommit = "head222"
 					Expect(store.SaveSuspendInfo(ctx, info)).To(Succeed())
 					got, err = store.GetSuspendInfo(ctx, "chat")
 					Expect(err).NotTo(HaveOccurred())
 					Expect(got.SnapshotDir).To(BeEmpty())
 					Expect(got.CheckpointCommit).To(Equal("ckpt222"))
+					Expect(got.HeadCommit).To(Equal("head222"))
 					Expect(got.BaseCommit).To(Equal("base000"))
 
 					Expect(store.DeleteSuspendInfo(ctx, "chat")).To(Succeed())

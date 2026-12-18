@@ -1157,16 +1157,17 @@ func (s *Store) SaveSuspendInfo(ctx context.Context, info *session.SuspendInfo) 
 	err := retryBusy(func() error {
 		_, err := s.db.ExecContext(ctx,
 			`INSERT INTO session_suspend
-			   (session_id, snapshot_dir, clone_path, base_commit, checkpoint_commit, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?)
+			   (session_id, snapshot_dir, clone_path, base_commit, checkpoint_commit, head_commit, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (session_id) DO UPDATE SET
 			   snapshot_dir = excluded.snapshot_dir,
 			   clone_path = excluded.clone_path,
 			   base_commit = excluded.base_commit,
 			   checkpoint_commit = excluded.checkpoint_commit,
+			   head_commit = excluded.head_commit,
 			   updated_at = excluded.updated_at`,
 			info.SessionID, info.SnapshotDir, info.ClonePath, info.BaseCommit,
-			info.CheckpointCommit, now)
+			info.CheckpointCommit, info.HeadCommit, now)
 		return err
 	})
 	if isForeignKeyViolation(err) {
@@ -1183,9 +1184,9 @@ func (s *Store) GetSuspendInfo(ctx context.Context, sessionID string) (*session.
 	info := &session.SuspendInfo{SessionID: sessionID}
 	var updated int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT snapshot_dir, clone_path, base_commit, checkpoint_commit, updated_at
+		`SELECT snapshot_dir, clone_path, base_commit, checkpoint_commit, head_commit, updated_at
 		   FROM session_suspend WHERE session_id = ?`, sessionID).
-		Scan(&info.SnapshotDir, &info.ClonePath, &info.BaseCommit, &info.CheckpointCommit, &updated)
+		Scan(&info.SnapshotDir, &info.ClonePath, &info.BaseCommit, &info.CheckpointCommit, &info.HeadCommit, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, session.ErrSuspendInfoNotFound
 	}

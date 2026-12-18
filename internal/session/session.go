@@ -942,9 +942,9 @@ type UserMessage struct {
 
 // SuspendInfo records where the work of an interactive session is on the host.
 // Resume reads it to get the session a VM again: from the memory snapshot when
-// SnapshotDir names one, and otherwise by a cold boot from CheckpointCommit in
-// ClonePath. The orchestrator writes it at each checkpoint and at each
-// suspend, so it is always enough for a cold boot.
+// SnapshotDir names one, and otherwise by a cold boot from HeadCommit and
+// CheckpointCommit in ClonePath. The orchestrator writes it at each checkpoint
+// and at each suspend, so it is always enough for a cold boot.
 //
 // The store keeps only the record. The directories it names are the
 // orchestrator's to create and delete.
@@ -960,7 +960,14 @@ type SuspendInfo struct {
 	// pull request still starts here.
 	BaseCommit string
 	// CheckpointCommit is the SHA of the newest checkpoint commit in
-	// ClonePath, or empty when no turn has finished.
+	// ClonePath, or empty when no turn has finished. Its tree is the guest's
+	// workspace.
 	CheckpointCommit string
+	// HeadCommit is the SHA of the guest's HEAD commit as the host last saw
+	// it, or empty when the guest has made no commit of its own or the record
+	// is older than this field. When it differs from CheckpointCommit, the
+	// workspace has changes that are not committed, and CheckpointCommit is a
+	// commit on top of HeadCommit that holds them.
+	HeadCommit string
 	UpdatedAt        time.Time
 }
