@@ -44,6 +44,7 @@ type fakeOrchestrator struct {
 	diff           *v1.GetSessionDiffResponse
 	diffReqs       []*v1.GetSessionDiffRequest
 	budgets        []float64
+	submits        []*v1.SubmitSessionRequest
 
 	events chan *v1.SessionUpdate
 }
@@ -136,8 +137,17 @@ func (f *fakeOrchestrator) InterruptSession(_ context.Context, _ *v1.InterruptSe
 	return &v1.InterruptSessionResponse{PreviousState: f.record("interrupt")}, nil
 }
 
-func (f *fakeOrchestrator) SubmitSession(_ context.Context, _ *v1.SubmitSessionRequest) (*v1.SubmitSessionResponse, error) {
+func (f *fakeOrchestrator) SubmitSession(_ context.Context, req *v1.SubmitSessionRequest) (*v1.SubmitSessionResponse, error) {
+	f.mu.Lock()
+	f.submits = append(f.submits, req)
+	f.mu.Unlock()
 	return &v1.SubmitSessionResponse{PreviousState: f.record("submit")}, nil
+}
+
+func (f *fakeOrchestrator) submitRequests() []*v1.SubmitSessionRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.submits)
 }
 
 func (f *fakeOrchestrator) SuspendSession(_ context.Context, _ *v1.SuspendSessionRequest) (*v1.SuspendSessionResponse, error) {
@@ -391,6 +401,23 @@ var _ = Describe("kvarn chat", func() {
 			Expect(fake.sent()).To(BeEmpty())
 		})
 
+		It("asks for the revision of the pull request text with /submit pr-text", func() {
+			s := attach(false)
+			Eventually(s.out).Should(gbytes.Say("Chat with session s1"))
+
+			s.lines <- "/submit pr-text"
+			s.lines <- "/submit something"
+			s.lines <- "/submit"
+			s.lines <- "/quit"
+			Eventually(s.done).Should(Receive(BeNil()))
+
+			submits := fake.submitRequests()
+			Expect(submits).To(HaveLen(2), "an unknown argument is refused before the call")
+			Expect(submits[0].RevisePullRequestText).To(BeTrue())
+			Expect(submits[1].RevisePullRequestText).To(BeFalse())
+			Expect(s.errors()).To(ContainSubstring("Usage: /submit [pr-text]"))
+		})
+
 		It("shows the live diff with /diff live and says where it came from", func() {
 			fake.diff = &v1.GetSessionDiffResponse{
 				Diff:           "diff --git a/main.go b/main.go\n+fixed\n",
@@ -582,6 +609,21 @@ var _ = Describe("kvarn chat", func() {
 			cmd.USD = "200"
 			err := cmd.run(ctx, out)
 			Expect(connect.CodeOf(err)).To(Equal(connect.CodeInvalidArgument))
+		})
+
+		It("passes --pr-text to the submit", func() {
+			out := gbytes.NewBuffer()
+			cmd := &SubmitCmd{connectFlags: connectFlags{Addr: addr}, sessionArg: sessionArg{SessionID: "s1"}}
+			Expect(cmd.run(ctx, out)).To(Succeed())
+			cmd.PRText = true
+			Expect(cmd.run(ctx, out)).To(Succeed())
+
+			submits := fake.submitRequests()
+			Expect(submits).To(HaveLen(2))
+			Expect(submits[0].SessionId).To(Equal("s1"))
+			Expect(submits[0].RevisePullRequestText).To(BeFalse())
+			Expect(submits[1].RevisePullRequestText).To(BeTrue())
+			Expect(string(out.Contents())).To(ContainSubstring("Follow the progress with: kvarn chat attach s1"))
 		})
 
 		It("uses the idempotency key it is given", func() {

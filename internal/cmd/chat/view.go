@@ -338,7 +338,9 @@ A message with more than one line:
   Inside a message, a line that starts with / is text, not a command.
   Ctrl-C discards an unfinished message.
 
-  /submit              Validate the work and open or update the pull request.
+  /submit [pr-text]    Validate the work and open or update the pull request.
+                       With pr-text, also revise the pull request's title
+                       and description when a person wrote them.
   /interrupt           Stop the running turn. The session stays open.
   /suspend             Save the VM to disk and give back its capacity now.
   /resume              Get a live VM again for a suspended session.
@@ -378,7 +380,14 @@ func (v *view) command(ctx context.Context, line string) bool {
 	case "/interrupt":
 		v.report("Interrupt", wrap(v.oc.InterruptSession(callCtx, &v1.InterruptSessionRequest{SessionId: id})))
 	case "/submit":
-		v.report("Submit", wrap(v.oc.SubmitSession(callCtx, &v1.SubmitSessionRequest{SessionId: id})))
+		if arg != "" && arg != "pr-text" {
+			fmt.Fprintln(v.term.errOut, "Usage: /submit [pr-text]")
+			break
+		}
+		v.report("Submit", wrap(v.oc.SubmitSession(callCtx, &v1.SubmitSessionRequest{
+			SessionId:             id,
+			RevisePullRequestText: arg == "pr-text",
+		})))
 	case "/suspend":
 		v.report("Suspend", wrap(v.oc.SuspendSession(callCtx, &v1.SuspendSessionRequest{SessionId: id})))
 	case "/resume":

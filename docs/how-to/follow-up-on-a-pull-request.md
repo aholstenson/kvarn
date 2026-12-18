@@ -67,6 +67,10 @@ this record to its own session, so a PR that stays active keeps it. When
 [retention](#session-history) has pruned every session of a PR, kvarn no
 longer knows that it opened the PR, so it does not change the text.
 
+A chat can override the first two rows for one submit, when its user asks for
+it with `kvarn chat submit --pr-text`. See
+[Revise the text of a pull request](work-in-a-chat.md#revise-the-text-of-a-pull-request).
+
 To turn this off, set `update_on_follow_up = false` in a `pull_request` table of
 [`forges.toml`](../reference/forges-toml.md#pull-request-content) or
 [`projects.toml`](../reference/projects-toml.md#pull-request-content).

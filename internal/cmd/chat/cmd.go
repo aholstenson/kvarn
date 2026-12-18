@@ -188,14 +188,23 @@ func (c *InterruptCmd) Run() error {
 type SubmitCmd struct {
 	connectFlags
 	sessionArg
+
+	PRText bool `name:"pr-text" help:"Also revise the title and description of the pull request when a person wrote or edited them. The agent keeps what is still correct and changes what the work made wrong or incomplete. Has no effect when the submit opens a new pull request."`
 }
 
 func (c *SubmitCmd) Run() error {
-	resp, err := c.client().SubmitSession(context.Background(), &v1.SubmitSessionRequest{SessionId: c.SessionID})
-	if err := printRequested(os.Stdout, "Submit", resp, err); err != nil {
+	return c.run(context.Background(), os.Stdout)
+}
+
+func (c *SubmitCmd) run(ctx context.Context, out io.Writer) error {
+	resp, err := c.client().SubmitSession(ctx, &v1.SubmitSessionRequest{
+		SessionId:             c.SessionID,
+		RevisePullRequestText: c.PRText,
+	})
+	if err := printRequested(out, "Submit", resp, err); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stdout, "Follow the progress with: kvarn chat attach %s\n", c.SessionID)
+	fmt.Fprintf(out, "Follow the progress with: kvarn chat attach %s\n", c.SessionID)
 	return nil
 }
 

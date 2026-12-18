@@ -133,6 +133,44 @@ After the first submit opens a pull request, the agent sees its branch as
 `origin/<branch>`. The agent must not rewrite the commits on that branch,
 because the pull request holds them.
 
+### Revise the text of a pull request
+
+After a submit adds commits to a pull request, the agent revises the title and
+the description of the pull request, so that they describe the whole change.
+It does this only for text that kvarn wrote and that nobody changed since. A
+chat started with `--pr-ref` on a pull request that a person opened never
+changes its text. See
+[Keeping the title and description current](follow-up-on-a-pull-request.md#keeping-the-title-and-description-current).
+
+To let one submit revise the text also when a person wrote or edited it, use
+`--pr-text`, or type `/submit pr-text` in the chat:
+
+```sh
+kvarn chat submit <session-id> --pr-text
+```
+
+- The agent revises the current text. It keeps all text that is still correct
+  and changes what the work made wrong or incomplete, for example a migration
+  number in the instructions. It does not replace the text with a new summary.
+- The operator's footer goes under the revised description.
+- The follow-up comment and the result of the submit say that kvarn replaced
+  the text at the user's request.
+- After the revision, kvarn records the text as its own. Later submits without
+  `--pr-text` revise it again, but only while nobody edits it.
+- When a person edits the text while the agent revises it, kvarn writes
+  nothing.
+
+The submit does not revise the text, and its result says so, when:
+
+| Case | Why |
+| --- | --- |
+| The session's budget is spent | The revision is a model call. Raise the budget and submit again. |
+| The delivery had to retry before it revised the text, for example because the push failed | Only the first attempt of a delivery can ask the agent. The commits are delivered, but the text is not revised. Submit again with `--pr-text` after the next change. |
+| `update_on_follow_up` is `false` | The operator turned the revision off in [`forges.toml`](../reference/forges-toml.md#pull-request-content) or [`projects.toml`](../reference/projects-toml.md#pull-request-content). |
+
+When the submit opens a new pull request, `--pr-text` changes nothing: kvarn
+writes the title and the description of a new pull request from the summary.
+
 ### Why a submit is refused
 
 kvarn refuses the commits in these cases:
