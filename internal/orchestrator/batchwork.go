@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 )
@@ -30,6 +31,8 @@ type batchWork struct {
 	// pushes must have exactly this tree.
 	validatedTree string
 	fixes         historyFixes
+	// markersFixed records that the agent had its fix for conflict markers.
+	markersFixed bool
 }
 
 // knownCommits are the commits that the host knows the guest can have. An
@@ -59,8 +62,9 @@ func (w *batchWork) sync(ctx context.Context) error {
 }
 
 // check checks the history that the last sync took: it must contain the
-// commit the run started from, and its new commits must pass the commit
-// checks. It runs no agent itself. It returns the message of a fix for the
+// commit the run started from, its new commits must pass the commit checks,
+// and the changes that the agent did not commit must hold no conflict
+// markers, which an unfinished merge leaves. It runs no agent itself. It returns the message of a fix for the
 // agent when the agent can still fix a problem (one for each kind of
 // problem, and only when canFix), the reason for the refusal when a problem
 // remains, or neither when the work can be delivered.
@@ -88,6 +92,19 @@ func (w *batchWork) check(ctx context.Context, canFix bool) (fix, refusal string
 		w.fixes.commits = true
 		return batchViolationsMessage(violations), "", nil
 	}
+	if wip != "" {
+		files, err := gitscm.ConflictMarkerFiles(ctx, w.cloneDir, w.head, wip)
+		if err != nil {
+			return "", "", err
+		}
+		if len(files) > 0 {
+			if w.markersFixed || !canFix {
+				return "", "these files hold conflict markers that are not committed, so nothing was delivered: " + strings.Join(files, ", "), nil
+			}
+			w.markersFixed = true
+			return batchConflictMarkersMessage(files), "", nil
+		}
+	}
 	return "", "", nil
 }
 
@@ -104,6 +121,16 @@ func batchRewrittenHistoryMessage(start string) string {
 		"Put it back with git, for example with `git merge %s`, and keep your newer work. "+
 		"Do not use force options, and do not amend, rebase or reset commits that are on origin. "+
 		"Then reply with one short line about what you did.]", start, start)
+}
+
+// batchConflictMarkersMessage asks the agent of a batch run to finish a
+// merge that left conflict markers in its uncommitted changes.
+func batchConflictMarkersMessage(files []string) string {
+	return "[Automatic message from kvarn. kvarn cannot deliver your work: these files have changes that are not committed, " +
+		"and they hold conflict markers: " + strings.Join(files, ", ") + ". " +
+		"If a merge is not finished, resolve each conflict, remove the markers, run the build and the tests, " +
+		"stage the files by name and commit the merge. " +
+		"Then reply with one short line about what you did.]"
 }
 
 // batchViolationsMessage asks the agent of a batch run to fix commits that

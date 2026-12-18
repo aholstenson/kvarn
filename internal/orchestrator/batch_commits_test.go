@@ -294,26 +294,29 @@ var _ = Describe("Batch runs that commit with git", func() {
 		Expect(gitIn(bareDir, "log", "-1", "--format=%an <%ae> %s", branch)).To(Equal(agentName + " <" + agentEmail + "> Add a"))
 	})
 
-	It("merges the base branch into a pull request and delivers the merge commit", func() {
-		// The pull request's branch and its base both change hello.txt.
-		work := filepath.Join(tmpDir, "work")
-		gitIn(tmpDir, "clone", "-q", bareDir, work)
-		gitIn(work, "checkout", "-q", "-b", "feature")
-		featureTip := commitAs(work, "hello.txt", "hello from the feature\n", "Change hello", "Test", "test@test.com")
-		gitIn(work, "push", "-q", "origin", "feature")
-		gitIn(work, "checkout", "-q", "main")
-		mainTip := commitAs(work, "hello.txt", "hello from main\n", "Change hello on main", "Test", "test@test.com")
-		gitIn(work, "push", "-q", "origin", "main")
-		forgeInst.pullRequests["7"] = &forge.PullRequestDetails{
-			Ref: "7", State: "open", HeadBranch: "feature", HeadSHA: featureTip, HeadRepo: "owner/repo",
-			BaseBranch: "main", BaseRepo: "owner/repo", Title: "Change hello", URL: "https://example.com/pull/7",
-		}
+	Describe("on a pull request behind its base branch", func() {
+		var featureTip, mainTip string
 
-		var merge string
-		ag.onRun = func(dir, msg string) {
-			if msg != "" {
-				return
+		BeforeEach(func() {
+			// The pull request's branch and its base both change hello.txt.
+			work := filepath.Join(tmpDir, "work")
+			gitIn(tmpDir, "clone", "-q", bareDir, work)
+			gitIn(work, "checkout", "-q", "-b", "feature")
+			featureTip = commitAs(work, "hello.txt", "hello from the feature\n", "Change hello", "Test", "test@test.com")
+			gitIn(work, "push", "-q", "origin", "feature")
+			gitIn(work, "checkout", "-q", "main")
+			mainTip = commitAs(work, "hello.txt", "hello from main\n", "Change hello on main", "Test", "test@test.com")
+			gitIn(work, "push", "-q", "origin", "main")
+			forgeInst.pullRequests["7"] = &forge.PullRequestDetails{
+				Ref: "7", State: "open", HeadBranch: "feature", HeadSHA: featureTip, HeadRepo: "owner/repo",
+				BaseBranch: "main", BaseRepo: "owner/repo", Title: "Change hello", URL: "https://example.com/pull/7",
 			}
+		})
+
+		// startMerge fetches origin and merges its base branch, which
+		// conflicts and leaves the merge unfinished.
+		startMerge := func(dir string) {
+			GinkgoHelper()
 			gitIn(dir, "fetch", "-q", "origin")
 			Expect(gitIn(dir, "rev-parse", "origin/main")).To(Equal(mainTip))
 			mergeCmd := exec.Command("git", "-c", "user.name="+agentName, "-c", "user.email="+agentEmail,
@@ -322,27 +325,78 @@ var _ = Describe("Batch runs that commit with git", func() {
 			out, err := mergeCmd.CombinedOutput()
 			Expect(err).To(HaveOccurred())
 			Expect(string(out)).To(ContainSubstring("CONFLICT"), "the merge conflicts")
+		}
+		// finishMerge resolves the conflict and commits the merge.
+		finishMerge := func(dir string) string {
+			GinkgoHelper()
 			Expect(os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello from both\n"), 0o644)).To(Succeed())
 			gitIn(dir, "add", "hello.txt")
 			gitIn(dir, "-c", "user.name="+agentName, "-c", "user.email="+agentEmail, "-c", "commit.gpgsign=false",
 				"commit", "-q", "--no-edit")
-			merge = gitIn(dir, "rev-parse", "HEAD")
+			return gitIn(dir, "rev-parse", "HEAD")
 		}
-		sess := settles(start(&v1.StartJobRequest{
-			Prompt:    "merge the base branch",
-			Mode:      "resolve-conflicts",
-			StartFrom: &v1.StartJobRequest_PrRef{PrRef: "7"},
-		}))
-		Expect(sess.State).To(Equal(session.StateCompleted), sess.Error)
+		resolveConflicts := func() *session.Session {
+			GinkgoHelper()
+			return settles(start(&v1.StartJobRequest{
+				Prompt:    "merge the base branch",
+				Mode:      "resolve-conflicts",
+				StartFrom: &v1.StartJobRequest_PrRef{PrRef: "7"},
+			}))
+		}
+		expectMerge := func(merge string) {
+			GinkgoHelper()
+			Expect(gitIn(bareDir, "rev-parse", "feature")).To(Equal(merge))
+			Expect(gitIn(bareDir, "rev-parse", "feature^1")).To(Equal(featureTip))
+			Expect(gitIn(bareDir, "rev-parse", "feature^2")).To(Equal(mainTip))
+			Expect(gitIn(bareDir, "show", "feature:hello.txt")).To(Equal("hello from both"))
+			Expect(forgeInst.prCalls).To(Equal(0))
+		}
 
-		gw := ag.context().GitWork
-		Expect(gw).NotTo(BeNil())
-		Expect(gw.HeadBranch).To(Equal("feature"))
-		Expect(gitIn(bareDir, "rev-parse", "feature")).To(Equal(merge))
-		Expect(gitIn(bareDir, "rev-parse", "feature^1")).To(Equal(featureTip))
-		Expect(gitIn(bareDir, "rev-parse", "feature^2")).To(Equal(mainTip))
-		Expect(gitIn(bareDir, "show", "feature:hello.txt")).To(Equal("hello from both"))
-		Expect(forgeInst.prCalls).To(Equal(0))
+		It("merges origin's base branch and delivers the merge commit", func() {
+			var merge string
+			ag.onRun = func(dir, msg string) {
+				if msg == "" {
+					startMerge(dir)
+					merge = finishMerge(dir)
+				}
+			}
+			sess := resolveConflicts()
+			Expect(sess.State).To(Equal(session.StateCompleted), sess.Error)
+
+			gw := ag.context().GitWork
+			Expect(gw).NotTo(BeNil())
+			Expect(gw.HeadBranch).To(Equal("feature"))
+			expectMerge(merge)
+		})
+
+		It("gives the agent one fix to finish a merge it left with conflict markers", func() {
+			var merge string
+			ag.onRun = func(dir, msg string) {
+				switch {
+				case msg == "":
+					startMerge(dir)
+				case strings.Contains(msg, "they hold conflict markers: hello.txt"):
+					merge = finishMerge(dir)
+				}
+			}
+			sess := resolveConflicts()
+			Expect(sess.State).To(Equal(session.StateCompleted), sess.Error)
+			Expect(ag.received()).To(HaveLen(2))
+			expectMerge(merge)
+		})
+
+		It("delivers nothing when the conflict markers stay", func() {
+			ag.onRun = func(dir, msg string) {
+				if msg == "" {
+					startMerge(dir)
+				}
+			}
+			sess := resolveConflicts()
+			Expect(sess.State).To(Equal(session.StateFailed))
+			Expect(sess.Error).To(ContainSubstring("these files hold conflict markers that are not committed, so nothing was delivered: hello.txt"))
+			Expect(ag.received()).To(HaveLen(2))
+			Expect(gitIn(bareDir, "rev-parse", "feature")).To(Equal(featureTip))
+		})
 	})
 
 	It("gives a read-only run no git endpoint and delivers nothing", func() {
