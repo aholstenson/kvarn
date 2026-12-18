@@ -338,6 +338,12 @@ func (r *interactiveRun) adoptHostCommit(ctx context.Context, sb Sandbox, commit
 	if err := r.giveCommit(ctx, sb, commit); err != nil {
 		return err
 	}
+	return r.adoptGivenCommit(ctx, sb, commit)
+}
+
+// adoptGivenCommit moves the guest's branch onto commit, which the guest has
+// already, and stores the result. See adoptHostCommit.
+func (r *interactiveRun) adoptGivenCommit(ctx context.Context, sb Sandbox, commit string) error {
 	if err := sandbox.AdoptCommit(ctx, bareRunner(sb), sb.GetWorkingDir(), commit); err != nil {
 		return err
 	}
@@ -351,6 +357,48 @@ func (r *interactiveRun) adoptHostCommit(ctx context.Context, sb Sandbox, commit
 		return fmt.Errorf("store the adopted commit: %w", err)
 	}
 	return nil
+}
+
+// giveBackDelivered handles a delivered commit that is not in the history
+// of the guest's head because the guest never got it: the adoption after
+// that submit failed. The guest gets the commit again. When the guest's
+// workspace still has the tree of that commit, the guest also adopts it, and
+// it reports true. Otherwise the agent can now merge it. A guest that has the
+// commit gets nothing, because its agent rewrote the history.
+func (r *interactiveRun) giveBackDelivered(ctx context.Context, sb Sandbox, commit string) (bool, error) {
+	resp, err := bareRunner(sb).Exec(ctx, &v1.ExecRequest{
+		Command:        "git",
+		Args:           []string{"cat-file", "-e", commit + "^{commit}"},
+		WorkingDir:     sb.GetWorkingDir(),
+		TimeoutSeconds: guestStatusTimeout,
+	})
+	if err != nil {
+		return false, fmt.Errorf("look for the commit in the guest: %w", err)
+	}
+	if resp.ExitCode == 0 {
+		return false, nil
+	}
+	if resp.TimedOut {
+		return false, errors.New("the guest did not answer whether it has the commit")
+	}
+	if err := r.giveCommit(ctx, sb, commit); err != nil {
+		return false, err
+	}
+	workTree, err := gitscm.TreeOf(ctx, r.clonePath, r.currentCheckpoint())
+	if err != nil {
+		return false, err
+	}
+	commitTree, err := gitscm.TreeOf(ctx, r.clonePath, commit)
+	if err != nil {
+		return false, err
+	}
+	if workTree != commitTree {
+		return false, nil
+	}
+	if err := r.adoptGivenCommit(ctx, sb, commit); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // giveCommit copies a commit of the chat's clone into the guest repository

@@ -512,9 +512,10 @@ func (r *interactiveRun) remindToCommit(sb Sandbox) error {
 }
 
 // historyFixes records which kinds of history problem a submit already gave
-// the agent a fix turn for. Each kind gets one.
+// the agent a fix turn for. Each kind gets one. regiven records that the
+// submit already tried to give the guest a delivered commit again.
 type historyFixes struct {
-	history, commits bool
+	history, commits, regiven bool
 }
 
 // checkHistory checks the agent's history before a submit delivers it: it
@@ -533,6 +534,18 @@ func (r *interactiveRun) checkHistory(sb Sandbox, fixes *historyFixes) (fix, ref
 	ok, err := gitscm.IsAncestor(ctx, r.clonePath, from, head)
 	if err != nil {
 		return "", "", fmt.Errorf("compare with the last submit: %w", err)
+	}
+	if !ok && !fixes.regiven {
+		// The guest can lack the commit only because it never got it. Then
+		// it gets the commit now, and nothing is the agent's fault.
+		fixes.regiven = true
+		adopted, err := r.giveBackDelivered(ctx, sb, from)
+		if err != nil {
+			r.log.Warn("could not give the guest the delivered commit again", "commit", from, "error", err)
+		}
+		if adopted {
+			return r.checkHistory(sb, fixes)
+		}
 	}
 	if !ok {
 		if fixes.history || r.tracker.OverBudget() {

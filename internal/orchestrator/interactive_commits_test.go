@@ -53,15 +53,18 @@ func fromKvarn(msg agent.UserMessage) bool {
 }
 
 // userText is the text of msg that the user wrote: kvarn can put a notice in
-// front of it. It is empty for a message that only kvarn wrote.
+// front of it, also in front of a message of its own. It is empty for a
+// message that only kvarn wrote.
 func userText(msg agent.UserMessage) string {
-	if !fromKvarn(msg) {
-		return msg.Text
+	text := msg.Text
+	for fromKvarn(agent.UserMessage{Text: text}) {
+		i := strings.Index(text, "]\n\n")
+		if i < 0 {
+			return ""
+		}
+		text = text[i+3:]
 	}
-	if i := strings.Index(msg.Text, "]\n\n"); i >= 0 {
-		return msg.Text[i+3:]
-	}
-	return ""
+	return text
 }
 
 // gitOK reports whether git succeeds in dir.
@@ -375,6 +378,49 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(msgs[0]).To(ContainSubstring("is no longer in the history of HEAD"))
 			Expect(msgs[0]).To(ContainSubstring(first.Commit))
 			Expect(gitIn(h.env.bareDir, "rev-parse", "refs/heads/"+first.Branch)).To(Equal(first.Commit))
+		})
+
+		It("gives the guest a delivered commit again when its adoption failed", func() {
+			onTurn(func(dir string, msg agent.UserMessage) {
+				if msg.Text == "add c" {
+					agentCommit(dir, "c.txt", "c\n", "Add c")
+					return
+				}
+				agentCommit(dir, "a.txt", "a\n", "Add a")
+				Expect(os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b\n"), 0o644)).To(Succeed())
+			}, nil)
+			svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+			ws := workspace(0)
+			sb := h.env.allSandboxes()[0]
+			head := gitIn(ws, "rev-parse", "HEAD")
+
+			sb.failImport.Store(true)
+			first := h.finalResult(id, h.submitFor(svc, id))
+			Expect(first.Outcome).To(Equal(session.SubmitDelivered))
+			h.settlesAs(id, session.StateAwaitingInput)
+			Expect(gitIn(ws, "rev-parse", "HEAD")).To(Equal(head), "the guest did not get the host's commit")
+			sb.failImport.Store(false)
+
+			second := h.finalResult(id, h.submitFor(svc, id))
+			Expect(second.Outcome).To(Equal(session.SubmitNothingNew))
+			for _, m := range kvarnMessages() {
+				Expect(m).NotTo(ContainSubstring("is no longer in the history of HEAD"))
+			}
+			Expect(gitIn(ws, "rev-parse", "HEAD")).To(Equal(first.Commit))
+			Expect(gitIn(ws, "status", "--porcelain")).To(BeEmpty())
+			h.settlesAs(id, session.StateAwaitingInput)
+
+			h.env.forgeInst.mu.Lock()
+			h.env.forgeInst.pullRequests["1"] = &forge.PullRequestDetails{
+				Ref: "1", State: "open", HeadBranch: first.Branch, HeadSHA: first.Commit, BaseBranch: "main",
+				URL: "https://github.com/test/repo/pull/1",
+			}
+			h.env.forgeInst.mu.Unlock()
+			h.turn(svc, id, "add c")
+			third := h.finalResult(id, h.submitFor(svc, id))
+			Expect(third.Outcome).To(Equal(session.SubmitDelivered))
+			Expect(gitIn(h.env.bareDir, "rev-parse", third.Commit+"^")).To(Equal(first.Commit))
 		})
 
 		It("refuses a commit by another author after one fix turn", func() {

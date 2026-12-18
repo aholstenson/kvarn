@@ -148,6 +148,8 @@ type snapSandbox struct {
 	cancels      int
 	// failExtract makes the extraction of the workspace fail.
 	failExtract atomic.Bool
+	// failImport makes each copy of host commits into the guest fail.
+	failImport atomic.Bool
 }
 
 func (s *snapSandbox) VM() *vm.VM {
@@ -202,6 +204,13 @@ func (s *snapSandbox) ExportCommits(ctx context.Context, snap sandbox.WorkspaceS
 		return false, errors.New("export fails in this test")
 	}
 	return s.testSandbox.ExportCommits(ctx, snap, exclude, maxBytes, w)
+}
+
+func (s *snapSandbox) ImportCommits(ctx context.Context, bundle io.Reader, size int64, refspecs []string) error {
+	if s.failImport.Load() {
+		return errors.New("import fails in this test")
+	}
+	return s.testSandbox.ImportCommits(ctx, bundle, size, refspecs)
 }
 
 func (s *snapSandbox) Close() {
