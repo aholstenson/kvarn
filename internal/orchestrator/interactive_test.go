@@ -759,8 +759,13 @@ var _ = Describe("Interactive sessions", func() {
 			}
 			forgeInst.mu.Unlock()
 
+			// The first submit can run a turn of its own (the reminder to
+			// commit), so the turn of the new message is counted from the
+			// turns that ended before it. Until that turn ends, the message
+			// keeps the session busy and a submit is refused.
+			before := len(turnEnds(id))
 			send(id, "second change", "")
-			Eventually(turnsEnded(id), "10s").Should(Equal(2))
+			Eventually(turnsEnded(id), "10s").Should(Equal(before + 1))
 			settlesAs(id, session.StateAwaitingInput)
 			submit(id)
 			Eventually(func() []string { return branchCommits(branch) }, "20s").Should(HaveLen(2))
@@ -769,7 +774,9 @@ var _ = Describe("Interactive sessions", func() {
 			commits := branchCommits(branch)
 			Expect(gitIn(bareDir, "rev-parse", commits[0]+"^")).To(Equal(first[0]))
 			Expect(forgeInst.prCalls).To(Equal(1), "no second pull request")
-			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring("turn2.txt"))
+			secondFile := fmt.Sprintf("turn%d.txt", before+1)
+			Expect(gitIn(bareDir, "ls-tree", "--name-only", first[0])).NotTo(ContainSubstring(secondFile))
+			Expect(gitIn(bareDir, "ls-tree", "--name-only", commits[0])).To(ContainSubstring(secondFile))
 		})
 
 		It("keeps a message sent while a delivery retries for the next submit", func() {
