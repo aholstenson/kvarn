@@ -1255,7 +1255,9 @@ message GetSessionDiffRequest {
 // GetSessionDiffResponse is one diff of a session's work. WatchSessionDiff
 // sends the same message each time the work changes.
 message GetSessionDiffResponse {
-  // The commit the session started from, which the diff is measured against.
+  // The commit the diff is measured against: the merge base of the work and
+  // the base branch, as a pull request shows its changes. It is the commit the
+  // session started from when the base branch or a merge base is not known.
   string base_commit = 1;
   // The newest checkpoint commit. It equals base_commit when no turn has
   // finished yet. When source is SESSION_CONTENT_SOURCE_CHECKPOINT the diff
