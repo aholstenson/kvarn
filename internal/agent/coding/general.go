@@ -44,3 +44,21 @@ Be concise; the parent will act on your report.`
 	},
 	Class: ClassBalanced,
 }
+
+// subAgentNoCommit is added to the prompt of every sub-agent when the parent
+// agent commits its own work. Parallel sub-agents share one workspace and one
+// git index, so a commit by one run can take files that another run staged,
+// and only the parent can tell which changes belong in which commit.
+const subAgentNoCommit = `## Git
+
+Do not commit, and do not run other git commands that write: no add, commit, merge, rebase, reset, restore, checkout, stash or push. The parent agent examines your changes and commits them. Reading with git (status, diff, log, show) is permitted.`
+
+// subAgentSystemPrompt is the system prompt of one sub-agent run.
+// parentCommits is set when the parent agent commits its own work.
+func subAgentSystemPrompt(sub *SubAgent, rc *repocontext.RepoContext, parentCommits bool) string {
+	prompt := sub.SystemPrompt(rc)
+	if parentCommits {
+		prompt += "\n\n" + subAgentNoCommit
+	}
+	return prompt
+}

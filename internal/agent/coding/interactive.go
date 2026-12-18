@@ -258,6 +258,7 @@ func (c *codingConversation) RunTurn(ctx context.Context, msg agent.UserMessage)
 	// content-filter steers because of a block many turns ago.
 	var blocks blockRecovery
 	var interrupts interruptRecovery
+	reminded := false
 	steps := 0
 	lastText := ""
 	for {
@@ -301,8 +302,23 @@ func (c *codingConversation) RunTurn(ctx context.Context, msg agent.UserMessage)
 		if question == nil && !done {
 			continue
 		}
-		// The turn would end here. A message that arrived in the meantime
-		// keeps it going, since the user is still talking to the agent.
+		// The turn would end here. Work that is not committed gets one
+		// reminder, which keeps the turn going for the commits.
+		if question == nil && !reminded {
+			ok, err := c.remindToCommit(turnCtx)
+			if st.wasInterrupted() {
+				return c.stopTurn(turn, steps, c.sess.Messages(), nil)
+			}
+			if err != nil {
+				return c.stopTurn(turn, steps, c.sess.Messages(), err)
+			}
+			if ok {
+				reminded = true
+				continue
+			}
+		}
+		// A message that arrived in the meantime keeps the turn going, since
+		// the user is still talking to the agent.
 		if !st.closeIfIdle() {
 			if done {
 				sess, err := c.start(turnCtx, c.sess.Messages()...)
@@ -353,6 +369,53 @@ func (c *codingConversation) RunTurn(ctx context.Context, msg agent.UserMessage)
 		Text:    text,
 		Steps:   steps,
 	}, nil)
+}
+
+// remindToCommit gives the agent CommitReminder when the turn would end with
+// a reply and the workspace has changes that are not committed. It reports
+// whether it did, so that the turn goes on. The reminder continues the turn
+// the same way a queued message does: a finished session makes no more model
+// calls, so a new session takes the transcript and the reminder.
+//
+// A failed status check never fails the turn. The work is not lost, because
+// the host commits what is left at submit.
+func (c *codingConversation) remindToCommit(ctx context.Context) (bool, error) {
+	if !c.commits() {
+		return false, nil
+	}
+	// A turn that ran out of steps or was refused does not end with a reply.
+	if _, err := c.sess.Result(); err != nil {
+		return false, nil
+	}
+	// A waiting message keeps the turn going without the reminder. The
+	// reminder comes when the turn would end after it.
+	if !c.interactive.queueEmpty() {
+		return false, nil
+	}
+	status, err := c.workspaceStatus(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("could not read the workspace status for the commit reminder", "error", err)
+		}
+		return false, nil
+	}
+	if strings.TrimSpace(status) == "" {
+		return false, nil
+	}
+	sess, err := c.start(ctx, c.sess.Messages()...)
+	if err != nil {
+		return false, err
+	}
+	c.sess = sess
+	c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(CommitReminder(status))))
+	c.interactive.setBoundary(c.sess.Messages())
+	return true, nil
+}
+
+func (st *interactiveState) queueEmpty() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.queue) == 0
 }
 
 // stopTurn ends a turn that did not end on its own: Interrupt stopped it, or

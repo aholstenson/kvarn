@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/agent/repocontext"
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
 	"github.com/aholstenson/kvarn/internal/sandbox"
@@ -118,6 +119,15 @@ func (m *Mode) TaskHeading() string {
 // later, by the summary call, which sees the finished work rather than the
 // instructions the agent was given.
 func (m *Mode) SystemPrompt(projectName, repoURL, branch string, rc *repocontext.RepoContext, subAgents SubAgents, content forgeconfig.Content) string {
+	return m.systemPrompt(projectName, repoURL, branch, rc, subAgents, content, nil)
+}
+
+// systemPrompt is SystemPrompt for a run whose agent may commit with git.
+// git has an effect only on an interactive mode that writes changes: there it
+// replaces the rule against git writes with how to commit. Every other mode
+// renders as if git were nil.
+func (m *Mode) systemPrompt(projectName, repoURL, branch string, rc *repocontext.RepoContext, subAgents SubAgents, content forgeconfig.Content, git *agent.ChatGit) string {
+	commits := git != nil && m.interactive && !m.ReadOnly()
 	var sb strings.Builder
 	opening := "There is no interactive user. You receive a single task message (separate from this system prompt)."
 	if m.interactive {
@@ -135,9 +145,13 @@ func (m *Mode) SystemPrompt(projectName, repoURL, branch string, rc *repocontext
 
 `, m.role, opening, projectName, repoURL, branch, sandbox.ScratchDir)
 	if m.interactive {
-		sb.WriteString(interactiveBody(m.body))
+		body := interactiveBody(m.body)
+		if commits {
+			body = chatBody(body, git)
+		}
+		sb.WriteString(body)
 		sb.WriteString("\n\n")
-		sb.WriteString(m.conversationRules())
+		sb.WriteString(m.conversationRules(commits))
 	} else {
 		sb.WriteString(m.body)
 	}
@@ -155,12 +169,26 @@ func interactiveBody(body string) string {
 	return strings.ReplaceAll(body, outputRules, conversationReplies)
 }
 
+// chatBody puts the git rules of an agent that commits into an interactive
+// body, in the place of the rule against git writes.
+func chatBody(body string, git *agent.ChatGit) string {
+	section := chatVersionControl(git)
+	if !strings.Contains(body, versionControl) {
+		return body + "\n\n" + section
+	}
+	return strings.ReplaceAll(body, versionControl, section)
+}
+
 // conversationRules is the block every interactive mode ends its body with:
 // how turns work, when to ask, and that nothing is delivered until the user
-// submits.
-func (m *Mode) conversationRules() string {
+// submits. commits is set when the agent commits its own work.
+func (m *Mode) conversationRules(commits bool) string {
 	rules := conversationRulesCommon
-	if !m.ReadOnly() {
+	switch {
+	case m.ReadOnly():
+	case commits:
+		rules += "\n" + conversationRulesWriteGit
+	default:
 		rules += "\n" + conversationRulesWrite
 	}
 	return rules

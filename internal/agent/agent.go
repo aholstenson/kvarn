@@ -200,6 +200,25 @@ type Context struct {
 	// nil when it serves none. Only the parent of an interactive
 	// conversation uses it.
 	Preview *ChatPreview
+	// ChatGit is set when the agent commits its own work with git in the
+	// guest. It is nil for every run that does not commit, which includes
+	// every batch mode: there the host makes the commits from a flat diff.
+	ChatGit *ChatGit
+}
+
+// ChatGit tells an agent that commits its own work where its branches are.
+// The guest's origin remote is a read-only endpoint on the host, so
+// `git fetch origin` gets the newest branches and a push never works.
+type ChatGit struct {
+	// BaseBranch is the branch to merge from. The guest sees it as
+	// origin/<BaseBranch>.
+	BaseBranch string
+	// HeadBranch is the head branch of the pull request. It is empty until a
+	// submit opens a pull request.
+	HeadBranch string
+	// RecentCommits are the subjects of recent commits, newest first. They
+	// show the agent the commit message style of the repository.
+	RecentCommits []string
 }
 
 // PromptAttachmentPlanner is implemented by an agent that can put files into

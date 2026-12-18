@@ -201,7 +201,15 @@ func (a *CodingAgent) open(ctx context.Context, agentCtx *agent.Context, interac
 	}
 	c.toolkit = toolkit
 
-	systemPrompt := mode.SystemPrompt(agentCtx.ProjectName, agentCtx.RepoURL, agentCtx.Branch, agentCtx.RepoContext, subAgents, agentCtx.PullRequest)
+	// Only the parent of a conversation commits. A batch run that carries
+	// ChatGit by mistake still gets the rule against git writes, because the
+	// host makes its commits from a flat diff.
+	var chatGit *agent.ChatGit
+	if c.commits() {
+		chatGit = agentCtx.ChatGit
+		toolkit.parentCommits = true
+	}
+	systemPrompt := mode.systemPrompt(agentCtx.ProjectName, agentCtx.RepoURL, agentCtx.Branch, agentCtx.RepoContext, subAgents, agentCtx.PullRequest, chatGit)
 	if mergeTarget != nil {
 		systemPrompt += MergeInstructions(mergeTarget.Branch)
 	}

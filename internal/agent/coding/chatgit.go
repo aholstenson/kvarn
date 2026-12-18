@@ -1,0 +1,173 @@
+package coding
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
+	"github.com/aholstenson/kvarn/internal/agent"
+)
+
+// Bounds of the commit style sample in the system prompt. The subjects come
+// from the repository, so a long history or a long subject must not make the
+// prompt grow without limit.
+const (
+	chatGitMaxSubjects     = 15
+	chatGitMaxSubjectRunes = 100
+)
+
+// Bounds of the status that a commit reminder shows. The agent can run git
+// status itself; the reminder only has to show that there is work left and
+// where.
+const (
+	commitReminderMaxLines = 30
+	commitReminderMaxBytes = 4000
+	// workspaceStatusMaxOutput is what the runner returns of the status. It
+	// is larger than the reminder shows, so that the count of lines left out
+	// is correct for most workspaces.
+	workspaceStatusMaxOutput = 64 << 10
+	workspaceStatusTimeout   = 30
+)
+
+// chatVersionControl is the version control section of a conversation whose
+// agent commits its own work. It takes the place of versionControl, which
+// forbids every git write because in a batch run the host makes the commits.
+func chatVersionControl(git *agent.ChatGit) string {
+	var sb strings.Builder
+	sb.WriteString(`## Version control
+
+You commit your own work with git in this workspace. When the user submits, kvarn checks your commits and delivers them as they are.
+
+- Commit as you work. Make one commit for each logical change, when that change is complete and its build and tests pass. Do not keep all the work for one commit at the end, and do not put unrelated changes in one commit.
+- Stage files by name (git add <files>). Do not commit temporary files or build output.
+`)
+	writeStyleSample(&sb, git.RecentCommits)
+	sb.WriteString("- Do not change user.name or user.email in the git config. kvarn sets the commit author, and it refuses commits by another author.\n")
+	fmt.Fprintf(&sb, "- `git fetch origin` gets the newest branches through kvarn. The base branch is origin/%s. To bring in its changes, run `git fetch origin` and then `git merge origin/%s`. Resolve the conflicts, run the build and the tests, and commit the merge. Do not rebase your work onto the base branch.\n", git.BaseBranch, git.BaseBranch)
+	if git.HeadBranch != "" {
+		fmt.Fprintf(&sb, "- The pull request's branch is origin/%s. Never amend, rebase, reset or otherwise rewrite commits that are already on origin/%s: the pull request holds them, and kvarn refuses a history that does not contain them. You can change commits that are not on origin/%s yet.\n", git.HeadBranch, git.HeadBranch, git.HeadBranch)
+	} else {
+		sb.WriteString("- There is no pull request yet. The first submit opens one, so there is no head branch on origin yet.\n")
+	}
+	sb.WriteString(`- Do not run git push. It does not work here, and it is not necessary: the user submits the work, and kvarn pushes it.
+- Do not use Git LFS. kvarn cannot deliver LFS objects, so it refuses a commit that adds or changes an LFS file.
+- Sub-agents do not commit. When a sub-agent changes files, examine the changes and commit them yourself.
+- At the end of a turn, commit what belongs to the work. If changes are not committed when the user submits, kvarn commits them as one more commit with a general message.
+- If a git command fails, read the error and fix the cause. Do not use force options to get around a refusal.`)
+	return sb.String()
+}
+
+// writeStyleSample writes the recent commit subjects as a style sample, or
+// tells the agent how to find the style when there are none.
+func writeStyleSample(sb *strings.Builder, subjects []string) {
+	var lines []string
+	for _, s := range subjects {
+		if s = promptLine(s, chatGitMaxSubjectRunes); s != "" {
+			lines = append(lines, s)
+		}
+		if len(lines) == chatGitMaxSubjects {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		sb.WriteString("- Write commit messages in the style of this repository. Run git log --oneline -n 20 to see it.\n")
+		return
+	}
+	sb.WriteString("- Write commit messages in the style of this repository. The subjects of recent commits, newest first:\n")
+	for _, l := range lines {
+		fmt.Fprintf(sb, "  - %s\n", l)
+	}
+}
+
+// promptLine makes s one line of at most limit runes: control characters
+// become spaces, so a subject cannot add lines or sections to the prompt.
+func promptLine(s string, limit int) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	r := []rune(s)
+	return strings.TrimSpace(string(r[:limit-1])) + "…"
+}
+
+// conversationRulesWriteGit takes the place of conversationRulesWrite when the
+// agent commits its own work.
+const conversationRulesWriteGit = `- Your commits and changes stay in the workspace from turn to turn. Nothing is delivered until the user submits the work: kvarn then runs the project's validation, checks your commits and opens or updates a pull request. Do not try to push or open a pull request yourself.`
+
+// CommitReminder is the message that asks the agent to commit the changes
+// that are left at the end of a turn. status is short git status output.
+//
+// It goes into the transcript as a user message, because only a user message
+// makes the model take another step. The brackets and the opening words mark
+// it as a message from kvarn, as the notices about cut-short turns are
+// marked, so the agent does not take it as a new request from the user.
+func CommitReminder(status string) string {
+	var sb strings.Builder
+	sb.WriteString("[Automatic message from kvarn, not from the user. The turn is about to end, and the workspace has changes that are not committed:\n\n")
+	sb.WriteString(capStatus(status))
+	sb.WriteString("\n\nCommit the changes that belong to the work now, in logical commits with messages in the style of this repository. Remove files that must not be delivered, such as temporary files. Then end the turn with one short line about what you committed. The user already has your previous reply, so do not repeat it.]")
+	return sb.String()
+}
+
+// capStatus limits status to what a reminder shows.
+func capStatus(status string) string {
+	lines := strings.Split(strings.TrimRight(status, "\n"), "\n")
+	var kept []string
+	size := 0
+	for _, l := range lines {
+		if len(kept) == commitReminderMaxLines || size+len(l)+1 > commitReminderMaxBytes {
+			break
+		}
+		kept = append(kept, l)
+		size += len(l) + 1
+	}
+	out := strings.Join(kept, "\n")
+	if left := len(lines) - len(kept); left > 0 {
+		out += fmt.Sprintf("\n... and %d more (run git status to see all)", left)
+	}
+	return out
+}
+
+// commits reports whether the agent of this conversation commits its own
+// work. Only the parent of an interactive conversation in a mode that writes
+// does: a batch run leaves the commits to the host.
+func (c *codingConversation) commits() bool {
+	return c.interactive != nil && c.agentCtx != nil && c.agentCtx.ChatGit != nil && !c.mode.ReadOnly()
+}
+
+// workspaceStatus returns the short git status of the workspace: empty when
+// everything is committed. It runs as the agent's own user, so the git
+// objects and files it can touch stay usable by the agent's git. It takes no
+// optional locks, so it never writes the index while the agent's git could
+// use it.
+func (c *codingConversation) workspaceStatus(ctx context.Context) (string, error) {
+	if c.toolkit == nil || c.toolkit.runner == nil {
+		return "", fmt.Errorf("no runner to read the workspace")
+	}
+	resp, err := c.toolkit.runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "git",
+		Args:           []string{"--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"},
+		WorkingDir:     c.toolkit.workingDir,
+		TimeoutSeconds: workspaceStatusTimeout,
+		MaxOutputBytes: workspaceStatusMaxOutput,
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp.TimedOut {
+		return "", fmt.Errorf("git status took longer than %d seconds", workspaceStatusTimeout)
+	}
+	if resp.ExitCode != 0 {
+		return "", fmt.Errorf("git status (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	return strings.TrimRight(resp.Stdout, "\n"), nil
+}

@@ -80,6 +80,11 @@ type CodingToolkit struct {
 	// of an interactive conversation that serves a preview sets it.
 	preview agent.PreviewControl
 
+	// parentCommits is set when the parent agent commits its own work with
+	// git. Sub-agents are then told not to commit: parallel runs share one
+	// index, so a commit of one run can take the staged files of another.
+	parentCommits bool
+
 	// viewModel is the model of the agent these tools serve. view_file checks
 	// a file against it before it adds the file to the conversation. Nil
 	// skips the check.
@@ -1544,7 +1549,7 @@ func (t *spawnAgentTool) Execute(ctx context.Context, input *SpawnAgentInput) (*
 	}
 
 	opts := []llms.GenerateOption{
-		llms.WithSystemPrompt(sub.SystemPrompt(t.toolkit.repoCtx)),
+		llms.WithSystemPrompt(subAgentSystemPrompt(sub, t.toolkit.repoCtx, t.toolkit.parentCommits)),
 		llms.WithMessages(llms.NewMessage(llms.RoleUser, llms.NewTextPart(input.Prompt))),
 		llms.WithTools(sub.Tools(deps)...),
 		llms.WithMaxSteps(maxSteps),
