@@ -363,7 +363,11 @@ work to the delivery. The delivery pushes the agent's commits as they are; see
 The session waits for input again as soon as the
 delivery has the work, which is before the push lands. The session's message
 says how the submit ended, such as `Submitted: <url>` or
-`Submit stopped: required validation steps failed`.
+`Submit stopped: required validation steps failed`. After a submit with
+`--pr-text`, the message also says what happened to the pull request text, for
+example `At the user's request, kvarn replaced the pull request description
+...` or `The pull request title and description were not revised as the user
+asked: the session's budget is spent.`
 
 A program that follows a session over the API reads the outcome from the
 `SubmitResult` event of `WatchSession` instead of from that message.
