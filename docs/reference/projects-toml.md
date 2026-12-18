@@ -231,8 +231,8 @@ all.
 
 ## `[projects.<name>.guest_git]`
 
-The trust options for the git work of a chat in this project: what the host
-accepts from the commits that the agent makes in its VM. Each key overrides the
+The trust options for the git work of a chat or a job in this project: what
+the host accepts from the commits that the agent makes in its VM. Each key overrides the
 same key of the operator's [`[guest_git]`
 section](orchestrator-toml.md#guest_git), which in turn defaults to `false`.
 Set a key to `true` to allow it for this project only, or to `false` to refuse

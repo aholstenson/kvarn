@@ -195,7 +195,7 @@ The same data is in the orchestrator log as one `sandbox ready` line, with a
 | `staging` | Wait for a clone permit | A higher `max_concurrent_clones` |
 | `clone` | Clone of the repository on the host | A warm mirror, a smaller `clone_depth` |
 | `config` | Read `kvarn.yml`, settle the mode, plan the attachments | — |
-| `merge_base` | Fetch of a pull request's base branch | A warm mirror |
+| `merge_base` | Fetch of the base branch and the pull request's branch into the clone, for the agent's git | A warm mirror |
 | `admission` | Wait in the scheduler for capacity | More capacity, smaller VM requests |
 | `vm_create` | The provider's VM create, all attempts added together | A pre-pulled disk image (`kvarn image pull`) |
 | `runner_connect` | Wait for the runner in the guest to register | — (guest boot time) |

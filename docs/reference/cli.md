@@ -51,10 +51,11 @@ Starts a job. Where the run begins decides the rest of its shape, and that is
 the one choice the command asks for:
 
 - **From a branch** (the default, or `--branch`) — clone it, run the agent,
-  validate, push a branch, and open a pull request where the forge supports it.
+  validate, push a branch with the agent's commits, and open a pull request
+  where the forge supports it.
 - **From a pull request** (`--pr-ref`) — clone its head branch, run the agent
-  with the prompt as the task, push a follow-up commit to that same branch, and
-  comment. No second PR is opened. The title and description of a PR that
+  with the prompt as the task, push the agent's commits to that same branch,
+  and comment. No second PR is opened. The title and description of a PR that
   kvarn opened are revised to match, unless a person edited them.
 
 The two are alternatives: a pull request already fixes the branch its commits
@@ -479,6 +480,11 @@ an agent, so they are skipped.
 
 Runs the coding agent against the working directory. Write-capable modes require
 exactly one of `--diff` or `--apply`.
+
+A local job does not let the agent commit: it has no git endpoint, and it gives
+back the changes as a diff from the commit it started from. For this reason it
+refuses `--mode resolve-conflicts`, which merges a base branch and commits the
+merge. Run that mode as an orchestrator job.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |

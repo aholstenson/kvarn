@@ -275,11 +275,14 @@ max_state_size = "5G"
 
 ## `[guest_git]`
 
-What the host accepts from the git work of a chat. In a chat the agent commits
-in its VM and fetches through a read-only git endpoint that the host serves.
-At the end of each turn the host takes the agent's commits out of the VM. At a
-submit the host checks the new commits, and only the host pushes. This section
-sets how strict that check is. See [Work in a chat](../how-to/work-in-a-chat.md)
+What the host accepts from the git work of an agent. In a chat, and in a job
+whose mode delivers changes, the agent commits in its VM and fetches through a
+read-only git endpoint that the host serves. The host takes the agent's commits
+out of the VM: in a chat at the end of each turn, in a job after validation.
+Before a delivery the host checks the new commits, and only the host pushes.
+This section sets how strict that check is. See
+[Work in a chat](../how-to/work-in-a-chat.md) and
+[What the job pushes](../how-to/follow-up-on-a-pull-request.md#what-the-job-pushes)
 for what the agent and the user see.
 
 The `allow_*` keys are trust options. Each is off by default, because each one

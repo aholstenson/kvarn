@@ -98,7 +98,7 @@ pr_comment = "{{ with .Metadata.issue_id }}Automated review for **{{ . }}**{{ en
 | `comment_instructions` | string | How the written result should read when posted as a comment. |
 | `body_footer` | string | Appended to the pull request body only. |
 | `comment_headers` | table | Per-comment headers; see [Comment headers](#comment-headers). |
-| `commit_trailers` | list of strings | Appended to the commit message as a trailer block. |
+| `commit_trailers` | list of strings | Appended as a trailer block to the message of a commit that kvarn makes: the one commit of a run whose agent made no commits, or the commit of the changes it left. The agent's own commits are pushed unchanged. |
 | `report_worklog_on_pr` | bool | Include the collapsible work log in the comment a delivery posts. |
 | `report_cost_on_pr` | bool | Include a cost section in that comment. |
 | `quote_task` | string | How much of the request that started the run that comment quotes back: `auto` (default), `collapsed`, `full` or `off`. |
@@ -153,7 +153,7 @@ pr_comment = "{{ with .Metadata.issue_id }}Automated review for **{{ . }}**{{ en
 | Key | The comment it heads |
 | --- | --- |
 | `new_pull_request` | Posted alongside a pull request the run just opened, carrying the task and the work log. |
-| `follow_up_commit` | Posted after a feedback run pushes a follow-up commit onto an existing pull request. |
+| `follow_up_commit` | Posted after a run pushes new commits onto an existing pull request. |
 | `pr_comment` | The whole output of a review-style mode, which commits nothing. |
 
 The keys are the delivery sinks a mode names under `deliver:` in

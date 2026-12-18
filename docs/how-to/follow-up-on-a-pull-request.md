@@ -2,8 +2,8 @@
 
 A job that opened a pull request is finished, but the review that follows is
 not. `kvarn jobs start --pr-ref` continues work on an **existing** PR: it clones
-that PR's head branch, runs the agent with your prompt as the task, pushes a
-follow-up commit to the same branch, and posts a comment. No second PR is
+that PR's head branch, runs the agent with your prompt as the task, pushes the
+agent's commits to the same branch, and posts a comment. No second PR is
 opened. If kvarn opened the PR, the title and description are revised to match
 the new code; see
 [Keeping the title and description current](#keeping-the-title-and-description-current).
@@ -40,6 +40,44 @@ and validation retries come from whichever mode ends up running — see
 max_cost_usd = 3.0
 ```
 
+## What the job pushes
+
+The agent commits its own work with git in its VM, the same way as in a chat
+(see [Work in a chat](work-in-a-chat.md#how-the-agent-uses-git)). It commits as
+it works, in the commit style of the repository, as the project's commit
+author. The VM's `origin` is a read-only git endpoint that the host serves, so
+`git fetch origin` gets the base branch and the pull request's branch. Only
+the host pushes.
+
+After validation passes, kvarn takes the agent's commits out of the VM and
+checks them:
+
+- The history must contain the commit the job started from. The delivery puts
+  the agent's commits on top of it.
+- Each new commit must pass the commit checks of the project's
+  [`[guest_git]`](../reference/orchestrator-toml.md#guest_git) options: the
+  author and committer are the commit author, and no commit changes a
+  submodule or adds a Git LFS file.
+- Changes that the agent did not commit must hold no conflict markers. An
+  unfinished merge leaves them.
+
+For each kind of problem the agent gets one automatic message that tells it
+what is wrong, and one more pass to fix it. Then validation runs again. If the
+problem stays, the job fails and pushes nothing. The session's error tells
+the reason.
+
+What the job pushes depends on what the agent committed:
+
+| The agent made | The job pushes |
+| --- | --- |
+| Commits, and nothing left uncommitted | The agent's commits, unchanged. |
+| Commits, and changes that are not committed | The agent's commits, unchanged, and one more commit titled `Apply remaining agent changes`. |
+| No commits | One commit with all the changes. Its message is the title and the description from the summary. |
+
+The summary always becomes the pull request description or the comment. The
+`commit_trailers` of the project go only on a commit that kvarn makes, because
+kvarn does not change the agent's commits.
+
 ## Keeping the title and description current
 
 A squash merge uses the pull request title and description as its commit
@@ -49,8 +87,7 @@ title and description of a pull request it opened, so they describe the whole
 pull request as it is now.
 
 The revision keeps all text that is still correct and changes only what the
-commit made wrong. The follow-up commit message and the comment still describe
-only the follow-up.
+new commits made wrong. The comment still describes only the follow-up.
 
 kvarn does not overwrite text that a person wrote:
 
@@ -59,7 +96,7 @@ kvarn does not overwrite text that a person wrote:
 | A person opened the PR | It does not change the title or the description. |
 | A person edited the title or the description | It does not change the edited field. It can still revise the other field. The comment tells which field it did not change. |
 | A person edits the text while the revision runs | It reads the PR again before it writes, and does not change an edited field. |
-| The commit only merged the base branch | It does not change the text, because the merge adds nothing that the text describes. |
+| The job only merged the base branch | It does not change the text, because the merge adds nothing that the text describes. A job counts as a merge only when all its new commits are merges and nothing is left uncommitted. |
 | The revision or the forge update fails | It keeps the current text. The run still completes, because the commit is already pushed. |
 
 The session store is the record of which text kvarn wrote. Each follow-up moves
@@ -85,15 +122,15 @@ kvarn jobs start my-project --pr-ref 1234 --mode resolve-conflicts \
   "merge master and resolve the conflicts"
 ```
 
-The agent merges the base branch into the pull request's head branch, resolves
-what conflicted, and the pull request gains **one merge commit** with the head
-and the base as its two parents — so the forge sees a genuine merge, not a
-squashed copy of one.
+The agent runs `git fetch origin` and `git merge origin/<base>` in its VM,
+resolves what conflicted, runs the build and the tests, and commits the merge.
+The pull request gains **one merge commit** with the head and the base as its
+two parents, so the forge sees a genuine merge, not a squashed copy of one.
 
-Asking for a merge *and* a change in one job works, and lands two commits: the
-merge first, then everything the agent did afterwards. Any write mode on a pull
-request can merge, so the wording of the prompt is enough — the mode only
-changes the instructions the agent starts from:
+Asking for a merge *and* a change in one job works: the merge commit and the
+agent's other commits land together. Any write mode on a pull request can
+merge, so the wording of the prompt is enough — the mode only changes the
+instructions the agent starts from:
 
 ```sh
 kvarn jobs start my-project --pr-ref 1234 \
@@ -104,16 +141,17 @@ What to expect:
 
 | | |
 | --- | --- |
-| The base branch is a snapshot | The merge is against the base tip as it stood when the job started. If the base moves again during the run, the pull request may still be behind on landing. |
-| One merge per job | Run the job again to merge again. |
+| The base branch is what the agent fetched | The merge is against the base tip as `git fetch origin` gave it. If the base moves again during the run, the pull request may still be behind on landing. |
 | Validation still gates the push | A merge can break a build neither branch broke on its own. The agent gets its retries to fix that; a run still red when they run out fails and pushes nothing, merge included. |
-| An unfinished merge fails the job | If the agent leaves conflicts half-resolved, nothing is pushed. |
+| An unfinished merge fails the job | If the agent leaves conflict markers in files it did not commit, it gets one message to finish the merge. If the markers stay, nothing is pushed. |
 | Fork pull requests are refused | The base branch lives in another repository — the same reason a fork cannot be continued at all. |
-| Submodules are refused | A merge that moves a submodule pointer fails the job rather than pushing a merge missing part of itself. |
+| Submodule changes are refused by default | A merge that brings in a submodule change fails the commit checks unless `allow_submodule_changes` is on in [`[guest_git]`](../reference/orchestrator-toml.md#guest_git). |
+| Other people's commits are not checked | The commits that the merge brings in from the base branch are on `origin` already, so the identity check does not apply to them. |
 
-If the merge base lies deeper than the job's clone depth, kvarn completes the
-clone's history before merging rather than merging against history it does not
-hold. On a large repository that first job is slower.
+kvarn completes the clone's history down to the merge base before the VM
+boots, so the agent can merge without a deeper fetch. On a large repository
+that first job is slower. `kvarn local job` cannot run `resolve-conflicts`,
+because it has no base branch to fetch and does not commit.
 
 ## What gets rejected, and why
 
