@@ -189,7 +189,7 @@ func (r *interactiveRun) submit(submitID string, opts submitOptions) {
 		// failed would otherwise be left out, and so would files the
 		// validation steps wrote. Its tree is what the delivery must push.
 		previous := r.currentCheckpoint()
-		sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+		sha, err := r.persist(r.termCtx)
 		if err != nil {
 			end(session.SubmitFailed, "Submit failed: the newest work could not be stored: "+err.Error())
 			return
@@ -505,7 +505,7 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 // It returns errCommitStopped when the turn did not end with a reply.
 func (r *interactiveRun) remindToCommit(sb Sandbox) error {
 	previous := r.currentCheckpoint()
-	sha, err := r.persist(r.termCtx, "kvarn: checkpoint before submit")
+	sha, err := r.persist(r.termCtx)
 	if err != nil {
 		return fmt.Errorf("the newest work could not be stored: %w", err)
 	}
@@ -694,9 +694,6 @@ func (s *Service) noteInteractiveDelivery(plan *deliveryPlan, res attemptResult,
 			requestsThrough: plan.RequestsThrough,
 			worklogEntries:  plan.WorklogEntries,
 			runToken:        plan.RunToken,
-		}
-		if plan.PullRequest != nil && plan.Progress.PRRef != "" && plan.Push != nil {
-			delivered.headBranch = plan.Push.Branch
 		}
 	}
 	s.noteInteractive(plan.SessionID, msg, delivered)

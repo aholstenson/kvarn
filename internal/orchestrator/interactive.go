@@ -244,9 +244,6 @@ type deliveredWork struct {
 	requestsThrough int64
 	worklogEntries  int
 	runToken        string
-	// headBranch is the branch of the pull request the delivery opened, or
-	// "" when it opened none. The agent must not rewrite it from now on.
-	headBranch string
 }
 
 // runActivity is what the run's loop is doing.
@@ -1076,7 +1073,7 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 // failure here is logged and the session goes on; the previous checkpoint
 // and the conversation that matches it are still stored.
 func (r *interactiveRun) afterTurn(turn int) {
-	sha, err := r.persist(r.termCtx, fmt.Sprintf("kvarn: checkpoint after turn %d", turn))
+	sha, err := r.persist(r.termCtx)
 	if err != nil {
 		return
 	}
@@ -1108,10 +1105,8 @@ func (r *interactiveRun) emitCheckpoint(turn int, sha string) {
 // either: the stored pair stays the previous one. The commits of the stored
 // pair keep a ref (storedHeadRef, storedWIPRef) until the next pair is
 // stored, so no git gc can delete them between the two writes. It returns the
-// checkpoint commit, or why one of the two writes did not land. The second
-// argument names the occasion for the callers' sake only: the WIP commit of a
-// sync has a fixed message, and nothing reads it.
-func (r *interactiveRun) persist(ctx context.Context, _ string) (string, error) {
+// checkpoint commit, or why one of the two writes did not land.
+func (r *interactiveRun) persist(ctx context.Context) (string, error) {
 	s, log := r.s, r.log
 	r.mu.Lock()
 	conv, sb := r.conv, r.sandbox
@@ -1342,7 +1337,7 @@ func (r *interactiveRun) teardown() {
 		// middle of a turn. The work so far becomes the checkpoint a later
 		// resume boots from.
 		ctx, cancel := context.WithTimeout(r.termCtx, finalCheckpointTimeout)
-		if _, err := r.persist(ctx, "kvarn: checkpoint at shutdown"); err == nil {
+		if _, err := r.persist(ctx); err == nil {
 			r.log.Info("stored a final checkpoint before the VM stops")
 		}
 		cancel()

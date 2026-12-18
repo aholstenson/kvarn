@@ -378,7 +378,7 @@ func (r *interactiveRun) adoptGivenCommit(ctx context.Context, sb Sandbox, commi
 	r.mu.Lock()
 	r.head, r.checkpoint = commit, commit
 	r.mu.Unlock()
-	if _, err := r.persist(ctx, "kvarn: checkpoint after submit"); err != nil {
+	if _, err := r.persist(ctx); err != nil {
 		return fmt.Errorf("store the adopted commit: %w", err)
 	}
 	return nil
