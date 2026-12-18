@@ -234,8 +234,9 @@ Path rules, applied to both forms:
   warning**: the file still loads, and the job runs without that cache. The
   `kvarn` user cannot write outside its home directory, and `/home/kvarn`
   holds the workspace, the preview state directory and the attachments, which
-  are made new on each boot. `kvarn local` shows the warning, and the
-  orchestrator writes it to its log.
+  are made new on each boot. `kvarn local` shows the warning. The
+  orchestrator writes it to its log and to the session of each job and
+  chat, as a `kvarn.yml: ...` status line.
 - The workspace root itself is rejected — it is transferred separately.
 - Anything under `/nix` is rejected; the Nix store is cached by its own
   mechanism.

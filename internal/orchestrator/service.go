@@ -2026,6 +2026,16 @@ func (s *Service) makeEventAdapterHolding(ctx context.Context, sessionID string,
 			return
 		case sandbox.CacheRestoredEvent:
 			state = session.StateSetup
+			if hold != "" {
+				state = hold
+			}
+			// Each skipped path gets a line of its own before the summary, so
+			// a job that starts cold tells its user which cache it lost and
+			// why.
+			for _, skip := range ev.Skipped {
+				s.sessionMgr.UpdateState(ctx, sessionID, state,
+					fmt.Sprintf("Cache path %s not restored: %s", skip.Path, skip.Reason))
+			}
 			message = "Cache restored"
 		case sandbox.CacheSavingEvent:
 			state = session.StateSetup

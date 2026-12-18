@@ -209,6 +209,12 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		log.Error("failed to load project config", "error", err)
 		return nil, fmt.Errorf("load project config: %w", err)
 	}
+	// Load drops a part of kvarn.yml that it cannot use and continues. Each
+	// warning goes to the session, so the person who reads the job sees that
+	// the job does less than kvarn.yml asks for, and why.
+	for _, w := range cfg.Warnings {
+		s.sessionMgr.UpdateState(ctx, sessionID, session.StateCloning, "kvarn.yml: "+w)
+	}
 
 	// The repository is on disk, so its `modes:` block is finally readable and
 	// the mode the submission asked for can be settled. Everything that reads a
