@@ -390,6 +390,13 @@ func (c readyCommits) prepare(ctx context.Context, repoDir string, req *delivery
 	req.sandbox = &commitChanges{repoDir: repoDir, from: c.from, to: c.checkpoint}
 	req.ownCommits = own
 	req.commitTree = c.checkpoint
+	if own && c.checkpoint == c.head {
+		onlyMerges, err := gitscm.OnlyMerges(ctx, repoDir, c.from, c.head)
+		if err != nil {
+			return fmt.Errorf("prepare the delivery: %w", err)
+		}
+		req.onlyMerges = onlyMerges
+	}
 	return nil
 }
 

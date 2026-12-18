@@ -68,6 +68,9 @@ type deliveryRequest struct {
 	// leftoverCommitTitle, because the summary describes all the work and not
 	// that commit.
 	ownCommits bool
+	// onlyMerges says that the agent's own commits are all merges and that it
+	// left no other changes: the run only brought the base branch in.
+	onlyMerges bool
 	// commitTree is the exact tree of the work to deliver: the delivery
 	// commits it onto the clone's HEAD from objects only, and never reads
 	// the worktree, because the work was checked as that tree. When HEAD
@@ -395,7 +398,7 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 	// date. A run that only merged its base branch adds nothing the text
 	// describes, unless the user asked for the revision.
 	switch {
-	case len(changedFiles) == 0 && !req.revisePRText:
+	case (len(changedFiles) == 0 || req.onlyMerges) && !req.revisePRText:
 	case !behavior.PullRequest.UpdateOnFollowUp:
 		// The operator's setting is stronger than the user's request.
 		if req.revisePRText {
