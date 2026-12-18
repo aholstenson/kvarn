@@ -58,6 +58,10 @@ checks them:
   [`[guest_git]`](../reference/orchestrator-toml.md#guest_git) options: the
   author and committer are the commit author, and no commit changes a
   submodule or adds a Git LFS file.
+- No git operation may be in progress: a merge that is not committed, or a
+  cherry-pick, revert, rebase or `git am` that stopped. The result of a merge
+  that is not committed would otherwise go to the forge as one ordinary commit
+  with all the changes of the base branch.
 - Changes that the agent did not commit must hold no conflict markers. An
   unfinished merge leaves them.
 
@@ -143,7 +147,7 @@ What to expect:
 | --- | --- |
 | The base branch is what the agent fetched | The merge is against the base tip as `git fetch origin` gave it. If the base moves again during the run, the pull request may still be behind on landing. |
 | Validation still gates the push | A merge can break a build neither branch broke on its own. The agent gets its retries to fix that; a run still red when they run out fails and pushes nothing, merge included. |
-| An unfinished merge fails the job | If the agent leaves conflict markers in files it did not commit, it gets one message to finish the merge. If the markers stay, nothing is pushed. |
+| An unfinished merge fails the job | If the agent does not commit a merge, or leaves conflict markers in files it did not commit, it gets one message to finish the merge. If the merge stays unfinished, nothing is pushed. |
 | Fork pull requests are refused | The base branch lives in another repository — the same reason a fork cannot be continued at all. |
 | Submodule changes are refused by default | A merge that brings in a submodule change fails the commit checks unless `allow_submodule_changes` is on in [`[guest_git]`](../reference/orchestrator-toml.md#guest_git). |
 | Other people's commits are not checked | The commits that the merge brings in from the base branch are on `origin` already, so the identity check does not apply to them. |

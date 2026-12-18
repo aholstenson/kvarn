@@ -97,8 +97,8 @@ kvarn chat submit <session-id>
 
 The submit does these steps:
 
-1. **Commit reminder.** When the workspace has changes that are not committed,
-   the agent gets one turn to commit them. The chat shows this turn as an
+1. **Commit reminder.** When the workspace has changes or a merge that are not
+   committed, the agent gets one turn to commit them. The chat shows this turn as an
    automatic message from kvarn. When the session's budget is spent, kvarn
    skips this turn, and the changes go into one more commit (see below).
 2. **Validation.** The project's validation steps run. When a required step
@@ -177,6 +177,7 @@ kvarn refuses the commits in these cases:
 
 | Cause | What it means |
 | --- | --- |
+| An unfinished git operation | A merge, cherry-pick, revert, rebase or `git am` is in progress in the VM. For a merge, its result would otherwise go to the forge as one ordinary commit that holds all the changes of the merged branch. The agent must commit the merge (`git commit --no-edit`) or stop it (`git merge --abort`). |
 | A delivered commit is missing | The agent rewrote history (amend, rebase or reset), and a commit that an earlier submit delivered is no longer in the history of `HEAD`. The forge refuses such a push. |
 | Another author or committer | A commit has an author or a committer that is not the project's commit author. Another identity hides who made the commit. |
 | A submodule change | A commit adds, removes or moves a submodule (a gitlink). kvarn cannot check the commit that a gitlink points to. |
