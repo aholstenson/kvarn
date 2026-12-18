@@ -21,6 +21,12 @@ import (
 // so a real repository is the only way to cover modes, symlinks and renames.
 type gitRunnerProxy struct {
 	*mockRunnerProxy
+
+	// afterExec, when set, runs after each command, as a hostile agent can
+	// act between the commands of an extraction.
+	afterExec func(req *v1.ExecRequest)
+	// streamed records the paths that StreamFromGuest read.
+	streamed []string
 }
 
 func newGitRunner() *gitRunnerProxy {
@@ -43,6 +49,9 @@ func (g *gitRunnerProxy) Exec(_ context.Context, req *v1.ExecRequest) (*v1.ExecR
 		}
 		exitCode = int32(ee.ExitCode())
 	}
+	if g.afterExec != nil {
+		g.afterExec(req)
+	}
 
 	return &v1.ExecResponse{
 		ExitCode: exitCode,
@@ -52,6 +61,7 @@ func (g *gitRunnerProxy) Exec(_ context.Context, req *v1.ExecRequest) (*v1.ExecR
 }
 
 func (g *gitRunnerProxy) StreamFromGuest(_ context.Context, srcPath string, dest io.Writer) error {
+	g.streamed = append(g.streamed, srcPath)
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -147,6 +157,19 @@ var _ = Describe("ExtractChanges", func() {
 
 		// destDir plays the host clone sitting at that same commit.
 		git(root, "clone", vmDir, destDir)
+
+		// The staged blobs go to a directory below TMPDIR.
+		tmp := filepath.Join(root, "tmp")
+		Expect(os.Mkdir(tmp, 0o755)).To(Succeed())
+		old, had := os.LookupEnv("TMPDIR")
+		Expect(os.Setenv("TMPDIR", tmp)).To(Succeed())
+		DeferCleanup(func() {
+			if had {
+				os.Setenv("TMPDIR", old)
+			} else {
+				os.Unsetenv("TMPDIR")
+			}
+		})
 	})
 
 	It("preserves file modes, symlinks, renames and deletions", func() {
@@ -243,6 +266,125 @@ var _ = Describe("ExtractChanges", func() {
 		err := sandbox.ExtractChanges(ctx, runner, vmDir, destDir, baseCommit)
 		Expect(err).To(MatchError(ContainSubstring("crosses symlink")))
 		Expect(filepath.Join(outside, "pwned.txt")).NotTo(BeAnExistingFile())
+	})
+})
+
+// isStageBlobs reports whether req is the command that writes the blobs of
+// an extraction.
+func isStageBlobs(req *v1.ExecRequest) bool {
+	return req.Command == "sh" && len(req.Args) > 1 && strings.Contains(req.Args[1], "cat-file blob")
+}
+
+// stagedFiles returns the files below dir, which the test made as TMPDIR.
+func stagedFiles(dir string) []string {
+	GinkgoHelper()
+	var files []string
+	Expect(filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, path)
+		}
+		return err
+	})).To(Succeed())
+	return files
+}
+
+var _ = Describe("ExtractChanges with a hostile agent", func() {
+	var (
+		ctx        context.Context
+		runner     *gitRunnerProxy
+		vmDir      string
+		destDir    string
+		tmp        string
+		secret     string
+		baseCommit string
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		runner = newGitRunner()
+
+		root := GinkgoT().TempDir()
+		vmDir = filepath.Join(root, "workspace")
+		destDir = filepath.Join(root, "clone")
+		Expect(os.MkdirAll(vmDir, 0o755)).To(Succeed())
+		// secret plays a file that only root can read in the guest.
+		secret = filepath.Join(root, "secret")
+		Expect(os.WriteFile(secret, []byte("root only\n"), 0o600)).To(Succeed())
+
+		git(vmDir, "init", "-b", "main")
+		git(vmDir, "config", "user.email", "test@example.com")
+		git(vmDir, "config", "user.name", "Test")
+		writeFile(vmDir, "plain.txt", "original\n", 0o644)
+		git(vmDir, "add", "-A")
+		git(vmDir, "commit", "-m", "baseline")
+		baseCommit = gitOut(vmDir, "rev-parse", "HEAD")
+		git(root, "clone", vmDir, destDir)
+
+		tmp = filepath.Join(root, "tmp")
+		Expect(os.Mkdir(tmp, 0o755)).To(Succeed())
+		old, had := os.LookupEnv("TMPDIR")
+		Expect(os.Setenv("TMPDIR", tmp)).To(Succeed())
+		DeferCleanup(func() {
+			if had {
+				os.Setenv("TMPDIR", old)
+			} else {
+				os.Unsetenv("TMPDIR")
+			}
+		})
+
+		writeFile(vmDir, "plain.txt", "updated\n", 0o644)
+	})
+
+	It("takes the content from the staged blob when the worktree file becomes a symlink", func() {
+		runner.afterExec = func(req *v1.ExecRequest) {
+			if req.Command == "git" && len(req.Args) > 0 && req.Args[0] == "diff" {
+				path := filepath.Join(vmDir, "plain.txt")
+				Expect(os.Remove(path)).To(Succeed())
+				Expect(os.Symlink(secret, path)).To(Succeed())
+			}
+		}
+
+		Expect(sandbox.ExtractChanges(ctx, runner, vmDir, destDir, baseCommit)).To(Succeed())
+
+		Expect(os.ReadFile(filepath.Join(destDir, "plain.txt"))).To(Equal([]byte("updated\n")))
+		Expect(runner.streamed).NotTo(BeEmpty())
+		for _, p := range runner.streamed {
+			Expect(p).NotTo(HavePrefix(vmDir))
+		}
+	})
+
+	It("removes the staged blobs when it is done", func() {
+		Expect(sandbox.ExtractChanges(ctx, runner, vmDir, destDir, baseCommit)).To(Succeed())
+
+		Expect(runner.streamed).NotTo(BeEmpty())
+		Expect(stagedFiles(tmp)).To(BeEmpty())
+	})
+
+	It("fails when a staged blob gets other content before the transfer", func() {
+		runner.afterExec = func(req *v1.ExecRequest) {
+			if isStageBlobs(req) {
+				files := stagedFiles(tmp)
+				Expect(files).To(HaveLen(1))
+				// The same length as the blob, so only the hash differs.
+				Expect(os.WriteFile(files[0], []byte("SECRET!\n"), 0o644)).To(Succeed())
+			}
+		}
+
+		err := sandbox.ExtractChanges(ctx, runner, vmDir, destDir, baseCommit)
+		Expect(err).To(MatchError(ContainSubstring("hashes to")))
+	})
+
+	It("fails when a staged blob grows before the transfer", func() {
+		runner.afterExec = func(req *v1.ExecRequest) {
+			if isStageBlobs(req) {
+				files := stagedFiles(tmp)
+				Expect(files).To(HaveLen(1))
+				Expect(os.WriteFile(files[0], []byte("updated\nand much more than the blob holds\n"), 0o644)).To(Succeed())
+			}
+		}
+
+		err := sandbox.ExtractChanges(ctx, runner, vmDir, destDir, baseCommit)
+		Expect(err).To(MatchError(ContainSubstring("grew past")))
 	})
 })
 

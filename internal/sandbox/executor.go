@@ -1,14 +1,22 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/project"
@@ -441,6 +449,9 @@ type changedEntry struct {
 // that went away. destDir is expected to hold the pre-image (a clone at the same
 // base commit), so the result is a worktree that git sees as exactly the VM's
 // diff.
+//
+// The content of each entry comes from the blob that the diff names, never
+// from the worktree path: see stageBlobs.
 func ExtractChanges(ctx context.Context, runner RunnerProxy, workspaceDir string, destDir string, baseRef string) error {
 	// Stage all changes so we can diff against the base commit.
 	resp, err := runner.Exec(ctx, &v1.ExecRequest{
@@ -458,9 +469,11 @@ func ExtractChanges(ctx context.Context, runner RunnerProxy, workspaceDir string
 	// --raw carries the post-image mode and blob hash next to each path. That
 	// is what lets us restore the executable bit and recreate symlinks as
 	// links; a name-only listing would flatten everything to a 0644 file.
+	// --no-abbrev gives the full object ID, which the content is checked
+	// against.
 	resp, err = runner.Exec(ctx, &v1.ExecRequest{
 		Command:    "git",
-		Args:       []string{"diff", "--cached", "--raw", "-z", BaseRef(baseRef)},
+		Args:       []string{"diff", "--cached", "--raw", "--no-abbrev", "-z", BaseRef(baseRef)},
 		WorkingDir: workspaceDir,
 	})
 	if err != nil {
@@ -480,6 +493,21 @@ func ExtractChanges(ctx context.Context, runner RunnerProxy, workspaceDir string
 		"deleted", len(deleted),
 	)
 
+	var blobs []string
+	seen := make(map[string]bool)
+	for _, c := range changed {
+		if c.mode == gitModeSubmodule || seen[c.blob] {
+			continue
+		}
+		seen[c.blob] = true
+		blobs = append(blobs, c.blob)
+	}
+	staged, err := stageBlobs(ctx, runner, workspaceDir, blobs)
+	if err != nil {
+		return err
+	}
+	defer staged.remove(ctx, runner)
+
 	// Deletions run first: a path can swap kind between the two revisions (a
 	// file replaced by a directory, a symlink replaced by a real directory),
 	// and clearing the old entry keeps the writes below from colliding with it.
@@ -494,7 +522,7 @@ func ExtractChanges(ctx context.Context, runner RunnerProxy, workspaceDir string
 	}
 
 	for _, c := range changed {
-		if err := extractEntry(ctx, runner, workspaceDir, destDir, c); err != nil {
+		if err := extractEntry(ctx, runner, staged, destDir, c); err != nil {
 			return err
 		}
 	}
@@ -504,7 +532,7 @@ func ExtractChanges(ctx context.Context, runner RunnerProxy, workspaceDir string
 
 // extractEntry materializes one changed entry in destDir with the kind and
 // mode git recorded for it in the VM.
-func extractEntry(ctx context.Context, runner RunnerProxy, workspaceDir string, destDir string, c changedEntry) error {
+func extractEntry(ctx context.Context, runner RunnerProxy, staged *stagedBlobs, destDir string, c changedEntry) error {
 	if c.mode == gitModeSubmodule {
 		// A submodule is a commit pointer, not content we can stream out.
 		slog.Warn("skipping submodule while extracting changes", "path", c.path)
@@ -525,11 +553,17 @@ func extractEntry(ctx context.Context, runner RunnerProxy, workspaceDir string, 
 	}
 
 	if c.mode == gitModeSymlink {
-		target, err := readBlob(ctx, runner, workspaceDir, c.blob)
-		if err != nil {
+		// A symlink is stored as a blob that holds its target. The target
+		// travels as bytes, so a target that is not valid UTF-8 stays as it
+		// is.
+		var target bytes.Buffer
+		if err := staged.read(ctx, runner, c.blob, &target); err != nil {
 			return fmt.Errorf("read symlink target for %s: %w", c.path, err)
 		}
-		if err := os.Symlink(target, destPath); err != nil {
+		if target.Len() == 0 {
+			return fmt.Errorf("read symlink target for %s: blob %s is empty", c.path, c.blob)
+		}
+		if err := os.Symlink(target.String(), destPath); err != nil {
 			return fmt.Errorf("create symlink %s: %w", c.path, err)
 		}
 		return nil
@@ -545,15 +579,11 @@ func extractEntry(ctx context.Context, runner RunnerProxy, workspaceDir string, 
 		return fmt.Errorf("unsupported git mode %s for %s", c.mode, c.path)
 	}
 
-	// Stream the file from the VM. StreamFromGuest handles raw bytes
-	// (including non-UTF-8) and avoids the line-anchoring machinery used by
-	// the agent-facing ReadFile.
 	out, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return fmt.Errorf("create file %s: %w", c.path, err)
 	}
-	srcPath := filepath.Join(workspaceDir, c.path)
-	if err := runner.StreamFromGuest(ctx, srcPath, out); err != nil {
+	if err := staged.read(ctx, runner, c.blob, out); err != nil {
 		out.Close()
 		return fmt.Errorf("stream file %s from VM: %w", c.path, err)
 	}
@@ -569,25 +599,226 @@ func extractEntry(ctx context.Context, runner RunnerProxy, workspaceDir string, 
 	return nil
 }
 
-// readBlob reads a blob out of the VM repository by hash. A symlink is stored
-// as a blob holding its target, and streaming the path itself would follow the
-// link and yield the target's content instead.
-func readBlob(ctx context.Context, runner RunnerProxy, workspaceDir string, hash string) (string, error) {
+// stageBlobBatch is the most blobs that one guest command writes, so that the
+// arguments of the command stay far below the kernel's limit.
+const stageBlobBatch = 500
+
+// stageDirScript makes the directory that the blobs are written to, as the
+// agent's user, and prints its path with no symlinks in it: the runner
+// refuses to stream a path that goes through a symlink.
+const stageDirScript = `set -e
+d=$(mktemp -d "${TMPDIR:-/var/tmp}/kvarn-extract.XXXXXX")
+cd "$d"
+printf 'kvarn-extract %s\n' "$(pwd -P)"`
+
+// stageBlobsScript writes each blob that the arguments name to a file of the
+// same name in the directory $1, as the agent's user, and prints the size of
+// each blob. Replace refs are ignored, so the content is the object that the
+// diff named.
+const stageBlobsScript = `set -e
+d=$1
+shift
+for b in "$@"; do
+	git --no-replace-objects cat-file blob "$b" > "$d/$b"
+done
+printf '%s\n' "$@" | git --no-replace-objects cat-file --batch-check='kvarn-blob %(objectname) %(objectsize)'`
+
+// stagedBlobs is a directory in the guest that holds a copy of each blob that
+// ExtractChanges needs, in a file named after the blob.
+//
+// The runner streams a file as root, and the agent's user can change its own
+// files at any time, also during the extraction. The worktree path of an
+// entry is therefore never streamed. git, run as the agent's user, writes the
+// content of each blob to a file, so it can read only what that user can
+// read. The runner then streams that file, and it refuses a symlink in the
+// path, a hard link and a file that is not a regular file. The host accepts
+// the bytes only when they have the size of the blob and hash to its object
+// ID, so a file that the agent changes or makes longer during the transfer
+// fails the extraction instead of putting other content in the diff.
+//
+// The files are in a directory of the agent's user and not in a directory
+// that only root can reach: the checks above do not depend on who can write
+// the directory, and a directory of the user's own is also removed as that
+// user.
+type stagedBlobs struct {
+	dir   string
+	sizes map[string]int64
+}
+
+// stageBlobs writes the blobs to a new directory in the guest. With no blobs
+// it makes no directory.
+func stageBlobs(ctx context.Context, runner RunnerProxy, workspaceDir string, blobs []string) (*stagedBlobs, error) {
+	staged := &stagedBlobs{sizes: make(map[string]int64, len(blobs))}
+	if len(blobs) == 0 {
+		return staged, nil
+	}
+	for _, b := range blobs {
+		if !isObjectID(b) {
+			return nil, fmt.Errorf("extract changes: %q is not an object id", b)
+		}
+	}
+
 	resp, err := runner.Exec(ctx, &v1.ExecRequest{
-		Command:    "git",
-		Args:       []string{"cat-file", "blob", hash},
+		Command:    "sh",
+		Args:       []string{"-c", stageDirScript},
 		WorkingDir: workspaceDir,
 	})
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("make a directory for the changed files: %w", err)
 	}
 	if resp.ExitCode != 0 {
-		return "", fmt.Errorf("git cat-file %s failed (exit %d): %s", hash, resp.ExitCode, resp.Stderr)
+		return nil, fmt.Errorf("make a directory for the changed files failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
 	}
-	if resp.Stdout == "" {
-		return "", fmt.Errorf("blob %s is empty", hash)
+	dir, ok := stagedDir(resp.Stdout)
+	if !ok {
+		return nil, fmt.Errorf("make a directory for the changed files: unexpected output %q", strings.TrimSpace(resp.Stdout))
 	}
-	return resp.Stdout, nil
+	staged.dir = dir
+
+	for start := 0; start < len(blobs); start += stageBlobBatch {
+		batch := blobs[start:min(start+stageBlobBatch, len(blobs))]
+		resp, err := runner.Exec(ctx, &v1.ExecRequest{
+			Command:        "sh",
+			Args:           append([]string{"-c", stageBlobsScript, "sh", dir}, batch...),
+			WorkingDir:     workspaceDir,
+			TimeoutSeconds: gitSyncTimeout,
+		})
+		if err != nil {
+			staged.remove(ctx, runner)
+			return nil, fmt.Errorf("write the changed files: %w", err)
+		}
+		if resp.ExitCode != 0 {
+			staged.remove(ctx, runner)
+			return nil, fmt.Errorf("write the changed files failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+		}
+		for _, line := range strings.Split(resp.Stdout, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 3 || fields[0] != "kvarn-blob" {
+				continue
+			}
+			size, err := strconv.ParseInt(fields[2], 10, 64)
+			if err != nil || size < 0 {
+				continue
+			}
+			staged.sizes[fields[1]] = size
+		}
+		for _, b := range batch {
+			if _, ok := staged.sizes[b]; !ok {
+				staged.remove(ctx, runner)
+				return nil, fmt.Errorf("write the changed files: no size for blob %s", b)
+			}
+		}
+	}
+	return staged, nil
+}
+
+// stagedDir finds the directory that stageDirScript printed. A login shell
+// can print before the script does, so the line is found by its marker. The
+// path can contain spaces, so it is the rest of the line.
+func stagedDir(output string) (string, bool) {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		dir, ok := strings.CutPrefix(lines[i], "kvarn-extract ")
+		if !ok {
+			continue
+		}
+		ok = filepath.IsAbs(dir) && filepath.Clean(dir) == dir &&
+			strings.HasPrefix(filepath.Base(dir), "kvarn-extract.")
+		return dir, ok
+	}
+	return "", false
+}
+
+// read streams the staged copy of blob to w. It fails when the bytes do not
+// have the size of the blob or do not hash to its object ID.
+func (s *stagedBlobs) read(ctx context.Context, runner RunnerProxy, blob string, w io.Writer) error {
+	size, ok := s.sizes[blob]
+	if !ok {
+		return fmt.Errorf("blob %s was not staged", blob)
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	v, err := newBlobVerifier(w, blob, size, cancel)
+	if err != nil {
+		return err
+	}
+	err = runner.StreamFromGuest(streamCtx, s.dir+"/"+blob, v)
+	if v.over {
+		return fmt.Errorf("blob %s: the file grew past the %d bytes of the blob during the transfer", blob, size)
+	}
+	if err != nil {
+		return err
+	}
+	return v.check()
+}
+
+// remove deletes the directory as the agent's user, who owns it. It runs also
+// when ctx is cancelled. A failure is not reported: the directory is outside
+// the worktree, so nothing that the host reads changes.
+func (s *stagedBlobs) remove(ctx context.Context, runner RunnerProxy) {
+	if s.dir == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitCleanupTimeout)
+	defer cancel()
+	_, _ = runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "rm",
+		Args:           []string{"-rf", "--", s.dir},
+		WorkingDir:     "/",
+		TimeoutSeconds: uint32(gitCleanupTimeout / time.Second),
+	})
+	s.dir = ""
+}
+
+// blobVerifier passes the content of one blob to w and checks it against the
+// object ID: a git object ID is the hash of "blob <size>\x00" followed by the
+// content, SHA-1 for a 40-digit ID and SHA-256 for a 64-digit one.
+type blobVerifier struct {
+	w    io.Writer
+	id   string
+	h    hash.Hash
+	left int64
+	stop func()
+	over bool
+}
+
+func newBlobVerifier(w io.Writer, id string, size int64, stop func()) (*blobVerifier, error) {
+	var h hash.Hash
+	switch len(id) {
+	case 40:
+		h = sha1.New()
+	case 64:
+		h = sha256.New()
+	default:
+		return nil, fmt.Errorf("%q is not an object id", id)
+	}
+	fmt.Fprintf(h, "blob %d\x00", size)
+	return &blobVerifier{w: w, id: id, h: h, left: size, stop: stop}, nil
+}
+
+func (v *blobVerifier) Write(p []byte) (int, error) {
+	if int64(len(p)) > v.left {
+		// Stopping the transfer is the only way to stop the guest from
+		// sending more.
+		v.over = true
+		v.stop()
+		return 0, fmt.Errorf("blob %s is longer than its size", v.id)
+	}
+	v.h.Write(p)
+	n, err := v.w.Write(p)
+	v.left -= int64(n)
+	return n, err
+}
+
+// check reports whether all of the blob came and hashed to its ID.
+func (v *blobVerifier) check() error {
+	if v.left != 0 {
+		return fmt.Errorf("blob %s: %d bytes are missing", v.id, v.left)
+	}
+	if sum := hex.EncodeToString(v.h.Sum(nil)); sum != v.id {
+		return fmt.Errorf("blob %s: the content hashes to %s", v.id, sum)
+	}
+	return nil
 }
 
 // parseRawDiff parses `git diff --raw -z` output into the entries to write and
