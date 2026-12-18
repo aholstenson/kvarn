@@ -110,4 +110,14 @@ var _ = Describe("preparing the commits of a delivery", func() {
 		Expect(plan.Push.Commit).To(Equal(merged))
 	})
 
+	It("says that --pr-text had no effect when the submit opens the pull request", func() {
+		gitq("checkout", "-q", "--detach", from)
+		head := commit("x.txt", "x\n", "feat: Add x")
+		req := request(head, nil)
+		req.revisePRText = true
+		plan := &deliveryPlan{}
+		Expect(svc.prepareNewPullRequest(ctx, req, plan)).To(Succeed())
+		Expect(plan.PullRequest).NotTo(BeNil())
+		Expect(plan.Revise).To(Equal(&reviseStep{ByRequest: true, Skipped: newPullRequestRevisionReason}))
+	})
 })

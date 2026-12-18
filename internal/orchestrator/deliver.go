@@ -46,7 +46,8 @@ type deliveryRequest struct {
 	reviser agent.PullRequestReviser
 	// revisePRText is the user's request to revise the pull request's title
 	// and description with this delivery, also where a person wrote them. It
-	// matters only for a follow-up commit.
+	// revises only on a follow-up commit. A delivery that opens the pull
+	// request says in its result that the request had no effect.
 	revisePRText bool
 	// reviserMissing says why reviser is nil, for the note that a requested
 	// revision did not run. Empty means that the agent cannot revise.
@@ -295,6 +296,12 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 	}
 
 	plan.Push = &pushStep{Branch: prBranch, Commit: sha}
+	// The text of a pull request that this delivery opens comes from the
+	// summary, so a request to revise it has nothing to revise. The step
+	// only says so in the submit result.
+	if req.revisePRText {
+		plan.Revise = &reviseStep{ByRequest: true, Skipped: newPullRequestRevisionReason}
+	}
 	plan.PullRequest = &pullRequestStep{
 		BaseBranch:  req.baseBranch,
 		Title:       title,
@@ -451,6 +458,10 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 	}
 	return nil
 }
+
+// newPullRequestRevisionReason is why a request to revise the pull request
+// text did nothing on a submit that opened the pull request.
+const newPullRequestRevisionReason = "this submit opened the pull request, so its text is new and comes from the summary"
 
 // hasOwnMerge reports whether the agent's own commits include a merge on
 // their first-parent line. HEAD of req.cloneDir is the agent's last commit
