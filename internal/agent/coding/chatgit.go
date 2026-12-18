@@ -47,6 +47,10 @@ You commit your own work with git in this workspace. When the user submits, kvar
 	writeStyleSample(&sb, git.RecentCommits)
 	sb.WriteString("- Do not change user.name or user.email in the git config. kvarn sets the commit author, and it refuses commits by another author.\n")
 	fmt.Fprintf(&sb, "- `git fetch origin` gets the newest branches through kvarn. The base branch is origin/%s. To bring in its changes, run `git fetch origin` and then `git merge origin/%s`. Resolve the conflicts, run the build and the tests, and commit the merge. Do not rebase your work onto the base branch.\n", git.BaseBranch, git.BaseBranch)
+	// The guest clone is shallow, and kvarn deepens only its own copy, so a
+	// merge base older than the guest's history is missing until the agent
+	// fetches more of it.
+	sb.WriteString("- This clone has only part of the history. If git says that it cannot find a merge base, or refuses to merge unrelated histories, run `git fetch --deepen=200 origin` (repeat if necessary) or `git fetch --unshallow origin`, then merge again. Never use --allow-unrelated-histories.\n")
 	if git.HeadBranch != "" {
 		fmt.Fprintf(&sb, "- The pull request's branch is origin/%s. Never amend, rebase, reset or otherwise rewrite commits that are already on origin/%s: the pull request holds them, and kvarn refuses a history that does not contain them. You can change commits that are not on origin/%s yet.\n", git.HeadBranch, git.HeadBranch, git.HeadBranch)
 	} else {
