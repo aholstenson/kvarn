@@ -398,13 +398,20 @@ var _ = Describe("Preview state", func() {
 			}))
 		})
 
-		It("refuses the root directory as a state path", func() {
-			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{
-				Paths: []string{"/"},
-			}))
-			Expect(err).To(MatchError(ContainSubstring("root directory")))
-			Expect(guest.seen()).To(BeEmpty())
-		})
+		DescribeTable("refuses a state path outside the kvarn home",
+			func(p, wantErr string) {
+				_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{
+					Paths: []string{p},
+				}))
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+				Expect(guest.seen()).To(BeEmpty())
+			},
+			Entry("the root directory", "/", "must be inside /home/kvarn"),
+			Entry("a system directory", "/etc/systemd/system/x.service.d", "must be inside /home/kvarn"),
+			Entry("a path that climbs out with ..", "/home/kvarn/../../etc", "must be inside /home/kvarn"),
+			Entry("a relative path", "data", "must be absolute"),
+			Entry("the home directory", "/home/kvarn", "is the home directory itself"),
+		)
 
 		It("runs the save hooks before anything is archived", func() {
 			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{
@@ -544,6 +551,16 @@ var _ = Describe("Preview state", func() {
 				"/home/kvarn/.local/share/containers/storage/volumes/pgdata",
 				"/home/kvarn/state",
 			}))
+		})
+
+		It("refuses a state path outside the kvarn home before root acts on it", func() {
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{
+				Paths: []string{"/etc/systemd/system/x.service.d"},
+			}))
+			Expect(err).To(MatchError(ContainSubstring("must be inside /home/kvarn")))
+			Expect(guest.seen()).To(BeEmpty())
 		})
 
 		It("stamps the archive so restoring holds off the prune horizon", func() {

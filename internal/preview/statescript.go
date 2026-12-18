@@ -133,16 +133,17 @@ exit 1`
 // holds: the state directory and the declared paths. A path below another
 // root is left out, because the archive holds it already, and a restore must
 // not extract the same members twice.
+//
+// project.Load refuses a state path outside the kvarn home already. The check
+// is done again here, before root acts on a path, so that a path that did not
+// come through Load cannot reach a system directory.
 func stateRoots(st project.PreviewState) ([]string, error) {
 	all := append([]string{project.GuestPreviewState}, st.Paths...)
 	cleaned := make([]string, 0, len(all))
 	for _, p := range all {
 		c := path.Clean(p)
-		if !path.IsAbs(c) {
-			return nil, fmt.Errorf("preview state path %q is not absolute", p)
-		}
-		if c == "/" {
-			return nil, fmt.Errorf("preview state path %q is the root directory", p)
+		if err := project.CheckDataPath(c); err != nil {
+			return nil, fmt.Errorf("preview state path %q: %w", p, err)
 		}
 		cleaned = append(cleaned, c)
 	}
