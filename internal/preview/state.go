@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,19 +23,28 @@ import (
 // orchestrator and `kvarn local preview` each supply only what they know — the
 // sandbox, the archive store, and how long they are willing to wait.
 
-// stateTmpDir is where the archive is staged inside the guest, matching where
-// the cache transfer stages its tarballs. /tmp is restricted in some VM
-// configurations, /var/tmp is not.
-const stateTmpDir = "/var/tmp/kvarn-preview-state"
+// stateTransferDir holds the state archive while it moves between the host and
+// the guest. Root writes, reads and extracts it, and the runner streams it as
+// root. The kvarn user runs the agent and the preview's own processes, and a
+// chat preview runs while its agent works, so that user must not be able to
+// make, replace or read anything here: in a directory it could write, it could
+// put a symlink in place of the archive (and root would write through it) or
+// put an archive of its own there (and root would unpack it over the guest).
+// /var/lib is writable only by root, and the directory is 0700.
+const stateTransferDir = "/var/lib/kvarn-preview-state"
 
-// stateTmpFile is the staged archive itself. One per VM is enough: a preview
-// has exactly one state archive and nothing else writes here.
-const stateTmpFile = stateTmpDir + "/state.tar.zst"
+// stateTransferFile is the staged archive itself. One per VM is enough: a
+// preview has exactly one state archive and nothing else writes here.
+const stateTransferFile = stateTransferDir + "/state.tar.zst"
 
 // nothingToCapture is the exit code the capture script uses to say the guest
 // held none of the declared paths. It is distinct from a tar failure so an
 // empty preview is reported as empty rather than as broken.
 const nothingToCapture = 3
+
+// refusedSymlink is the exit code of a state script that found a symlink it
+// must not follow as root.
+const refusedSymlink = 4
 
 // DefaultStopGrace is how long a preview's servers are given to shut down after
 // SIGTERM before they are killed. A database that flushes on SIGTERM is the
@@ -57,15 +65,16 @@ func Env(urls map[string]string) map[string]string {
 	return env
 }
 
-// PrepareStateDir creates the preview's state directory and gives it to the
-// kvarn user. It runs on every boot, whether or not the repository declares any
-// state: $KVARN_PREVIEW_STATE_DIR has to name a directory that exists before a
-// setup step can write into it.
+// PrepareStateDir creates the preview's state directory, when it is missing,
+// and gives it to the kvarn user. It runs on every boot, whether or not the
+// repository declares any state: $KVARN_PREVIEW_STATE_DIR has to name a
+// directory that exists before a setup step can write into it.
+//
+// A chat preview runs this while the agent works as the kvarn user, so the
+// script refuses a symlink there and never changes the owner through one.
 func PrepareStateDir(ctx context.Context, proxy sandbox.RunnerProxy) error {
-	dir := project.GuestPreviewState
-	script := fmt.Sprintf("mkdir -p %s && chown kvarn:kvarn %s",
-		ShellQuote(dir), strings.Join(quoteAll(sandbox.OwnedDirs(dir)), " "))
-	return runPrivileged(ctx, proxy, "prepare preview state directory", script)
+	return runPrivileged(ctx, proxy, "prepare preview state directory",
+		ownDirsScript, sandbox.OwnedDirs(project.GuestPreviewState)...)
 }
 
 // HasState reports whether the guest holds anything worth capturing: an entry
@@ -73,19 +82,11 @@ func PrepareStateDir(ctx context.Context, proxy sandbox.RunnerProxy) error {
 // and it is what keeps a stateless preview tearing down exactly as fast as it
 // did before any of this existed.
 func HasState(ctx context.Context, proxy sandbox.RunnerProxy, st project.PreviewState) (bool, error) {
-	var checks strings.Builder
-	fmt.Fprintf(&checks, "if [ -d %s ] && [ -n \"$(ls -A %s 2>/dev/null)\" ]; then exit 0; fi\n",
-		ShellQuote(project.GuestPreviewState), ShellQuote(project.GuestPreviewState))
-	for _, p := range st.Paths {
-		fmt.Fprintf(&checks, "if [ -e %s ]; then exit 0; fi\n", ShellQuote(p))
-	}
-	checks.WriteString("exit 1\n")
-
 	execCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
 	defer cancel()
 	resp, err := proxy.Exec(execCtx, &v1.ExecRequest{
 		Command:    "sh",
-		Args:       []string{"-c", checks.String()},
+		Args:       append([]string{"-c", hasStateScript, "sh", project.GuestPreviewState}, st.Paths...),
 		Privileged: true,
 	})
 	if err != nil {
@@ -123,6 +124,10 @@ type RestoreOpts struct {
 // come up and says why — and there are two escapes from a snapshot that cannot
 // be restored, `--fresh` and `preview reset`.
 func Restore(ctx context.Context, opts RestoreOpts) (bool, error) {
+	roots, err := stateRoots(opts.State)
+	if err != nil {
+		return false, err
+	}
 	archive, meta, err := opts.Store.Open(opts.ID)
 	if errors.Is(err, snapshot.ErrNoSnapshot) {
 		return false, nil
@@ -132,29 +137,28 @@ func Restore(ctx context.Context, opts RestoreOpts) (bool, error) {
 	}
 	defer archive.Close()
 
-	if err := runPrivileged(ctx, opts.Proxy, "prepare preview state transfer",
-		fmt.Sprintf("mkdir -p %s", ShellQuote(stateTmpDir))); err != nil {
+	// A privileged mkdir -p makes missing parents as root. The kvarn user
+	// gets the directories that it made, so that the preview can write
+	// into them.
+	if err := runPrivileged(ctx, opts.Proxy, "prepare preview state paths",
+		ownDirsScript, ownedStateDirs(roots)...); err != nil {
+		return false, err
+	}
+	if err := prepareStateTransferDir(ctx, opts.Proxy); err != nil {
+		return false, err
+	}
+	present, err := streamStateIn(ctx, opts.Proxy, archive, roots)
+	if err != nil {
+		cleanupStateTransfer(ctx, opts.Proxy)
 		return false, err
 	}
 
-	streamCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
-	err = opts.Proxy.StreamToGuest(streamCtx, stateTmpFile, archive, 0)
-	cancel()
-	if err != nil {
-		return false, fmt.Errorf("stream preview state into the guest: %w", err)
-	}
-
-	// The archive holds absolute paths with their original ownership, so it is
-	// unpacked from / as root. What the privileged mkdir -p created on the way
-	// there is what needs handing back to the kvarn user.
-	var chown []string
-	for _, dir := range append([]string{project.GuestPreviewState}, opts.State.Paths...) {
-		chown = append(chown, sandbox.OwnedDirs(dir)...)
-	}
-	script := fmt.Sprintf("set -e\nmkdir -p %s\nchown kvarn:kvarn %s\ntar -C / --zstd -xf %s\nrm -f %s\n",
-		strings.Join(quoteAll(chown), " "), strings.Join(quoteAll(chown), " "),
-		ShellQuote(stateTmpFile), ShellQuote(stateTmpFile))
-	if err := runPrivileged(ctx, opts.Proxy, "unpack preview state", script); err != nil {
+	// The archive holds paths relative to / with their original owners, so
+	// it is unpacked from / as root, but only below the roots that the
+	// current kvarn.yml declares.
+	if err := runPrivileged(ctx, opts.Proxy, "unpack preview state",
+		restoreScript, append([]string{stateTransferFile}, present...)...); err != nil {
+		cleanupStateTransfer(ctx, opts.Proxy)
 		return false, err
 	}
 
@@ -208,6 +212,10 @@ type CaptureOpts struct {
 // that was photographed mid-write. The archive it produces replaces the
 // preview's current one and rotates that to the previous generation.
 func Capture(ctx context.Context, opts CaptureOpts) (snapshot.Meta, error) {
+	roots, err := stateRoots(opts.State)
+	if err != nil {
+		return snapshot.Meta{}, err
+	}
 	if len(opts.State.Save) > 0 {
 		if err := runStepList(ctx, opts.Runner, opts.ShellSessionID, "state save step",
 			opts.State.Save, opts.OnStep, opts.OnOutput, nil); err != nil {
@@ -215,29 +223,14 @@ func Capture(ctx context.Context, opts CaptureOpts) (snapshot.Meta, error) {
 		}
 	}
 
-	// tar is given paths relative to /, so one archive can hold the state
-	// directory and declared paths from anywhere else in the filesystem and
-	// unpack them all back where they came from.
-	rel := make([]string, 0, len(opts.State.Paths)+1)
-	for _, p := range append([]string{project.GuestPreviewState}, opts.State.Paths...) {
-		rel = append(rel, strings.TrimPrefix(p, "/"))
+	if err := prepareStateTransferDir(ctx, opts.Proxy); err != nil {
+		return snapshot.Meta{}, err
 	}
-	script := fmt.Sprintf(`set -e
-mkdir -p %s
-rm -f %s
-set --
-for p in %s; do
-  if [ -e "/$p" ]; then set -- "$@" "$p"; fi
-done
-if [ "$#" -eq 0 ]; then exit %d; fi
-tar -C / --zstd -cf %s "$@"
-`, ShellQuote(stateTmpDir), ShellQuote(stateTmpFile),
-		strings.Join(quoteAll(rel), " "), nothingToCapture, ShellQuote(stateTmpFile))
 
 	execCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
 	resp, err := opts.Proxy.Exec(execCtx, &v1.ExecRequest{
 		Command:    "sh",
-		Args:       []string{"-c", script},
+		Args:       append([]string{"-c", captureScript, "sh", stateTransferFile}, roots...),
 		Privileged: true,
 	})
 	cancel()
@@ -265,19 +258,19 @@ tar -C / --zstd -cf %s "$@"
 	}()
 
 	streamCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
-	streamErr := opts.Proxy.StreamFromGuest(streamCtx, stateTmpFile, pw)
+	streamErr := opts.Proxy.StreamFromGuest(streamCtx, stateTransferFile, pw)
 	cancel()
 	pw.Close()
 
 	if err := <-saveErr; err != nil {
-		cleanupStateTmp(ctx, opts.Proxy)
+		cleanupStateTransfer(ctx, opts.Proxy)
 		return snapshot.Meta{}, fmt.Errorf("store preview state: %w", err)
 	}
 	if streamErr != nil {
-		cleanupStateTmp(ctx, opts.Proxy)
+		cleanupStateTransfer(ctx, opts.Proxy)
 		return snapshot.Meta{}, fmt.Errorf("stream preview state out of the guest: %w", streamErr)
 	}
-	cleanupStateTmp(ctx, opts.Proxy)
+	cleanupStateTransfer(ctx, opts.Proxy)
 
 	stored, err := opts.Store.Stat(opts.ID)
 	if err != nil {
@@ -329,52 +322,17 @@ func StopServices(
 	return errors.Join(errs...)
 }
 
-// cleanupStateTmp removes the staged archive. Best-effort: the VM is about to
+// cleanupStateTransfer removes the staged archive. Best-effort: the VM is about to
 // be destroyed anyway, and on the restore path the space matters more than the
 // error would.
-func cleanupStateTmp(ctx context.Context, proxy sandbox.RunnerProxy) {
+func cleanupStateTransfer(ctx context.Context, proxy sandbox.RunnerProxy) {
 	execCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
 	defer cancel()
 	_, _ = proxy.Exec(execCtx, &v1.ExecRequest{
 		Command:    "rm",
-		Args:       []string{"-f", stateTmpFile},
+		Args:       []string{"-f", stateTransferFile},
 		Privileged: true,
 	})
-}
-
-// runPrivileged runs one shell script in the guest as root and turns a non-zero
-// exit into an error naming what was being attempted.
-func runPrivileged(ctx context.Context, proxy sandbox.RunnerProxy, what, script string) error {
-	execCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
-	defer cancel()
-	resp, err := proxy.Exec(execCtx, &v1.ExecRequest{
-		Command:    "sh",
-		Args:       []string{"-c", script},
-		Privileged: true,
-	})
-	if err != nil {
-		return fmt.Errorf("%s: %w", what, err)
-	}
-	if resp.ExitCode != 0 {
-		return fmt.Errorf("%s: exit code %s: %s", what,
-			FormatExitCode(resp.ExitCode), strings.TrimSpace(resp.Stderr))
-	}
-	return nil
-}
-
-// quoteAll shell-quotes a list of paths for interpolation into a script.
-func quoteAll(paths []string) []string {
-	out := make([]string, 0, len(paths))
-	seen := make(map[string]struct{}, len(paths))
-	for _, p := range paths {
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, ShellQuote(p))
-	}
-	sort.Strings(out)
-	return out
 }
 
 // ErrStateTooLarge is what a capture over its cap fails with. It is its own

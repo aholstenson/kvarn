@@ -1,6 +1,7 @@
 package preview_test
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -25,8 +27,10 @@ type guestStub struct {
 	mu sync.Mutex
 	// events is everything that happened, in order.
 	events []string
-	// scripts are the privileged shell scripts, verbatim.
+	// scripts are the privileged commands, each with its arguments joined.
 	scripts []string
+	// requests are the privileged commands as they were sent.
+	requests []*v1.ExecRequest
 	// shell are the commands run in the boot's shell session.
 	shell []string
 
@@ -43,6 +47,11 @@ type guestStub struct {
 	archive []byte
 	// received is what was streamed into the guest.
 	received []byte
+	// streamedTo and streamedFrom are the guest paths of the streams.
+	streamedTo   []string
+	streamedFrom []string
+	// installExit, when non-zero, fails the staging directory.
+	installExit int32
 	// stopped are the process IDs StopProcess was asked for.
 	stopped []string
 }
@@ -61,12 +70,16 @@ func (g *guestStub) Exec(_ context.Context, req *v1.ExecRequest) (*v1.ExecRespon
 	script := strings.Join(req.Args, " ")
 	g.mu.Lock()
 	g.scripts = append(g.scripts, script)
+	g.requests = append(g.requests, req)
 	g.mu.Unlock()
 
 	switch {
 	case req.Command == "rm":
 		g.note("cleanup")
 		return &v1.ExecResponse{}, nil
+	case req.Command == "install":
+		g.note("install")
+		return &v1.ExecResponse{ExitCode: g.installExit, Stderr: "denied"}, nil
 	case strings.Contains(script, "ls -A"):
 		g.note("probe")
 		if g.hasState {
@@ -79,10 +92,10 @@ func (g *guestStub) Exec(_ context.Context, req *v1.ExecRequest) (*v1.ExecRespon
 			return &v1.ExecResponse{ExitCode: 3}, nil
 		}
 		return &v1.ExecResponse{ExitCode: g.tarExit, Stderr: "tar: no space left"}, nil
-	case strings.Contains(script, "--zstd -xf"):
+	case strings.Contains(script, " -xf "):
 		g.note("untar")
 		return &v1.ExecResponse{}, nil
-	case strings.Contains(script, "chown kvarn:kvarn"):
+	case strings.Contains(script, "chown -h kvarn:kvarn"):
 		g.note("prepare")
 		return &v1.ExecResponse{}, nil
 	default:
@@ -99,19 +112,23 @@ func (g *guestStub) SessionExec(_ context.Context, req *v1.SessionExecRequest, _
 	return &v1.SessionExecResponse{ExitCode: g.shellExit, Stderr: "hook failed"}, nil
 }
 
-func (g *guestStub) StreamToGuest(_ context.Context, _ string, src io.Reader, _ int64) error {
+func (g *guestStub) StreamToGuest(_ context.Context, dest string, src io.Reader, _ int64) error {
 	data, err := io.ReadAll(src)
 	if err != nil {
 		return err
 	}
 	g.mu.Lock()
 	g.received = data
+	g.streamedTo = append(g.streamedTo, dest)
 	g.mu.Unlock()
 	g.note("stream-in")
 	return nil
 }
 
-func (g *guestStub) StreamFromGuest(_ context.Context, _ string, dest io.Writer) error {
+func (g *guestStub) StreamFromGuest(_ context.Context, src string, dest io.Writer) error {
+	g.mu.Lock()
+	g.streamedFrom = append(g.streamedFrom, src)
+	g.mu.Unlock()
 	g.note("stream-out")
 	_, err := io.Copy(dest, bytes.NewReader(g.archive))
 	return err
@@ -158,11 +175,64 @@ func (g *guestStub) seen() []string {
 	return append([]string{}, g.events...)
 }
 
+// call returns the privileged shell call whose script contains marker.
+func (g *guestStub) call(marker string) *v1.ExecRequest {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, req := range g.requests {
+		if req.Command == "sh" && len(req.Args) > 1 && strings.Contains(req.Args[1], marker) {
+			return req
+		}
+	}
+	return nil
+}
+
+// scriptTexts returns the script text of every privileged shell call, without
+// the arguments.
+func (g *guestStub) scriptTexts() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []string
+	for _, req := range g.requests {
+		if req.Command == "sh" && len(req.Args) > 1 {
+			out = append(out, req.Args[1])
+		}
+	}
+	return strings.Join(out, "\n---\n")
+}
+
 func (g *guestStub) allScripts() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return strings.Join(g.scripts, "\n---\n")
 }
+
+// stateArchive builds a zstd-compressed tar archive with the given members, the
+// way the guest's capture writes one. Regular files are empty.
+func stateArchive(members ...tar.Header) []byte {
+	var buf bytes.Buffer
+	enc, err := zstd.NewWriter(&buf)
+	Expect(err).NotTo(HaveOccurred())
+	tw := tar.NewWriter(enc)
+	for _, m := range members {
+		m.Mode = 0o755
+		Expect(tw.WriteHeader(&m)).To(Succeed())
+	}
+	Expect(tw.Close()).To(Succeed())
+	Expect(enc.Close()).To(Succeed())
+	return buf.Bytes()
+}
+
+func dirMember(name string) tar.Header {
+	return tar.Header{Name: name, Typeflag: tar.TypeDir}
+}
+
+func fileMember(name string) tar.Header {
+	return tar.Header{Name: name, Typeflag: tar.TypeReg}
+}
+
+// stagedArchive is where the state archive is kept in the guest.
+const stagedArchive = "/var/lib/kvarn-preview-state/state.tar.zst"
 
 var _ = Describe("Preview state", func() {
 	var (
@@ -182,8 +252,12 @@ var _ = Describe("Preview state", func() {
 	Describe("PrepareStateDir", func() {
 		It("creates the state directory and gives it to the kvarn user", func() {
 			Expect(preview.PrepareStateDir(ctx, guest)).To(Succeed())
-			Expect(guest.allScripts()).To(ContainSubstring("mkdir -p '/home/kvarn/state'"))
-			Expect(guest.allScripts()).To(ContainSubstring("chown kvarn:kvarn '/home/kvarn/state'"))
+			call := guest.call("chown -h kvarn:kvarn")
+			Expect(call).NotTo(BeNil())
+			Expect(call.Privileged).To(BeTrue())
+			Expect(call.Args[1]).To(ContainSubstring(`mkdir -p -- "$dir"`))
+			Expect(call.Args[1]).To(ContainSubstring("is a symlink that root does not own"))
+			Expect(call.Args[3:]).To(Equal([]string{"/home/kvarn/state"}))
 		})
 	})
 
@@ -206,7 +280,16 @@ var _ = Describe("Preview state", func() {
 				Paths: []string{"/home/kvarn/pgdata"},
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(guest.allScripts()).To(ContainSubstring("'/home/kvarn/pgdata'"))
+			Expect(guest.call("ls -A").Args[3:]).To(Equal([]string{"/home/kvarn/state", "/home/kvarn/pgdata"}))
+		})
+
+		It("passes a declared path as an argument, never as script text", func() {
+			_, err := preview.HasState(ctx, guest, project.PreviewState{
+				Paths: []string{"/home/kvarn/a b; touch /pwned"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.scriptTexts()).NotTo(ContainSubstring("pwned"))
+			Expect(guest.call("ls -A").Args).To(ContainElement("/home/kvarn/a b; touch /pwned"))
 		})
 	})
 
@@ -267,10 +350,58 @@ var _ = Describe("Preview state", func() {
 				Paths: []string{"/home/kvarn/pgdata"},
 			}))
 			Expect(err).NotTo(HaveOccurred())
-			// Paths go into the archive relative to /, so one tar can hold state
-			// from anywhere in the filesystem and put it all back where it was.
-			Expect(guest.allScripts()).To(ContainSubstring("'home/kvarn/pgdata'"))
-			Expect(guest.allScripts()).To(ContainSubstring("'home/kvarn/state'"))
+			Expect(guest.call("-cf").Args[3:]).To(Equal([]string{
+				stagedArchive, "/home/kvarn/state", "/home/kvarn/pgdata",
+			}))
+		})
+
+		It("archives into a directory that only root can write", func() {
+			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{}))
+			Expect(err).NotTo(HaveOccurred())
+
+			installs := 0
+			for _, req := range guest.requests {
+				if req.Command == "install" {
+					installs++
+					Expect(req.Args).To(Equal([]string{"-d", "-m", "0700", "/var/lib/kvarn-preview-state"}))
+				}
+			}
+			Expect(installs).To(Equal(1))
+			Expect(guest.streamedFrom).To(Equal([]string{stagedArchive}))
+		})
+
+		It("does not archive when the staging directory cannot be made", func() {
+			guest.installExit = 1
+			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("/var/lib/kvarn-preview-state")))
+			Expect(guest.seen()).To(Equal([]string{"install"}))
+		})
+
+		It("passes a declared path as an argument, never as script text", func() {
+			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{
+				Paths: []string{"/home/kvarn/a b; touch /pwned"},
+			}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.scriptTexts()).NotTo(ContainSubstring("pwned"))
+			Expect(guest.call("-cf").Args).To(ContainElement("/home/kvarn/a b; touch /pwned"))
+		})
+
+		It("archives a path below another declared path only once", func() {
+			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{
+				Paths: []string{"/home/kvarn/data/pg", "/home/kvarn/data"},
+			}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.call("-cf").Args[3:]).To(Equal([]string{
+				stagedArchive, "/home/kvarn/state", "/home/kvarn/data",
+			}))
+		})
+
+		It("refuses the root directory as a state path", func() {
+			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{
+				Paths: []string{"/"},
+			}))
+			Expect(err).To(MatchError(ContainSubstring("root directory")))
+			Expect(guest.seen()).To(BeEmpty())
 		})
 
 		It("runs the save hooks before anything is archived", func() {
@@ -280,7 +411,7 @@ var _ = Describe("Preview state", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(guest.seen()).To(Equal([]string{
 				"shell:pg_dump > $KVARN_PREVIEW_STATE_DIR/app.dump",
-				"tar", "stream-out", "cleanup",
+				"install", "tar", "stream-out", "cleanup",
 			}))
 		})
 
@@ -348,6 +479,12 @@ var _ = Describe("Preview state", func() {
 	})
 
 	Describe("Restore", func() {
+		var archive []byte
+
+		BeforeEach(func() {
+			archive = stateArchive(dirMember("home/kvarn/state/"), fileMember("home/kvarn/state/app.dump"))
+		})
+
 		opts := func(st project.PreviewState) preview.RestoreOpts {
 			return preview.RestoreOpts{
 				Proxy: guest, Runner: guest, ShellSessionID: "shell",
@@ -363,7 +500,7 @@ var _ = Describe("Preview state", func() {
 		})
 
 		It("streams the archive in, unpacks it, then runs the restore hooks", func() {
-			Expect(store.Save(id, snapshot.Meta{}, strings.NewReader("tarball"))).To(Succeed())
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
 
 			restored, err := preview.Restore(ctx, opts(project.PreviewState{
 				Restore: []project.Step{{Name: "Load database", Run: "pg_restore app.dump"}},
@@ -371,9 +508,11 @@ var _ = Describe("Preview state", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(restored).To(BeTrue())
 			Expect(guest.seen()).To(Equal([]string{
-				"sh", "stream-in", "untar", "shell:pg_restore app.dump",
+				"prepare", "install", "stream-in", "untar", "shell:pg_restore app.dump",
 			}))
-			Expect(string(guest.received)).To(Equal("tarball"))
+			Expect(guest.received).To(Equal(archive))
+			Expect(guest.streamedTo).To(Equal([]string{stagedArchive}))
+			Expect(guest.call(" -xf ").Args[3:]).To(Equal([]string{stagedArchive, "/home/kvarn/state"}))
 		})
 
 		It("does not run the restore hooks when there was nothing to restore", func() {
@@ -386,7 +525,7 @@ var _ = Describe("Preview state", func() {
 		})
 
 		It("chowns every directory the privileged mkdir created", func() {
-			Expect(store.Save(id, snapshot.Meta{}, strings.NewReader("tarball"))).To(Succeed())
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
 
 			_, err := preview.Restore(ctx, opts(project.PreviewState{
 				Paths: []string{"/home/kvarn/.local/share/containers/storage/volumes/pgdata"},
@@ -394,18 +533,25 @@ var _ = Describe("Preview state", func() {
 			Expect(err).NotTo(HaveOccurred())
 			// Otherwise the ancestors stay root-owned and the preview's own writes
 			// into them are denied.
-			Expect(guest.allScripts()).To(ContainSubstring("'/home/kvarn/.local'"))
-			Expect(guest.allScripts()).To(ContainSubstring("'/home/kvarn/.local/share'"))
+			Expect(guest.call("chown -h kvarn:kvarn").Args[3:]).To(Equal([]string{
+				"/home/kvarn/.local",
+				"/home/kvarn/.local/share",
+				"/home/kvarn/.local/share/containers",
+				"/home/kvarn/.local/share/containers/storage",
+				"/home/kvarn/.local/share/containers/storage/volumes",
+				"/home/kvarn/.local/share/containers/storage/volumes/pgdata",
+				"/home/kvarn/state",
+			}))
 		})
 
 		It("stamps the archive so restoring holds off the prune horizon", func() {
-			Expect(store.Save(id, snapshot.Meta{}, strings.NewReader("tarball"))).To(Succeed())
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
 
 			report, err := store.Prune(time.Nanosecond, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(report.Removed).To(Equal(1), "the archive should have been old enough to sweep")
 
-			Expect(store.Save(id, snapshot.Meta{}, strings.NewReader("tarball"))).To(Succeed())
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
 			_, err = preview.Restore(ctx, opts(project.PreviewState{}))
 			Expect(err).NotTo(HaveOccurred())
 
@@ -414,8 +560,75 @@ var _ = Describe("Preview state", func() {
 			Expect(report.Removed).To(BeZero())
 		})
 
+		It("does not stream the archive when the staging directory cannot be made", func() {
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+			guest.installExit = 1
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("/var/lib/kvarn-preview-state")))
+			Expect(guest.streamedTo).To(BeEmpty())
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("passes a declared path as an argument, never as script text", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				dirMember("home/kvarn/a b; touch /pwned/"),
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{
+				Paths: []string{"/home/kvarn/a b; touch /pwned"},
+			}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.scriptTexts()).NotTo(ContainSubstring("pwned"))
+			Expect(guest.call(" -xf ").Args).To(ContainElement("/home/kvarn/a b; touch /pwned"))
+		})
+
+		It("unpacks only the paths that kvarn.yml declares now", func() {
+			// The archive was captured when kvarn.yml also declared
+			// /home/kvarn/workspace/data. That path can be a symlink to /etc in
+			// the commit that boots now.
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				dirMember("home/kvarn/workspace/data/"),
+				fileMember("home/kvarn/workspace/data/passwd"),
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{
+				Paths: []string{"/home/kvarn/pgdata"},
+			}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.call(" -xf ").Args[3:]).To(Equal([]string{stagedArchive, "/home/kvarn/state"}))
+		})
+
+		It("refuses an archive with a hard link to a path outside the restored paths", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				tar.Header{Name: "home/kvarn/state/shadow", Typeflag: tar.TypeLink, Linkname: "etc/shadow"},
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("hard link")))
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("refuses an archive with a member that climbs out with ..", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				fileMember("home/kvarn/state/../../../etc/passwd"),
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring(`".." element`)))
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
 		It("fails the boot when a restore hook fails, rather than coming up empty", func() {
-			Expect(store.Save(id, snapshot.Meta{}, strings.NewReader("tarball"))).To(Succeed())
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
 			guest.shellExit = 1
 
 			_, err := preview.Restore(ctx, opts(project.PreviewState{
