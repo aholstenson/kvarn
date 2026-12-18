@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"time"
 
 	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/sandbox"
@@ -261,6 +262,32 @@ var _ = Describe("Guest git sync", func() {
 			flags := strings.Split(gitOut(ws, "ls-files", "-v"), "\n")
 			Expect(flags).To(ContainElements("h assumed file.txt", "h gone.txt", "S skipped.txt", "S away/kept.txt"))
 			Expect(tempLeft()).To(BeEmpty())
+		})
+
+		It("records a file that changed in the same second as the index", func() {
+			// Only the size and the whole-second time tell git that a file
+			// changed, so the change below has the same stat data as the
+			// index entry. Git finds it only because the entry is as new as
+			// the index file, which the copy of the index must keep.
+			git(ws, "config", "core.checkStat", "minimal")
+			git(ws, "config", "core.trustctime", "false")
+			writeFile(ws, "racy.txt", "aaaa\n", 0o644)
+			git(ws, "add", "racy.txt")
+			git(ws, "commit", "-q", "-m", "racy")
+			stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+			racy := filepath.Join(ws, "racy.txt")
+			Expect(os.Chtimes(racy, stamp, stamp)).To(Succeed())
+			git(ws, "update-index", "--really-refresh")
+
+			writeFile(ws, "racy.txt", "bbbb\n", 0o644)
+			Expect(os.Chtimes(racy, stamp, stamp)).To(Succeed())
+			Expect(os.Chtimes(filepath.Join(ws, ".git", "index"), stamp, stamp)).To(Succeed())
+
+			snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(snap.WIP).NotTo(BeEmpty())
+			Expect(gitOut(ws, "show", snap.WIP+":racy.txt")).To(Equal("bbbb"))
+			Expect(gitOut(ws, "status", "--porcelain")).To(Equal("M racy.txt"), "git itself sees the change")
 		})
 
 		It("records files outside the patterns of a sparse checkout", func() {

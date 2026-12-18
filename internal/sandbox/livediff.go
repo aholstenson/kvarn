@@ -77,7 +77,10 @@ const liveReadTimeout = 60
 // leaves GIT_INDEX_FILE pointing at the copy, so the commands that follow it
 // in the same script read the staged state. The copy keeps the stat data of
 // the real index, so git reads only the files that changed since the agent's
-// last git command. The real index is only read; the copy is removed on exit,
+// last git command. `cp -p` also keeps the time of the index file: git finds an
+// entry that changed in the same second as the index was written because that
+// entry is as new as the index file, and a newer copy would hide the change.
+// The real index is only read; the copy is removed on exit,
 // so a script that uses this must not set its own EXIT trap.
 //
 // The index is copied, not shared, because `git add` on the real index would
@@ -116,7 +119,7 @@ const liveReadTimeout = 60
 const stageCopyScript = `index=$(git rev-parse --git-path index)
 tmp=$(mktemp "${TMPDIR:-/tmp}/kvarn-live-index.XXXXXX")
 trap 'rm -f "$tmp" "$tmp.lock"' EXIT
-if [ -f "$index" ]; then cp "$index" "$tmp"; else rm -f "$tmp"; fi
+if [ -f "$index" ]; then cp -p "$index" "$tmp"; else rm -f "$tmp"; fi
 export GIT_INDEX_FILE="$tmp"
 stagegit() { git -c core.sparseCheckout=false -c core.ignoreStat=false -c core.fsmonitor=false "$@"; }
 if stagegit ls-files -v | grep -q '^[hsS] '; then

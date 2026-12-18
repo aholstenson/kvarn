@@ -17,7 +17,8 @@ import (
 // tracked files that a .gitignore pattern matches in the snapshot, because
 // changes to them are part of the delivered change too. It also lets git reuse
 // the file stat data the index already has, so only the files that changed are
-// read and hashed again.
+// read and hashed again. `cp -p` keeps the time of the index file, so an entry
+// that changed in the same second as the index was written is still read.
 //
 // Changes leave the VM as a diff of the live worktree, so anything that writes
 // to the workspace writes into the delivered change. A snapshot lets a step
@@ -30,7 +31,7 @@ const (
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 index=$(git rev-parse --git-path index)
-if [ -f "$index" ]; then cp "$index" "$dir/index"; fi
+if [ -f "$index" ]; then cp -p "$index" "$dir/index"; fi
 export GIT_INDEX_FILE="$dir/index"
 git add -A .
 `
