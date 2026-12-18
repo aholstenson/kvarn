@@ -78,12 +78,58 @@ const liveReadTimeout = 60
 // show up in the agent's own `git status` and `git diff --cached`. The copy
 // is in the temp directory and not in the worktree, so it never becomes part
 // of what it stages.
+//
+// The staged tree must be the worktree as the agent's commands and the
+// validation steps see it. Some index settings make `git add -A` skip files
+// that changed, so the copy does not use them:
+//
+//   - An assume-unchanged bit is cleared on every entry of the copy, so a
+//     changed or deleted file is staged.
+//   - A skip-worktree bit is cleared on each entry whose path is in the
+//     worktree, so a changed file is staged. An entry whose path is not in the
+//     worktree keeps the bit: a sparse checkout leaves such a file out of the
+//     worktree on purpose, and the tree keeps the file as the index has it
+//     and does not delete it.
+//   - Sparse checkout is off for the commands that read the copy, so an
+//     untracked file outside the sparse patterns is staged, and a sparse
+//     index is expanded to one entry for each file.
+//   - core.ignoreStat and core.fsmonitor are off, so git compares each entry
+//     with the file and does not trust a mark that says it is unchanged.
+//
+// A first pass looks for assume-unchanged and skip-worktree entries and the
+// other passes run only when it finds one. Thus a usual index keeps its
+// stat data and the fast path. `ls-files -v` shows assume-unchanged as a
+// lower-case tag ("h", "s") and skip-worktree as "S" or "s". The paths go
+// through -z and xargs -0, so a path with a space or a newline is safe. The
+// passes run from the top of the worktree, because ls-files gives paths
+// relative to the current directory and the existence check reads them.
+//
+// The live diff (SnapshotWorkspace) and the WIP commit of a sync
+// (CaptureWorkspace) both use this script, so the diff that a person reads
+// shows the same tree that a submit delivers.
 const stageCopyScript = `index=$(git rev-parse --git-path index)
 tmp=$(mktemp "${TMPDIR:-/tmp}/kvarn-live-index.XXXXXX")
 trap 'rm -f "$tmp" "$tmp.lock"' EXIT
 if [ -f "$index" ]; then cp "$index" "$tmp"; else rm -f "$tmp"; fi
 export GIT_INDEX_FILE="$tmp"
-git add -A`
+stagegit() { git -c core.sparseCheckout=false -c core.ignoreStat=false -c core.fsmonitor=false "$@"; }
+if stagegit ls-files -v | grep -q '^[hsS] '; then
+	(
+	cd "$(git rev-parse --show-toplevel)"
+	stagegit ls-files -z -v | xargs -0 sh -c '
+		for r; do case $r in [hs]\ *) printf "%s\0" "${r#??}";; esac; done' sh |
+		stagegit update-index --no-assume-unchanged -z --stdin
+	stagegit ls-files -z -v | xargs -0 sh -c '
+		for r; do
+			case $r in [Ss]\ *)
+				p=${r#??}
+				if [ -e "$p" ] || [ -L "$p" ]; then printf "%s\0" "$p"; fi;;
+			esac
+		done' sh |
+		stagegit update-index --no-skip-worktree -z --stdin
+	)
+fi
+stagegit add -A`
 
 // liveSnapshotScript stages the whole workspace into a copy of the index and
 // writes the result as a tree. See stageCopyScript.

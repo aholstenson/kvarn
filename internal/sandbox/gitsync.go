@@ -77,7 +77,9 @@ printf 'kvarn-workspace %s %s\n' "${head:--}" "${wip:--}"`
 // CaptureWorkspace records the state of the guest repository in dir as a
 // WorkspaceSnapshot. It never changes the agent's index, HEAD, branches or
 // reflogs: it stages into a temporary copy of the index and makes the WIP
-// commit with commit-tree. Only new objects are written.
+// commit with commit-tree. Only new objects are written. Assume-unchanged
+// and skip-worktree bits and a sparse checkout do not hide a changed file
+// from the WIP commit (see stageCopyScript).
 //
 // A detached HEAD is the same as a branch: Head is the commit it points to.
 // In a repository without commits, Head is "" and WIP holds the worktree, or

@@ -84,6 +84,24 @@ var _ = Describe("Live workspace reads", func() {
 		Expect(third).NotTo(Equal(first))
 	})
 
+	It("snapshots files that the index marks as unchanged or skipped", func() {
+		git(ws, "update-index", "--assume-unchanged", "plain.txt")
+		git(ws, "update-index", "--skip-worktree", "docs/guide.md")
+		writeFile(ws, "plain.txt", "updated\n", 0o644)
+		writeFile(ws, "docs/guide.md", "changed\n", 0o644)
+		Expect(gitOut(ws, "status", "--porcelain")).To(BeEmpty(), "git status hides the changes")
+
+		tree, err := sandbox.SnapshotWorkspace(ctx, runner, ws)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gitOut(ws, "show", tree+":plain.txt")).To(Equal("updated"))
+		Expect(gitOut(ws, "show", tree+":docs/guide.md")).To(Equal("changed"))
+		Expect(gitOut(ws, "ls-files", "-v", "plain.txt", "docs/guide.md")).To(Equal("S docs/guide.md\nh plain.txt"))
+
+		diff, err := sandbox.DiffWorkspace(ctx, runner, ws, base, tree, 1<<20)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(diff.Paths).To(ConsistOf("docs/guide.md", "plain.txt"))
+	})
+
 	It("snapshots a workspace that has no index yet", func() {
 		Expect(os.Remove(filepath.Join(ws, ".git", "index"))).To(Succeed())
 		tree, err := sandbox.SnapshotWorkspace(ctx, runner, ws)
