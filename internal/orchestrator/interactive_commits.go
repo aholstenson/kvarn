@@ -31,6 +31,10 @@ import (
 const (
 	chatHeadRef = "refs/kvarn/head"
 	chatWIPRef  = "refs/kvarn/wip"
+	// guestExportHeadRef and guestExportWIPRef are the only refs that a
+	// bundle from sandbox.ExportCommits names.
+	guestExportHeadRef = "refs/kvarn/export/head"
+	guestExportWIPRef  = "refs/kvarn/export/wip"
 	// chatImportPrefix holds the refs that a bundle from the guest names,
 	// for the time between the fetch and the checks.
 	chatImportPrefix = "refs/kvarn/import/"
@@ -125,7 +129,10 @@ func (r *interactiveRun) syncWorkspace(ctx context.Context, sb Sandbox) (sandbox
 		return sandbox.WorkspaceSnapshot{}, err
 	}
 	if !empty {
-		if err := gitscm.FetchBundle(ctx, r.clonePath, path, []string{"+refs/kvarn/export/*:" + chatImportPrefix + "*"}); err != nil {
+		// The bundle may name only the two refs an export writes, so a guest
+		// cannot put any other ref into the clone.
+		if err := gitscm.FetchBundle(ctx, r.clonePath, path, []string{"+refs/kvarn/export/*:" + chatImportPrefix + "*"},
+			gitscm.AllowRefs(guestExportHeadRef, guestExportWIPRef)); err != nil {
 			return sandbox.WorkspaceSnapshot{}, err
 		}
 	}
