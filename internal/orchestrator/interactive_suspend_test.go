@@ -1277,3 +1277,72 @@ var _ = Describe("A cold resume of a chat", func() {
 			"the host clone never ran it")
 	})
 })
+
+var _ = Describe("The branch of a pull request that a chat submit opened", func() {
+	var h *chatHarness
+
+	BeforeEach(func() {
+		h = newChatHarness()
+		h.env.chat.onTurn = func(dir string, msg agent.UserMessage) {
+			defer GinkgoRecover()
+			if strings.HasPrefix(msg.Text, "[Automatic message from kvarn") {
+				return
+			}
+			Expect(os.WriteFile(filepath.Join(dir, "a.txt"), []byte(msg.Text+"\n"), 0o644)).To(Succeed())
+			gitIn(dir, "add", "a.txt")
+			gitIn(dir, "-c", "user.name=kvarn", "-c", "user.email=kvarn@noreply", "-c", "commit.gpgsign=false",
+				"commit", "-q", "-m", "Change a")
+		}
+	})
+
+	// openPR submits the chat's work, which opens a pull request, and
+	// returns its branch.
+	openPR := func(svc *orchestrator.Service, id string) string {
+		GinkgoHelper()
+		res := h.finalResult(id, h.submitFor(svc, id))
+		Expect(res.Outcome).To(Equal(session.SubmitDelivered))
+		Expect(res.PullRequestCreated).To(BeTrue())
+		h.settlesAs(id, session.StateAwaitingInput)
+		Expect(h.session(id).HeadBranch).To(Equal(res.Branch))
+		return res.Branch
+	}
+	lastText := func() string {
+		GinkgoHelper()
+		received := h.env.chat.received()
+		Expect(received).NotTo(BeEmpty())
+		return received[len(received)-1].Text
+	}
+
+	It("tells a live conversation once, on its next turn", func() {
+		svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(svc)
+		branch := openPR(svc, id)
+
+		h.turn(svc, id, "next")
+		Expect(lastText()).To(HavePrefix("[Automatic message from kvarn"))
+		Expect(lastText()).To(ContainSubstring("origin/" + branch))
+		Expect(lastText()).To(HaveSuffix("next"))
+
+		h.turn(svc, id, "after")
+		Expect(lastText()).To(Equal("after"), "the conversation knows the branch now")
+	})
+
+	It("names the branch in a conversation restored by a new process, with no notice", func() {
+		first := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		id := h.startIdle(first)
+		branch := openPR(first, id)
+		stop(first)
+
+		second := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+		_, err := second.ResumeSession(h.ctx, &v1.ResumeSessionRequest{SessionId: id})
+		Expect(err).NotTo(HaveOccurred())
+		h.settlesAs(id, session.StateAwaitingInput)
+		restored := h.env.agent.restoredGitContexts()
+		Expect(restored).NotTo(BeEmpty())
+		Expect(restored[len(restored)-1]).NotTo(BeNil())
+		Expect(restored[len(restored)-1].HeadBranch).To(Equal(branch))
+
+		h.turn(second, id, "next")
+		Expect(lastText()).To(Equal("next"))
+	})
+})

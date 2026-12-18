@@ -536,6 +536,25 @@ func (r *interactiveRun) chatHeadBranch(ctx context.Context) (string, error) {
 	return "", nil
 }
 
+// headBranchNews returns the head branch of the chat's pull request from the
+// session record, for an agent that commits, or "" when there is none or it
+// cannot be read. The caller compares it with convHeadBranch: a submit can
+// open a pull request after the conversation started, and the agent must
+// then learn the branch whose commits it must not rewrite. The record is
+// durable, so no news is lost when the process stops: a conversation that is
+// restored gets the branch in its system prompt and needs no notice.
+func (r *interactiveRun) headBranchNews() string {
+	if !r.syncsGit() {
+		return ""
+	}
+	branch, err := r.chatHeadBranch(r.termCtx)
+	if err != nil {
+		r.log.Warn("could not read the chat's head branch", "error", err)
+		return ""
+	}
+	return branch
+}
+
 // initGitRemote makes the chat's git endpoint. The clone path must be final.
 func (r *interactiveRun) initGitRemote() {
 	r.git = r.s.newChatGitRemote(r.ctx, r.spec, r.clonePath, r.chatHeadBranch, r.log)

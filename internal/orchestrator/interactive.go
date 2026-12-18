@@ -150,9 +150,11 @@ type interactiveRun struct {
 	head string
 	// syncMu orders the bundle transfers with the guest repository.
 	syncMu sync.Mutex
-	// gitNotice opens the next message to the agent: news about the chat's
-	// branches that its system prompt does not have yet.
-	gitNotice string
+	// convHeadBranch is the head branch of the chat's pull request as the
+	// conversation knows it: the branch its system prompt named when it was
+	// started or restored, or the branch a notice told it since. A turn
+	// compares it with the session record (see headBranchNews).
+	convHeadBranch string
 	// durableStale is set when the newest checkpoint or conversation could
 	// not be stored, so the stored pair is older than the live session.
 	durableStale bool
@@ -506,10 +508,18 @@ func (r *interactiveRun) detach() {
 	parked.close()
 }
 
-// agentContext describes the run to the agent.
+// agentContext describes the run to the agent. It is made for each new or
+// restored conversation, so it also records the head branch that the
+// conversation's system prompt names.
 func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []attachment.File) *agent.Context {
 	worklog := r.worklog
 	progress := r.s.makeProgressHandler(r.ctx, r.id, worklog)
+	chatGit := r.chatGit()
+	if chatGit != nil {
+		r.mu.Lock()
+		r.convHeadBranch = chatGit.HeadBranch
+		r.mu.Unlock()
+	}
 	return &agent.Context{
 		ProjectName:       r.spec.proj.Name,
 		RepoURL:           r.spec.proj.RepoURL,
@@ -524,7 +534,7 @@ func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []a
 		Cost:              r.tracker,
 		PromptAttachments: promptFiles,
 		Preview:           r.agentPreview(),
-		ChatGit:           r.chatGit(),
+		ChatGit:           chatGit,
 		OnProgress: func(event agent.ProgressEvent) {
 			if e, ok := event.(agent.ProgressTextMessage); ok && e.AgentID == "" && e.Final {
 				r.sawFinal.Store(true)
@@ -740,9 +750,6 @@ func (r *interactiveRun) loop() {
 			r.note = cmd.text
 			if cmd.delivered != nil {
 				r.forgetDelivered(cmd.delivered)
-			}
-			if cmd.delivered != nil && cmd.delivered.headBranch != "" && r.syncsGit() {
-				r.gitNotice = headBranchNotice(cmd.delivered.headBranch)
 			}
 			r.mu.Unlock()
 		}
@@ -985,14 +992,15 @@ func (r *interactiveRun) runTurn(cmd runCommand) agent.TurnOutcome {
 		}
 	}
 
+	headBranch := r.headBranchNews()
 	ctx, done := r.beginStep()
 	r.sawFinal.Store(false)
 	r.mu.Lock()
 	r.turnActive = true
 	r.consumeLocked(cmd.first || cmd.prompt, cmd.seq)
-	if r.gitNotice != "" {
-		msg = withNotice(r.gitNotice, msg)
-		r.gitNotice = ""
+	if headBranch != "" && headBranch != r.convHeadBranch {
+		msg = withNotice(headBranchNotice(headBranch), msg)
+		r.convHeadBranch = headBranch
 	}
 	r.mu.Unlock()
 	r.tracker.BeginTurn()
