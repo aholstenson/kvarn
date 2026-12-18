@@ -30,7 +30,9 @@ type batchWork struct {
 	// validatedTree is the tree of checkpoint. The commit that the delivery
 	// pushes must have exactly this tree.
 	validatedTree string
-	fixes         historyFixes
+	// operation is the git operation that the last sync found in progress.
+	operation unfinishedOperation
+	fixes     historyFixes
 	// markersFixed records that the agent had its fix for conflict markers.
 	markersFixed bool
 }
@@ -58,17 +60,31 @@ func (w *batchWork) sync(ctx context.Context) error {
 		return err
 	}
 	w.head, w.checkpoint, w.validatedTree = snap.Head, checkpoint, tree
+	w.operation = operationOf(snap)
 	return nil
 }
 
-// check checks the history that the last sync took: it must contain the
-// commit the run started from, its new commits must pass the commit checks,
-// and the changes that the agent did not commit must hold no conflict
-// markers, which an unfinished merge leaves. It runs no agent itself. It returns the message of a fix for the
-// agent when the agent can still fix a problem (one for each kind of
-// problem, and only when canFix), the reason for the refusal when a problem
-// remains, or neither when the work can be delivered.
+// check checks the work that the last sync took: no git operation such as
+// a merge may be in progress, the history must contain the commit the run
+// started from, its new commits must pass the commit checks, and the
+// changes that the agent did not commit must hold no conflict markers,
+// which an unfinished merge leaves. It runs no agent itself. It returns the
+// message of a fix for the agent when the agent can still fix a problem
+// (one for each kind of problem, and only when canFix), the reason for the
+// refusal when a problem remains, or neither when the work can be
+// delivered.
+//
+// The operation comes first: while one is in progress, the history and the
+// uncommitted changes are only part of what the agent is doing.
 func (w *batchWork) check(ctx context.Context, canFix bool) (fix, refusal string, err error) {
+	if w.operation.inProgress() {
+		what := w.operation.describe(ctx, w.cloneDir, w.log)
+		if w.fixes.unfinished || !canFix {
+			return "", "in the agent's workspace " + what + ", so nothing was delivered", nil
+		}
+		w.fixes.unfinished = true
+		return batchUnfinishedMessage(what, w.operation), "", nil
+	}
 	wip := ""
 	if w.checkpoint != w.head {
 		wip = w.checkpoint
@@ -121,6 +137,13 @@ func batchRewrittenHistoryMessage(start string) string {
 		"Put it back with git, for example with `git merge %s`, and keep your newer work. "+
 		"Do not use force options, and do not amend, rebase or reset commits that are on origin. "+
 		"Then reply with one short line about what you did.]", start, start)
+}
+
+// batchUnfinishedMessage asks the agent of a batch run to finish or stop a
+// git operation that is in progress. what is the operation's description.
+func batchUnfinishedMessage(what string, u unfinishedOperation) string {
+	return "[Automatic message from kvarn. kvarn cannot deliver your work: in your workspace " + what + ". " +
+		u.howToFinish() + " Then reply with one short line about what you did.]"
 }
 
 // batchConflictMarkersMessage asks the agent of a batch run to finish a

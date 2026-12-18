@@ -148,32 +148,49 @@ const conversationRulesWriteGit = `- Your commits and changes stay in the worksp
 
 // CommitReminder is the message that asks a chat agent to commit the
 // changes that are left at the end of a turn. status is short git status
-// output.
+// output. merging is true when a merge is in progress and not committed:
+// the message then asks the agent to commit the merge as a merge, because
+// the host would otherwise deliver the merged changes as an ordinary
+// commit.
 //
 // It goes into the transcript as a user message, because only a user message
 // makes the model take another step. The brackets and the opening words mark
 // it as a message from kvarn, as the notices about cut-short turns are
 // marked, so the agent does not take it as a new request from the user.
-func CommitReminder(status string) string {
-	return commitReminder("not from the user. The turn is about to end", status,
+func CommitReminder(status string, merging bool) string {
+	return commitReminder("not from the user. The turn is about to end", status, merging,
 		"Then end the turn with one short line about what you committed. The user already has your previous reply, so do not repeat it.")
 }
 
 // RunCommitReminder is CommitReminder for a batch run: the message that asks
 // the agent to commit the changes that are left when it would finish. A batch
 // run has no user and no turns, so the message names neither.
-func RunCommitReminder(status string) string {
-	return commitReminder("not part of the task. The run is about to end", status,
+func RunCommitReminder(status string, merging bool) string {
+	return commitReminder("not part of the task. The run is about to end", status, merging,
 		"Then finish with one short line about what you committed.")
 }
 
-func commitReminder(opening, status, closing string) string {
+func commitReminder(opening, status string, merging bool, closing string) string {
 	var sb strings.Builder
 	sb.WriteString("[Automatic message from kvarn, ")
 	sb.WriteString(opening)
-	sb.WriteString(", and the workspace has changes that are not committed:\n\n")
-	sb.WriteString(capStatus(status))
-	sb.WriteString("\n\nCommit the changes that belong to the work now, in logical commits with messages in the style of this repository. Remove files that must not be delivered, such as temporary files. ")
+	if merging {
+		sb.WriteString(", and a merge is in progress that is not committed")
+	} else {
+		sb.WriteString(", and the workspace has changes that are not committed")
+	}
+	if strings.TrimSpace(status) != "" {
+		sb.WriteString(":\n\n")
+		sb.WriteString(capStatus(status))
+		sb.WriteString("\n\n")
+	} else {
+		sb.WriteString(". ")
+	}
+	if merging {
+		sb.WriteString("Finish the merge now: resolve every conflict, run the build and the tests, stage the files by name and commit the merge with `git commit --no-edit`. If you do not want the merge, run `git merge --abort`. Do not commit the merged changes as an ordinary commit. After that, commit other changes that belong to the work. ")
+	} else {
+		sb.WriteString("Commit the changes that belong to the work now, in logical commits with messages in the style of this repository. Remove files that must not be delivered, such as temporary files. ")
+	}
 	sb.WriteString(closing)
 	sb.WriteString("]")
 	return sb.String()
@@ -205,30 +222,48 @@ func (c *codingConversation) commits() bool {
 	return c.agentCtx != nil && c.mode != nil && c.mode.commitsWith(c.agentCtx.GitWork)
 }
 
-// workspaceStatus returns the short git status of the workspace: empty when
-// everything is committed. It runs as the agent's own user, so the git
-// objects and files it can touch stay usable by the agent's git. It takes no
-// optional locks, so it never writes the index while the agent's git could
-// use it.
-func (c *codingConversation) workspaceStatus(ctx context.Context) (string, error) {
+// workspaceStatusScript prints whether a merge is in progress as the line
+// "kvarn-merge yes" or "kvarn-merge no", then the short git status. The
+// marker comes first, so a status that is cut at the output limit keeps it.
+// A merge can have nothing to show in the status, for example a merge that
+// changes no file, so the status alone does not show it.
+const workspaceStatusScript = `if git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo 'kvarn-merge yes'; else echo 'kvarn-merge no'; fi
+exec git --no-optional-locks status --porcelain=v1 --untracked-files=normal`
+
+// workspaceStatus returns the short git status of the workspace, empty when
+// everything is committed, and whether a merge is in progress. It runs as
+// the agent's own user, so the git objects and files it can touch stay
+// usable by the agent's git. It takes no optional locks, so it never writes
+// the index while the agent's git could use it.
+func (c *codingConversation) workspaceStatus(ctx context.Context) (status string, merging bool, err error) {
 	if c.toolkit == nil || c.toolkit.runner == nil {
-		return "", fmt.Errorf("no runner to read the workspace")
+		return "", false, fmt.Errorf("no runner to read the workspace")
 	}
 	resp, err := c.toolkit.runner.Exec(ctx, &v1.ExecRequest{
-		Command:        "git",
-		Args:           []string{"--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"},
+		Command:        "sh",
+		Args:           []string{"-c", workspaceStatusScript},
 		WorkingDir:     c.toolkit.workingDir,
 		TimeoutSeconds: workspaceStatusTimeout,
 		MaxOutputBytes: workspaceStatusMaxOutput,
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if resp.TimedOut {
-		return "", fmt.Errorf("git status took longer than %d seconds", workspaceStatusTimeout)
+		return "", false, fmt.Errorf("git status took longer than %d seconds", workspaceStatusTimeout)
 	}
 	if resp.ExitCode != 0 {
-		return "", fmt.Errorf("git status (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+		return "", false, fmt.Errorf("git status (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
 	}
-	return strings.TrimRight(resp.Stdout, "\n"), nil
+	// A login shell can print before the script does, so the status starts
+	// after the marker line and not at the start of the output.
+	lines := strings.Split(resp.Stdout, "\n")
+	for i, l := range lines {
+		switch strings.TrimSpace(l) {
+		case "kvarn-merge yes", "kvarn-merge no":
+			status = strings.TrimRight(strings.Join(lines[i+1:], "\n"), "\n")
+			return status, strings.TrimSpace(l) == "kvarn-merge yes", nil
+		}
+	}
+	return "", false, fmt.Errorf("git status: unexpected output %q", strings.TrimSpace(resp.Stdout))
 }

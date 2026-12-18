@@ -14,6 +14,7 @@ import (
 	"github.com/aholstenson/kvarn/internal/agent"
 	"github.com/aholstenson/kvarn/internal/agent/coding"
 	"github.com/aholstenson/kvarn/internal/agent/cost"
+	"github.com/aholstenson/kvarn/internal/sandbox"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/session"
 )
@@ -483,8 +484,10 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 }
 
 // remindToCommit stores the newest work and, when the workspace has changes
-// that are not committed, runs one turn that asks the agent to commit them.
-// A spent budget skips the turn: the changes then become the host's commit.
+// or a merge that are not committed, runs one turn that asks the agent to
+// commit them. A spent budget skips the turn: the changes then become the
+// host's commit, and a merge in progress makes checkHistory refuse the
+// submit.
 // It returns errCommitStopped when the turn did not end with a reply.
 func (r *interactiveRun) remindToCommit(sb Sandbox) error {
 	previous := r.currentCheckpoint()
@@ -495,20 +498,22 @@ func (r *interactiveRun) remindToCommit(sb Sandbox) error {
 	if sha != previous {
 		r.emitCheckpoint(r.currentTurnNumber(), sha)
 	}
-	if _, wip := r.currentHead(); wip == "" || r.tracker.OverBudget() {
+	merging := r.currentOperation().op == sandbox.OperationMerge
+	if _, wip := r.currentHead(); (wip == "" && !merging) || r.tracker.OverBudget() {
 		return nil
 	}
 	status := r.guestStatus(r.termCtx, sb)
-	outcome := r.runTurn(runCommand{kind: commandMessage, text: coding.CommitReminder(status)})
+	outcome := r.runTurn(runCommand{kind: commandMessage, text: coding.CommitReminder(status, merging)})
 	if outcome != agent.OutcomeReply && !r.tracker.OverBudget() {
 		return errCommitStopped
 	}
 	return nil
 }
 
-// checkHistory checks the agent's history before a submit delivers it: it
-// must contain the commit that the forge has from the last submit, and its
-// new commits must pass the commit checks. It runs no turn itself. It
+// checkHistory checks the agent's history before a submit delivers it: no
+// git operation such as a merge may be in progress, the history must
+// contain the commit that the forge has from the last submit, and its new
+// commits must pass the commit checks. It runs no turn itself. It
 // returns the text of a fix turn when the agent can still fix a problem, the
 // refusal that the user sees when a problem remains after its fix turn, or
 // neither when the history can be delivered.
@@ -517,6 +522,16 @@ func (r *interactiveRun) checkHistory(sb Sandbox, fixes *historyFixes) (fix, ref
 	from, _, err := r.submitBase()
 	if err != nil {
 		return "", "", err
+	}
+	// While an operation is in progress, the history and the uncommitted
+	// changes are only part of what the agent is doing, so it comes first.
+	if op := r.currentOperation(); op.inProgress() {
+		what := op.describe(ctx, r.clonePath, r.log)
+		if fixes.unfinished || r.tracker.OverBudget() {
+			return "", "Submit refused: in the agent's workspace " + what + "; ask the agent to finish or stop it with git, then submit again", nil
+		}
+		fixes.unfinished = true
+		return unfinishedMessage(what, op), "", nil
 	}
 	head, wip := r.currentHead()
 	ok, violations, err := checkGuestHistory(ctx, r.clonePath, from, head, wip, r.originTips(ctx), commitPolicyFor(r.prBehavior, r.git))

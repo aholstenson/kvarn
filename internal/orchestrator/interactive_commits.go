@@ -60,7 +60,22 @@ func (r *interactiveRun) syncWorkspace(ctx context.Context, sb Sandbox) (sandbox
 	// because they share the export refs in the guest.
 	r.syncMu.Lock()
 	defer r.syncMu.Unlock()
-	return r.s.syncGuestWork(ctx, sb, r.clonePath, r.guestKnownCommits)
+	snap, err := r.s.syncGuestWork(ctx, sb, r.clonePath, r.guestKnownCommits)
+	if err != nil {
+		return snap, err
+	}
+	r.mu.Lock()
+	r.operation = operationOf(snap)
+	r.mu.Unlock()
+	return snap, nil
+}
+
+// currentOperation returns the git operation that the last sync found in
+// progress in the guest.
+func (r *interactiveRun) currentOperation() unfinishedOperation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.operation
 }
 
 // setStoredRefs points storedHeadRef at head and storedWIPRef at wip, or
@@ -277,6 +292,13 @@ func rewrittenHistoryMessage(missing string) string {
 		"Put it back with git, for example with `git merge %s`, and keep your newer work. "+
 		"Do not use force options, and do not amend, rebase or reset commits that are on origin. "+
 		"Then end the turn with one short line about what you did.]", missing, missing)
+}
+
+// unfinishedMessage asks the agent to finish or stop a git operation that
+// is in progress. what is the operation's description.
+func unfinishedMessage(what string, u unfinishedOperation) string {
+	return "[Automatic message from kvarn, not from the user. The submit is stopped: in your workspace " + what + ". " +
+		u.howToFinish() + " Then end the turn with one short line about what you did.]"
 }
 
 // violationsMessage asks the agent to fix commits that the host refuses.

@@ -372,12 +372,12 @@ func (c *codingConversation) RunTurn(ctx context.Context, msg agent.UserMessage)
 }
 
 // remindToCommit gives the agent a commit reminder when a chat turn or a
-// batch run would end with a reply and the workspace has changes that are
-// not committed: CommitReminder in a chat, RunCommitReminder in a batch run.
-// It reports whether it did, so that the turn or the run goes on. The
-// reminder continues the same way a queued message does: a finished session
-// makes no more model calls, so a new session takes the transcript and the
-// reminder.
+// batch run would end with a reply and the workspace has changes or a merge
+// that are not committed: CommitReminder in a chat, RunCommitReminder in a
+// batch run. It reports whether it did, so that the turn or the run goes on.
+// The reminder continues the same way a queued message does: a finished
+// session makes no more model calls, so a new session takes the transcript
+// and the reminder.
 //
 // A failed status check never fails the turn or the run. The work is not
 // lost, because the host commits what is left when it delivers.
@@ -395,14 +395,14 @@ func (c *codingConversation) remindToCommit(ctx context.Context) (bool, error) {
 	if c.interactive != nil && !c.interactive.queueEmpty() {
 		return false, nil
 	}
-	status, err := c.workspaceStatus(ctx)
+	status, merging, err := c.workspaceStatus(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("could not read the workspace status for the commit reminder", "error", err)
 		}
 		return false, nil
 	}
-	if strings.TrimSpace(status) == "" {
+	if strings.TrimSpace(status) == "" && !merging {
 		return false, nil
 	}
 	sess, err := c.start(ctx, c.sess.Messages()...)
@@ -411,10 +411,10 @@ func (c *codingConversation) remindToCommit(ctx context.Context) (bool, error) {
 	}
 	c.sess = sess
 	if c.interactive == nil {
-		c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(RunCommitReminder(status))))
+		c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(RunCommitReminder(status, merging))))
 		return true, nil
 	}
-	c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(CommitReminder(status))))
+	c.sess.Inject(llms.NewMessage(llms.RoleUser, llms.NewTextPart(CommitReminder(status, merging))))
 	c.interactive.setBoundary(c.sess.Messages())
 	return true, nil
 }

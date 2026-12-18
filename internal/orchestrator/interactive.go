@@ -148,6 +148,9 @@ type interactiveRun struct {
 	// head is the guest's HEAD commit as the host last saw it, for a chat
 	// that keeps the guest's commits (see syncsGit).
 	head string
+	// operation is the git operation that the last sync found in progress
+	// in the guest, such as a merge that is not committed.
+	operation unfinishedOperation
 	// syncMu orders the bundle transfers with the guest repository.
 	syncMu sync.Mutex
 	// convHeadBranch is the head branch of the chat's pull request as the

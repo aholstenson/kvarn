@@ -336,7 +336,91 @@ const fixCommitSentence = "When the fix works, commit it with git."
 // gave the agent a fix for. Each kind gets one. regiven records that a chat's
 // submit already tried to give the guest a delivered commit again.
 type historyFixes struct {
-	history, commits, regiven bool
+	history, commits, unfinished, regiven bool
+}
+
+// unfinishedOperation is a git operation that the agent started in the
+// guest and did not finish, as the last sync found it. Nothing is delivered
+// while one is in progress: the uncommitted changes would become the host's
+// leftover commit, and for a merge that commit would hold all the changes
+// of the merged branch as if the agent had made them.
+type unfinishedOperation struct {
+	op      sandbox.GitOperation
+	commits []string
+}
+
+// operationOf is the unfinished operation of snap.
+func operationOf(snap sandbox.WorkspaceSnapshot) unfinishedOperation {
+	return unfinishedOperation{op: snap.Operation, commits: snap.OperationCommits}
+}
+
+// inProgress reports whether an operation is in progress.
+func (u unfinishedOperation) inProgress() bool {
+	return u.op != sandbox.OperationNone
+}
+
+// describe names the operation and its commits for the agent and the user,
+// for example "a merge of origin/develop (0123456789ab) is not committed".
+// A commit that is the tip of a branch that origin serves is named by that
+// branch.
+func (u unfinishedOperation) describe(ctx context.Context, clonePath string, log *slog.Logger) string {
+	branches := map[string]string{}
+	if len(u.commits) > 0 {
+		tips, err := namespaceTips(ctx, clonePath)
+		if err != nil {
+			log.Warn("could not read the branches served to the guest", "error", err)
+		}
+		for b, sha := range tips {
+			if cur, ok := branches[sha]; !ok || b < cur {
+				branches[sha] = b
+			}
+		}
+	}
+	names := make([]string, 0, len(u.commits))
+	for _, sha := range u.commits {
+		if b, ok := branches[sha]; ok {
+			names = append(names, fmt.Sprintf("origin/%s (%s)", b, shortSHA(sha)))
+		} else {
+			names = append(names, shortSHA(sha))
+		}
+	}
+	of := ""
+	if len(names) > 0 {
+		of = " of " + strings.Join(names, ", ")
+	}
+	switch u.op {
+	case sandbox.OperationMerge:
+		return "a merge" + of + " is not committed"
+	case sandbox.OperationCherryPick:
+		return "a cherry-pick" + of + " is not finished"
+	case sandbox.OperationRevert:
+		return "a revert" + of + " is not finished"
+	case sandbox.OperationAm:
+		return "a git am is not finished"
+	default:
+		return "a rebase is not finished"
+	}
+}
+
+// howToFinish tells the agent how to finish or stop the operation.
+func (u unfinishedOperation) howToFinish() string {
+	switch u.op {
+	case sandbox.OperationMerge:
+		return "Resolve every conflict and remove the conflict markers, run the build and the tests, stage the files by name " +
+			"and commit the merge with `git commit --no-edit`. If you do not want the merge, run `git merge --abort`. " +
+			"Do not commit the merged changes as an ordinary commit."
+	case sandbox.OperationCherryPick:
+		return "Resolve the conflicts, stage the files by name and run `git cherry-pick --continue`, " +
+			"or run `git cherry-pick --abort` if you do not want it."
+	case sandbox.OperationRevert:
+		return "Resolve the conflicts, stage the files by name and run `git revert --continue`, " +
+			"or run `git revert --abort` if you do not want it."
+	case sandbox.OperationAm:
+		return "Resolve the conflicts, stage the files by name and run `git am --continue`, or run `git am --abort`."
+	default:
+		return "Run `git rebase --abort`, or resolve the conflicts, stage the files by name and run `git rebase --continue`. " +
+			"Do not rebase commits that are on origin."
+	}
 }
 
 // checkGuestHistory checks the agent's history before a delivery: head must

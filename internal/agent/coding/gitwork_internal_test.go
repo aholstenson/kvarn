@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,19 +26,40 @@ import (
 
 // statusRunner answers the workspace status command. Every other runner call
 // panics through the nil embedded interface, which shows a test that reaches
-// further than it means to.
+// further than it means to. status gives the git status part of the answer;
+// merging decides the merge marker line before it.
 type statusRunner struct {
 	sandbox.RunnerProxy
-	mu     sync.Mutex
-	status func(ctx context.Context) (*v1.ExecResponse, error)
-	calls  []*v1.ExecRequest
+	mu      sync.Mutex
+	status  func(ctx context.Context) (*v1.ExecResponse, error)
+	merging bool
+	calls   []*v1.ExecRequest
 }
 
 func (r *statusRunner) Exec(ctx context.Context, req *v1.ExecRequest) (*v1.ExecResponse, error) {
 	r.mu.Lock()
 	r.calls = append(r.calls, req)
+	merging := r.merging
 	r.mu.Unlock()
-	return r.status(ctx)
+	resp, err := r.status(ctx)
+	if err == nil && resp != nil && resp.ExitCode == 0 && !resp.TimedOut {
+		marker := "kvarn-merge no\n"
+		if merging {
+			marker = "kvarn-merge yes\n"
+		}
+		resp.Stdout = marker + resp.Stdout
+	}
+	return resp, err
+}
+
+// expectStatusRequest checks that req is the workspace status command.
+func expectStatusRequest(req *v1.ExecRequest) {
+	GinkgoHelper()
+	Expect(req.Command).To(Equal("sh"))
+	Expect(req.Args).To(HaveLen(2))
+	Expect(req.Args[0]).To(Equal("-c"))
+	Expect(req.Args[1]).To(ContainSubstring("git rev-parse -q --verify MERGE_HEAD"))
+	Expect(req.Args[1]).To(ContainSubstring("git --no-optional-locks status --porcelain=v1 --untracked-files=normal"))
 }
 
 func (r *statusRunner) callCount() int {
@@ -301,14 +323,27 @@ model = "test/medium"
 
 var _ = Describe("CommitReminder", func() {
 	It("is marked as a message from kvarn and shows the status", func() {
-		r := CommitReminder(" M main.go\n?? notes.txt")
+		r := CommitReminder(" M main.go\n?? notes.txt", false)
 		Expect(r).To(HavePrefix("[Automatic message from kvarn, not from the user."))
 		Expect(r).To(HaveSuffix("]"))
 		Expect(r).To(ContainSubstring("\n\n M main.go\n?? notes.txt\n\n"))
+		Expect(r).NotTo(ContainSubstring("merge"))
+	})
+
+	It("asks to commit a merge that is in progress", func() {
+		r := CommitReminder("M  main.go", true)
+		Expect(r).To(ContainSubstring("a merge is in progress that is not committed"))
+		Expect(r).To(ContainSubstring("\n\nM  main.go\n\n"))
+		Expect(r).To(ContainSubstring("`git commit --no-edit`"))
+		Expect(r).To(ContainSubstring("`git merge --abort`"))
+
+		empty := RunCommitReminder("", true)
+		Expect(empty).To(ContainSubstring("a merge is in progress that is not committed. Finish the merge now"))
+		Expect(empty).NotTo(ContainSubstring("\n\n"))
 	})
 
 	It("has a form for a batch run that names no user and no turn", func() {
-		r := RunCommitReminder(" M main.go")
+		r := RunCommitReminder(" M main.go", false)
 		Expect(r).To(HavePrefix("[Automatic message from kvarn, not part of the task. The run is about to end"))
 		Expect(r).To(HaveSuffix("]"))
 		Expect(r).To(ContainSubstring("\n\n M main.go\n\n"))
@@ -321,7 +356,7 @@ var _ = Describe("CommitReminder", func() {
 		for i := range 500 {
 			lines = append(lines, fmt.Sprintf("?? generated/file-%03d.txt", i))
 		}
-		r := CommitReminder(strings.Join(lines, "\n"))
+		r := CommitReminder(strings.Join(lines, "\n"), false)
 		Expect(r).To(ContainSubstring("generated/file-000.txt"))
 		Expect(r).NotTo(ContainSubstring(fmt.Sprintf("generated/file-%03d.txt", commitReminderMaxLines)))
 		Expect(r).To(ContainSubstring(fmt.Sprintf("... and %d more", 500-commitReminderMaxLines)))
@@ -377,14 +412,13 @@ var _ = Describe("commit reminder at the end of a turn", func() {
 
 		Expect(sessions).To(HaveLen(2), "a finished session makes no more calls, so the reminder goes to a new one")
 		Expect(sessions[1].injected).To(HaveLen(1))
-		Expect(textOf(sessions[1].injected[0])).To(Equal(CommitReminder(" M main.go\n?? notes.txt")))
+		Expect(textOf(sessions[1].injected[0])).To(Equal(CommitReminder(" M main.go\n?? notes.txt", false)))
 		Expect(reminders()).To(HaveLen(1))
 		Expect(conv.checkTask()).To(Equal("fix the bug"), "the reminder is not a request from the user")
 
 		Expect(runner.calls).To(HaveLen(1), "one reminder per turn: the second end does not look again")
 		req := runner.calls[0]
-		Expect(req.Command).To(Equal("git"))
-		Expect(req.Args).To(Equal([]string{"--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"}))
+		expectStatusRequest(req)
 		Expect(req.WorkingDir).To(Equal("/home/kvarn/workspace"))
 		Expect(req.Privileged).To(BeFalse())
 		Expect(req.MaxOutputBytes).NotTo(BeZero())
@@ -407,6 +441,18 @@ var _ = Describe("commit reminder at the end of a turn", func() {
 		restored.applyState(state)
 		Expect(restored.transcript()).To(Equal(conv.transcript()))
 		Expect(state.Requests).To(Equal([]string{"work"}))
+	})
+
+	It("reminds to commit a merge that git status does not show", func() {
+		runner.merging = true
+		script = []turnStep{say("Merged main."), say("Committed the merge.")}
+		res, err := conv.RunTurn(ctx, agent.UserMessage{Text: "merge main"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Text).To(Equal("Committed the merge."))
+		Expect(sessions).To(HaveLen(2))
+		Expect(textOf(sessions[1].injected[0])).To(Equal(CommitReminder("", true)))
+		Expect(reminders()).To(HaveLen(1))
+		Expect(runner.calls).To(HaveLen(1), "one reminder per turn")
 	})
 
 	It("ends the turn without a reminder when the workspace is clean", func() {
@@ -562,6 +608,89 @@ func newBatchConversation(mode *Mode, script *[]turnStep, sessions *[]*turnSessi
 	return c
 }
 
+// localRunner runs a command on the host, in the request's working
+// directory.
+type localRunner struct {
+	sandbox.RunnerProxy
+}
+
+func (localRunner) Exec(ctx context.Context, req *v1.ExecRequest) (*v1.ExecResponse, error) {
+	cmd := exec.CommandContext(ctx, req.Command, req.Args...)
+	cmd.Dir = req.WorkingDir
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return &v1.ExecResponse{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: int32(exitErr.ExitCode())}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &v1.ExecResponse{Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+var _ = Describe("workspace status in a real repository", func() {
+	var (
+		conv *codingConversation
+		dir  string
+		ctx  context.Context
+	)
+
+	run := func(args ...string) {
+		GinkgoHelper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), "git %v: %s", args, out)
+	}
+	write := func(name, content string) {
+		GinkgoHelper()
+		Expect(os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		dir = GinkgoT().TempDir()
+		run("init", "-q", "-b", "main")
+		run("config", "user.email", "test@example.com")
+		run("config", "user.name", "Test")
+		run("config", "commit.gpgsign", "false")
+		write("main.go", "package main\n")
+		run("add", "main.go")
+		run("commit", "-q", "-m", "first")
+		run("checkout", "-q", "-b", "feature")
+		write("feature.go", "package main\n")
+		run("add", "feature.go")
+		run("commit", "-q", "-m", "feature")
+		run("checkout", "-q", "main")
+		conv = &codingConversation{toolkit: &CodingToolkit{runner: localRunner{}, workingDir: dir}}
+	})
+
+	It("reports a clean workspace", func() {
+		status, merging, err := conv.workspaceStatus(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status).To(BeEmpty())
+		Expect(merging).To(BeFalse())
+	})
+
+	It("reports a merge whose changes are all staged", func() {
+		run("merge", "--no-commit", "--no-ff", "feature")
+		status, merging, err := conv.workspaceStatus(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status).To(Equal("A  feature.go"))
+		Expect(merging).To(BeTrue())
+	})
+
+	It("reports a merge that changes no file", func() {
+		run("merge", "--no-commit", "-s", "ours", "feature")
+		status, merging, err := conv.workspaceStatus(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status).To(BeEmpty(), "git status shows nothing for this merge")
+		Expect(merging).To(BeTrue())
+	})
+})
+
 var _ = Describe("commit reminder at the end of a batch run", func() {
 	var (
 		conv     *codingConversation
@@ -602,9 +731,21 @@ var _ = Describe("commit reminder at the end of a batch run", func() {
 		Expect(text).To(Equal("Committed the change."))
 		Expect(sessions).To(HaveLen(2), "a finished session makes no more calls, so the reminder goes to a new one")
 		Expect(sessions[1].injected).To(HaveLen(1))
-		Expect(textOf(sessions[1].injected[0])).To(Equal(RunCommitReminder(" M main.go\n?? notes.txt")))
+		Expect(textOf(sessions[1].injected[0])).To(Equal(RunCommitReminder(" M main.go\n?? notes.txt", false)))
 		Expect(runner.callCount()).To(Equal(1), "one reminder per pass: the second end does not look again")
-		Expect(runner.calls[0].Args).To(Equal([]string{"--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"}))
+		expectStatusRequest(runner.calls[0])
+	})
+
+	It("reminds to commit a resolved merge, once in the run", func() {
+		runner.merging = true
+		status = "M  main.go\n"
+		script = []turnStep{say("Merged main."), say("Committed the merge.")}
+		text, err := conv.Run(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("Committed the merge."))
+		Expect(textOf(sessions[1].injected[0])).To(Equal(RunCommitReminder("M  main.go", true)))
+		Expect(reminders()).To(HaveLen(1))
+		Expect(runner.callCount()).To(Equal(1))
 	})
 
 	It("ends without a reminder when the workspace is clean", func() {

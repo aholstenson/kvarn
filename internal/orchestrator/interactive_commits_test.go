@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"io"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -489,6 +490,85 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(gitIn(h.env.bareDir, "ls-tree", "--name-only", res.Commit)).To(ContainSubstring("fix.txt"))
 			info := suspendInfo(id)
 			Expect(gitIn(info.ClonePath, "rev-parse", res.Commit+"^{tree}")).To(Equal(gitIn(info.ClonePath, "rev-parse", info.CheckpointCommit+"^{tree}")))
+		})
+	})
+
+	Describe("a submit with a merge that is not committed", func() {
+		var url, upstream, work string
+
+		BeforeEach(func() {
+			DeferCleanup(orchestrator.SetGitRefreshIntervalForTest(0))
+		})
+
+		// mergeFix is how the fix message for the unfinished merge starts.
+		const mergeFix = "The submit is stopped: in your workspace a merge of origin/main ("
+
+		// startMerge starts a chat whose first turn commits a.txt. A person
+		// then changes main, and the turn "merge" merges it from the chat's
+		// git endpoint without a commit. kvarnTurn handles kvarn's messages.
+		startMerge := func(kvarnTurn func(dir string, msg agent.UserMessage)) (*orchestrator.Service, string) {
+			GinkgoHelper()
+			onTurn(func(dir string, msg agent.UserMessage) {
+				if msg.Text != "merge" {
+					work = agentCommit(dir, "a.txt", "a\n", "Add a")
+					return
+				}
+				gitIn(dir, "fetch", "-q", url, "+refs/heads/main:refs/remotes/origin/main")
+				gitIn(dir, "-c", "user.name="+agentName, "-c", "user.email="+agentEmail, "-c", "commit.gpgsign=false",
+					"merge", "-q", "--no-commit", "--no-ff", "refs/remotes/origin/main")
+			}, kvarnTurn)
+			svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+			h.env.mu.Lock()
+			handler := h.env.bootGit[0]
+			h.env.mu.Unlock()
+			Expect(handler).NotTo(BeNil())
+			srv := httptest.NewServer(handler)
+			DeferCleanup(srv.Close)
+			url = srv.URL + "/repo.git"
+
+			h.env.commitFile("upstream.txt", "upstream\n")
+			upstream = base()
+			h.turn(svc, id, "merge")
+			Expect(gitOK(workspace(0), "rev-parse", "-q", "--verify", "MERGE_HEAD")).To(BeTrue())
+			return svc, id
+		}
+
+		It("gives the agent one fix turn and then delivers the merge commit", func() {
+			svc, id := startMerge(func(dir string, msg agent.UserMessage) {
+				if strings.Contains(msg.Text, mergeFix) {
+					gitIn(dir, "-c", "user.name="+agentName, "-c", "user.email="+agentEmail, "-c", "commit.gpgsign=false",
+						"commit", "-q", "--no-edit")
+				}
+			})
+
+			res := h.finalResult(id, h.submitFor(svc, id))
+			Expect(res.Outcome).To(Equal(session.SubmitDelivered), res.Message)
+			msgs := kvarnMessages()
+			Expect(msgs).To(HaveLen(2))
+			Expect(msgs[0]).To(ContainSubstring("a merge is in progress that is not committed"), "the reminder before the submit")
+			Expect(msgs[1]).To(ContainSubstring(mergeFix))
+			Expect(msgs[1]).To(ContainSubstring("`git commit --no-edit`"))
+			Expect(msgs[1]).To(ContainSubstring("`git merge --abort`"))
+
+			Expect(gitIn(h.env.bareDir, "rev-parse", "refs/heads/"+res.Branch)).To(Equal(res.Commit))
+			Expect(gitIn(h.env.bareDir, "rev-parse", res.Commit+"^1")).To(Equal(work))
+			Expect(gitIn(h.env.bareDir, "rev-parse", res.Commit+"^2")).To(Equal(upstream))
+			Expect(gitIn(h.env.bareDir, "log", "--format=%s", "main.."+res.Branch)).NotTo(ContainSubstring("Apply remaining agent changes"))
+		})
+
+		It("refuses the submit when the merge stays unfinished", func() {
+			svc, id := startMerge(nil)
+
+			res := h.finalResult(id, h.submitFor(svc, id))
+			Expect(res.Outcome).To(Equal(session.SubmitStopped))
+			Expect(res.Message).To(MatchRegexp(`^Submit refused: in the agent's workspace a merge of origin/main \([0-9a-f]{12}\) is not committed`))
+			msgs := kvarnMessages()
+			Expect(msgs).To(HaveLen(2))
+			Expect(msgs[1]).To(ContainSubstring(mergeFix))
+			Expect(h.prCalls()).To(BeZero())
+			Expect(pushedBranches()).To(BeZero())
+			Expect(gitOK(workspace(0), "rev-parse", "-q", "--verify", "MERGE_HEAD")).To(BeTrue(), "the host does not end the merge")
 		})
 	})
 

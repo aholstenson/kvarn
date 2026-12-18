@@ -369,13 +369,44 @@ var _ = Describe("Batch runs that commit with git", func() {
 			expectMerge(merge)
 		})
 
+		// resolveMerge resolves the conflict and stages the result, but does
+		// not commit the merge.
+		resolveMerge := func(dir string) {
+			GinkgoHelper()
+			Expect(os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello from both\n"), 0o644)).To(Succeed())
+			gitIn(dir, "add", "hello.txt")
+		}
+		// mergeFix is how the fix message for the unfinished merge starts.
+		mergeFix := "kvarn cannot deliver your work: in your workspace a merge of origin/main ("
+
+		It("gives the agent one fix to commit a resolved merge, then delivers the merge commit", func() {
+			var merge string
+			ag.onRun = func(dir, msg string) {
+				switch {
+				case msg == "":
+					startMerge(dir)
+					resolveMerge(dir)
+				case strings.Contains(msg, mergeFix):
+					Expect(msg).To(ContainSubstring("is not committed"))
+					Expect(msg).To(ContainSubstring("`git commit --no-edit`"))
+					Expect(msg).To(ContainSubstring("`git merge --abort`"))
+					merge = finishMerge(dir)
+				}
+			}
+			sess := resolveConflicts()
+			Expect(sess.State).To(Equal(session.StateCompleted), sess.Error)
+			Expect(ag.received()).To(HaveLen(2))
+			expectMerge(merge)
+			Expect(gitIn(bareDir, "log", "--format=%s", featureTip+"..feature")).NotTo(ContainSubstring("Apply remaining agent changes"))
+		})
+
 		It("gives the agent one fix to finish a merge it left with conflict markers", func() {
 			var merge string
 			ag.onRun = func(dir, msg string) {
 				switch {
 				case msg == "":
 					startMerge(dir)
-				case strings.Contains(msg, "they hold conflict markers: hello.txt"):
+				case strings.Contains(msg, mergeFix):
 					merge = finishMerge(dir)
 				}
 			}
@@ -385,16 +416,34 @@ var _ = Describe("Batch runs that commit with git", func() {
 			expectMerge(merge)
 		})
 
-		It("delivers nothing when the conflict markers stay", func() {
+		It("delivers nothing when the merge stays unfinished", func() {
 			ag.onRun = func(dir, msg string) {
 				if msg == "" {
 					startMerge(dir)
+					resolveMerge(dir)
 				}
 			}
 			sess := resolveConflicts()
 			Expect(sess.State).To(Equal(session.StateFailed))
-			Expect(sess.Error).To(ContainSubstring("these files hold conflict markers that are not committed, so nothing was delivered: hello.txt"))
+			Expect(sess.Error).To(MatchRegexp(`in the agent's workspace a merge of origin/main \([0-9a-f]{12}\) is not committed, so nothing was delivered`))
 			Expect(ag.received()).To(HaveLen(2))
+			Expect(gitIn(bareDir, "rev-parse", "feature")).To(Equal(featureTip))
+		})
+
+		It("delivers nothing when conflict markers stay after the merge state is gone", func() {
+			ag.onRun = func(dir, msg string) {
+				if msg == "" {
+					startMerge(dir)
+					// The worktree keeps the conflict markers, but git no
+					// longer knows of the merge.
+					gitIn(dir, "merge", "--quit")
+				}
+			}
+			sess := resolveConflicts()
+			Expect(sess.State).To(Equal(session.StateFailed))
+			Expect(ag.received()).To(HaveLen(2))
+			Expect(ag.received()[1]).To(ContainSubstring("they hold conflict markers: hello.txt"))
+			Expect(sess.Error).To(ContainSubstring("these files hold conflict markers that are not committed, so nothing was delivered: hello.txt"))
 			Expect(gitIn(bareDir, "rev-parse", "feature")).To(Equal(featureTip))
 		})
 	})
