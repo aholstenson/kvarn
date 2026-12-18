@@ -105,6 +105,12 @@ func (b *Boot) OnEvent(e sandbox.Event) {
 			b.last.Suffix = fmt.Sprintf("%s (%d/%d)", ev.Path, ev.Index, ev.Total)
 		}
 	case sandbox.CacheRestoredEvent:
+		if b.last != nil {
+			for _, skip := range ev.Skipped {
+				child := b.renderer.AddChild(b.last, fmt.Sprintf("%s not restored: %s", skip.Path, skip.Reason))
+				b.renderer.SetStatus(child, taskui.StatusSkipped, "")
+			}
+		}
 		b.Done()
 	case sandbox.CacheSavingEvent:
 		b.begin("Saving cache")

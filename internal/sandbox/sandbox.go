@@ -125,9 +125,20 @@ type CacheProgressEvent struct {
 
 func (CacheProgressEvent) isEvent() {}
 
-type CacheRestoredEvent struct{}
+// CacheRestoredEvent ends the cache restore. Skipped names each cache path
+// that had a stored tarball but was not restored, so that a job that starts
+// cold says why.
+type CacheRestoredEvent struct {
+	Skipped []CacheSkip
+}
 
 func (CacheRestoredEvent) isEvent() {}
+
+// CacheSkip is one cache path that was not restored, and why.
+type CacheSkip struct {
+	Path   string
+	Reason string
+}
 
 type CacheSavedEvent struct{}
 

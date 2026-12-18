@@ -155,10 +155,9 @@ var _ = Describe("RestoreCache", func() {
 
 		extractCalls := filterExecByCommand(runner.execCalls, "sh")
 		Expect(extractCalls).To(HaveLen(1))
-		Expect(extractCalls[0].Args[1]).To(ContainSubstring("tar"))
-		Expect(extractCalls[0].Args[1]).To(ContainSubstring(`chown -h kvarn:kvarn -- "$dir"`))
+		Expect(extractCalls[0].Args[1]).To(ContainSubstring(`runuser -u kvarn -- tar -C "$target"`))
 		Expect(extractCalls[0].Args[3:]).To(Equal([]string{
-			runner.streamToGuestCalls[0].DestPath, "/home/kvarn/go", "/home/kvarn/go",
+			runner.streamToGuestCalls[0].DestPath, "/home/kvarn/go",
 		}))
 	})
 
@@ -172,22 +171,6 @@ var _ = Describe("RestoreCache", func() {
 		Expect(extractCalls).To(HaveLen(1))
 		Expect(extractCalls[0].Args[1]).NotTo(ContainSubstring("pwned"))
 		Expect(extractCalls[0].Args).To(ContainElement("/home/kvarn/a b; touch /pwned"))
-	})
-
-	It("chowns the whole directory chain below the home dir for a nested path", func() {
-		l := layerFor("nix-eval", "aaaa", "/home/kvarn/.cache/nix")
-		provider.restoreData[keyStr(l.Key)] = []byte("tar-bytes")
-
-		err := sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{l}, nil)
-		Expect(err).NotTo(HaveOccurred())
-
-		extractCalls := filterExecByCommand(runner.execCalls, "sh")
-		Expect(extractCalls).To(HaveLen(1))
-		// The parent .cache must be chowned too, not just the leaf, so the
-		// job can later create siblings like .cache/go-build.
-		Expect(extractCalls[0].Args[4:]).To(Equal([]string{
-			"/home/kvarn/.cache/nix", "/home/kvarn/.cache", "/home/kvarn/.cache/nix",
-		}))
 	})
 
 	It("stages the tarball in a directory that only root can write", func() {
@@ -232,6 +215,28 @@ var _ = Describe("RestoreCache", func() {
 		}
 		Expect(runner.streamToGuestCalls).To(BeEmpty())
 		Expect(filterExecByCommand(runner.execCalls, "sh")).To(BeEmpty())
+	})
+
+	It("names each skipped path and the reason when the restore ends", func() {
+		refused := layerFor("user:etc", "aaaa", "/etc")
+		failed := layerFor("go", "bbbb", "/home/kvarn/go")
+		missed := layerFor("npm", "cccc", "/home/kvarn/.npm")
+		provider.restoreData[keyStr(refused.Key)] = []byte("tar-bytes")
+		provider.restoreData[keyStr(failed.Key)] = []byte("tar-bytes")
+		runner.execResponses["install -d -m 0700 /var/lib/kvarn-cache"] = &v1.ExecResponse{ExitCode: 1, Stderr: "denied"}
+
+		var events []sandbox.Event
+		Expect(sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{refused, failed, missed},
+			func(e sandbox.Event) { events = append(events, e) })).To(Succeed())
+
+		Expect(events).NotTo(BeEmpty())
+		done, ok := events[len(events)-1].(sandbox.CacheRestoredEvent)
+		Expect(ok).To(BeTrue())
+		Expect(done.Skipped).To(HaveLen(2))
+		Expect(done.Skipped[0].Path).To(Equal("/etc"))
+		Expect(done.Skipped[0].Reason).To(ContainSubstring("must be inside /home/kvarn"))
+		Expect(done.Skipped[1].Path).To(Equal("/home/kvarn/go"))
+		Expect(done.Skipped[1].Reason).To(ContainSubstring("denied"))
 	})
 
 	It("skips on a miss", func() {

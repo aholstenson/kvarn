@@ -238,10 +238,14 @@ Path rules, applied to both forms:
 - The workspace root itself is rejected — it is transferred separately.
 - Anything under `/nix` is rejected; the Nix store is cached by its own
   mechanism.
-- When a cache directory, or a directory above it, is a symlink that the
-  `kvarn` user made, the cache is not restored or saved. A restore also stops
-  when the directory holds such a symlink, because the unpack would follow
-  it. A restore gives the `kvarn` user only the directories that it makes.
+- The cache is saved and restored as the `kvarn` user. A symlink in or above
+  a cache directory therefore reaches only what that user can read and write,
+  and a cache directory can hold symlinks, for example `node_modules/.bin`.
+  The restored files and the directories that a restore makes belong to the
+  `kvarn` user.
+- A cache that cannot be restored is skipped and the job starts without it.
+  `kvarn local` shows each skipped path and the reason below the cache
+  restore step.
 
 ## `environment`
 
