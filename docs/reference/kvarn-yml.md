@@ -901,7 +901,10 @@ to a directory below `/home/kvarn`, and `/home/kvarn` itself is rejected. Root
 in the VM unpacks the state into these paths and keeps the owners of the
 archive, so a path outside the home directory could change system files. A
 database or a container volume that the preview runs as the `kvarn` user keeps
-its data below the home directory. Two overlaps are
+its data below the home directory. While root captures or restores the state,
+the VM does not follow a symlink below `/home/kvarn`: a symlink inside the state
+is kept as a symlink, and a state path that goes through a symlink fails the
+capture or the restore. Two overlaps are
 rejected at load time, because both produce a directory written by two
 mechanisms with different rules: a path inside the state directory (it would be
 captured twice), and one that equals or nests under a [`cache`](#cache) path

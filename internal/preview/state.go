@@ -42,10 +42,6 @@ const stateTransferFile = stateTransferDir + "/state.tar.zst"
 // empty preview is reported as empty rather than as broken.
 const nothingToCapture = 3
 
-// refusedSymlink is the exit code of a state script that found a symlink it
-// must not follow as root.
-const refusedSymlink = 4
-
 // DefaultStopGrace is how long a preview's servers are given to shut down after
 // SIGTERM before they are killed. A database that flushes on SIGTERM is the
 // case this exists for, and ten seconds is long enough for one without making a
@@ -71,7 +67,7 @@ func Env(urls map[string]string) map[string]string {
 // directory that exists before a setup step can write into it.
 //
 // A chat preview runs this while the agent works as the kvarn user, so the
-// script refuses a symlink there and never changes the owner through one.
+// script never follows a symlink below the kvarn home (see guardedExec).
 func PrepareStateDir(ctx context.Context, proxy sandbox.RunnerProxy) error {
 	return runPrivileged(ctx, proxy, "prepare preview state directory",
 		ownDirsScript, sandbox.OwnedDirs(project.GuestPreviewState)...)
@@ -228,11 +224,7 @@ func Capture(ctx context.Context, opts CaptureOpts) (snapshot.Meta, error) {
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, GuestCallTimeout)
-	resp, err := opts.Proxy.Exec(execCtx, &v1.ExecRequest{
-		Command:    "sh",
-		Args:       append([]string{"-c", captureScript, "sh", stateTransferFile}, roots...),
-		Privileged: true,
-	})
+	resp, err := opts.Proxy.Exec(execCtx, guardedExec(captureScript, append([]string{stateTransferFile}, roots...)...))
 	cancel()
 	if err != nil {
 		return snapshot.Meta{}, fmt.Errorf("archive preview state: %w", err)

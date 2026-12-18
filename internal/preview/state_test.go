@@ -29,8 +29,11 @@ type guestStub struct {
 	events []string
 	// scripts are the privileged commands, each with its arguments joined.
 	scripts []string
-	// requests are the privileged commands as they were sent.
+	// requests are the privileged commands. A script that runs in a mount
+	// namespace of its own is recorded as the "sh" call inside unshare.
 	requests []*v1.ExecRequest
+	// guarded are the scripts that ran in a mount namespace of their own.
+	guarded []string
 	// shell are the commands run in the boot's shell session.
 	shell []string
 
@@ -66,11 +69,24 @@ func (g *guestStub) note(event string) {
 	g.events = append(g.events, event)
 }
 
+// unshareSh is how the state scripts that change files reach the guest:
+// unshare runs the "sh" call in a private mount namespace.
+var unshareSh = []string{"--mount", "--propagation", "private", "--", "sh"}
+
 func (g *guestStub) Exec(_ context.Context, req *v1.ExecRequest) (*v1.ExecResponse, error) {
+	guarded := false
+	if req.Command == "unshare" {
+		Expect(req.Args[:len(unshareSh)]).To(Equal(unshareSh))
+		req = &v1.ExecRequest{Command: "sh", Args: req.Args[len(unshareSh):], Privileged: req.Privileged}
+		guarded = true
+	}
 	script := strings.Join(req.Args, " ")
 	g.mu.Lock()
 	g.scripts = append(g.scripts, script)
 	g.requests = append(g.requests, req)
+	if guarded {
+		g.guarded = append(g.guarded, req.Args[1])
+	}
 	g.mu.Unlock()
 
 	switch {
@@ -233,6 +249,10 @@ func fileMember(name string) tar.Header {
 	return tar.Header{Name: name, Typeflag: tar.TypeReg}
 }
 
+// nosymfollowHome is the first command of each state script that changes
+// files as root.
+const nosymfollowHome = "set -e\nmount --rbind -o nosymfollow=recursive /home/kvarn /home/kvarn\n"
+
 // stagedArchive is where the state archive is kept in the guest.
 const stagedArchive = "/var/lib/kvarn-preview-state/state.tar.zst"
 
@@ -258,8 +278,8 @@ var _ = Describe("Preview state", func() {
 			Expect(call).NotTo(BeNil())
 			Expect(call.Privileged).To(BeTrue())
 			Expect(call.Args[1]).To(ContainSubstring(`mkdir -p -- "$dir"`))
-			Expect(call.Args[1]).To(ContainSubstring("is a symlink that root does not own"))
 			Expect(call.Args[3:]).To(Equal([]string{"/home/kvarn/state"}))
+			Expect(guest.guarded).To(ConsistOf(HavePrefix(nosymfollowHome)))
 		})
 	})
 
@@ -345,6 +365,14 @@ var _ = Describe("Preview state", func() {
 			body, err := io.ReadAll(r)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(body)).To(Equal("tarball"))
+		})
+
+		It("archives as root with symlinks below the kvarn home not followed", func() {
+			_, err := preview.Capture(ctx, opts(guest, store, id, project.PreviewState{}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.guarded).To(HaveLen(1))
+			Expect(guest.guarded[0]).To(HavePrefix(nosymfollowHome))
+			Expect(guest.guarded[0]).To(ContainSubstring("--zstd -cf"))
 		})
 
 		It("archives the declared paths alongside the state directory", func() {
@@ -522,6 +550,12 @@ var _ = Describe("Preview state", func() {
 			Expect(guest.received).To(Equal(archive))
 			Expect(guest.streamedTo).To(Equal([]string{stagedArchive}))
 			Expect(guest.call(" -xf ").Args[3:]).To(Equal([]string{stagedArchive, "/home/kvarn/state"}))
+			// Both root steps that change files run with symlinks below the
+			// kvarn home not followed.
+			Expect(guest.guarded).To(HaveLen(2))
+			for _, script := range guest.guarded {
+				Expect(script).To(HavePrefix(nosymfollowHome))
+			}
 		})
 
 		It("does not run the restore hooks when there was nothing to restore", func() {
@@ -656,6 +690,60 @@ var _ = Describe("Preview state", func() {
 			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
 			Expect(err).To(MatchError(ContainSubstring(`".." element`)))
 			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("refuses an archive with a member below a symlink member", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				tar.Header{Name: "home/kvarn/state/db", Typeflag: tar.TypeSymlink, Linkname: "sub", Mode: 0o777},
+				fileMember("home/kvarn/state/db/passwd"),
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("symlink member")))
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("refuses an archive that puts a directory where it put a symlink", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				tar.Header{Name: "home/kvarn/state/db", Typeflag: tar.TypeSymlink, Linkname: "/etc", Mode: 0o777},
+				dirMember("home/kvarn/state/db/"),
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("symlink member")))
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("refuses an archive with a hard link through a symlink member", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				tar.Header{Name: "home/kvarn/state/db", Typeflag: tar.TypeSymlink, Linkname: "/etc", Mode: 0o777},
+				tar.Header{Name: "home/kvarn/state/shadow", Typeflag: tar.TypeLink, Linkname: "home/kvarn/state/db/shadow"},
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).To(MatchError(ContainSubstring("symlink member")))
+			Expect(guest.call(" -xf ")).To(BeNil())
+		})
+
+		It("restores an archive that holds symlinks beside other members", func() {
+			archive = stateArchive(
+				dirMember("home/kvarn/state/"),
+				dirMember("home/kvarn/state/overlay/"),
+				dirMember("home/kvarn/state/overlay/abc/"),
+				tar.Header{Name: "home/kvarn/state/overlay/l", Typeflag: tar.TypeSymlink, Linkname: "abc", Mode: 0o777},
+				fileMember("home/kvarn/state/overlay/abc/file"),
+			)
+			Expect(store.Save(id, snapshot.Meta{}, bytes.NewReader(archive))).To(Succeed())
+
+			_, err := preview.Restore(ctx, opts(project.PreviewState{}))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(guest.call(" -xf ")).NotTo(BeNil())
 		})
 
 		It("fails the boot when a restore hook fails, rather than coming up empty", func() {
