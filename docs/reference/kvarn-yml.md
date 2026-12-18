@@ -221,13 +221,27 @@ Setting neither `lockfiles` nor `key` gives an unkeyed cache, the same as a
 
 Path rules, applied to both forms:
 
-- Absolute paths are used as-is.
-- `~` and `~/foo` expand against `/home/kvarn`.
+- Absolute paths are cleaned (`.`, `..` and repeated `/` are removed).
+- `~` and `~/foo` expand against `/home/kvarn`. `$HOME` is not expanded: a
+  path that starts with it is a relative path.
 - Relative paths resolve under `/home/kvarn/workspace` and may not escape it
   with `..`.
+- After this, the path must be **below `/home/kvarn`**, the home directory of
+  the `kvarn` user (the workspace is inside it). Other paths, for example
+  `/etc`, `/var/cache/app` or `/root/.cache`, are rejected. Root in the VM
+  makes the cache directories and unpacks the cache into them, and
+  `kvarn.yml` comes from the branch, so a path outside the home directory
+  could change system files. Jobs run as the `kvarn` user, so the tools of a
+  job keep their caches below this home directory.
+- `/home/kvarn` itself (`~`) is rejected. It holds the workspace, the preview
+  state directory and the attachments, and these are made new on each boot.
 - The workspace root itself is rejected — it is transferred separately.
 - Anything under `/nix` is rejected; the Nix store is cached by its own
   mechanism.
+- When a cache directory, or a directory above it, is a symlink that the
+  `kvarn` user made, the cache is not restored or saved. A restore also stops
+  when the directory holds such a symlink, because the unpack would follow
+  it. A restore gives the `kvarn` user only the directories that it makes.
 
 ## `environment`
 
@@ -878,7 +892,12 @@ between the commit that wrote the state and the one that reads it back — a
 snapshot restored onto a newer commit is the normal case, and migrations are the
 repository's business.
 
-`paths` entries are absolute or `~`-relative to `/home/kvarn`. Two overlaps are
+`paths` entries follow the [`cache` path rules](#cache): each one must resolve
+to a directory below `/home/kvarn`, and `/home/kvarn` itself is rejected. Root
+in the VM unpacks the state into these paths and keeps the owners of the
+archive, so a path outside the home directory could change system files. A
+database or a container volume that the preview runs as the `kvarn` user keeps
+its data below the home directory. Two overlaps are
 rejected at load time, because both produce a directory written by two
 mechanisms with different rules: a path inside the state directory (it would be
 captured twice), and one that equals or nests under a [`cache`](#cache) path

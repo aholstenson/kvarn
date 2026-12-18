@@ -46,7 +46,7 @@
       "additionalProperties": false,
       "properties": {
         "paths": {
-          "description": "Additional guest paths to cache. Absolute paths are used as-is; relative paths resolve under the workspace (/home/kvarn/workspace); paths starting with ~ expand to the kvarn user's home (/home/kvarn). Caching the workspace root itself or anything under /nix is rejected. Tool cache paths (e.g. Go modules, npm cache) are included automatically.",
+          "description": "Additional guest paths to cache. Relative paths resolve under the workspace (/home/kvarn/workspace); paths starting with ~ expand to the kvarn user's home (/home/kvarn). Each path must resolve to a directory below /home/kvarn. The home directory itself, the workspace root itself and anything under /nix are rejected. Tool cache paths (e.g. Go modules, npm cache) are included automatically.",
           "type": "array",
           "items": {
             "type": "string",
@@ -206,7 +206,7 @@
           "items": { "$ref": "#/$defs/step" }
         },
         "paths": {
-          "description": "Extra guest directories captured alongside the state directory. Absolute, or ~-relative to /home/kvarn. May not sit inside the state directory (captured twice) nor overlap a cached path.",
+          "description": "Extra guest directories captured alongside the state directory. Absolute, or ~-relative to /home/kvarn. Each must resolve to a directory below /home/kvarn (not the home directory itself). May not sit inside the state directory (captured twice) nor overlap a cached path.",
           "type": "array",
           "items": { "type": "string" }
         },
@@ -324,7 +324,7 @@
       "additionalProperties": false,
       "properties": {
         "path": {
-          "description": "Guest path to cache. Absolute paths are used as-is; relative paths resolve under the workspace (/home/kvarn/workspace); paths starting with ~ expand to the kvarn user's home (/home/kvarn). The workspace root itself and anything under /nix are rejected.",
+          "description": "Guest path to cache. Relative paths resolve under the workspace (/home/kvarn/workspace); paths starting with ~ expand to the kvarn user's home (/home/kvarn). The path must resolve to a directory below /home/kvarn. The home directory itself, the workspace root itself and anything under /nix are rejected.",
           "type": "string",
           "minLength": 1
         },
