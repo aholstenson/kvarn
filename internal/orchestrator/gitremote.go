@@ -40,9 +40,11 @@ const (
 // update, and an agent often runs several of them one after the other. In
 // this interval they all get the refs of the last refresh, with no request
 // to the forge, and a branch that a person pushed is still visible to the
-// guest some seconds later. A failure is kept for the same time, so a guest
-// cannot make the host ask a forge that is down as fast as it sends
-// requests.
+// guest some seconds later. A failure that a guest's request got is kept
+// for the same time, so a guest cannot make the host ask a forge that is
+// down as fast as it sends requests. A failure of a refresh that the host
+// starts (populate) is not kept, because it is not a guest's request, and
+// the guest's first fetch must ask the forge again.
 var gitRefreshInterval = 10 * time.Second
 
 // gitRefreshTimeout bounds one refresh. A fetch of the whole history of
@@ -52,6 +54,12 @@ const gitRefreshTimeout = 10 * time.Minute
 // guestFetchTimeout bounds the first `git fetch origin` in a new
 // guest, in seconds.
 const guestFetchTimeout = 600
+
+// guestFetchRetryDelay is how long configureGuestRemote waits before it
+// tries the guest's first fetch again. The git endpoint keeps the failure of
+// a guest's request for gitRefreshInterval, so a retry within that time
+// would get the same failure without a new request to the forge.
+var guestFetchRetryDelay = func() time.Duration { return gitRefreshInterval + time.Second }
 
 // recentCommitCount is how many commit subjects an agent that commits gets
 // as a sample of the repository's commit style.
@@ -129,16 +137,26 @@ func (g *gitRemote) Handler() http.Handler {
 }
 
 // Refresh brings the branches the guest may see up to date with the forge.
-// Concurrent calls share one refresh, and a call within
-// gitRefreshInterval of the end of a refresh gets that refresh's result
-// and does not ask the forge. The refs that a failed refresh leaves are still
-// served by the next request that does not fail.
+// The git endpoint calls it for each request of the guest. Concurrent calls
+// share one refresh, and a call within gitRefreshInterval of the end of a
+// refresh gets that refresh's result and does not ask the forge. The refs
+// that a failed refresh leaves are still served by the next request that
+// does not fail.
 func (g *gitRemote) Refresh(ctx context.Context) error {
+	return g.refreshShared(ctx, true)
+}
+
+// refreshShared runs or joins a refresh. keepFailure says whether a failure
+// is kept for gitRefreshInterval: true for a guest's request, false for a
+// refresh that the host starts. A refresh that does not keep a failure also
+// does not use a kept one; it asks the forge again.
+func (g *gitRemote) refreshShared(ctx context.Context, keepFailure bool) error {
 	ch := g.sf.DoChan("refresh", func() (any, error) {
 		g.mu.Lock()
 		last, lastErr := g.last, g.lastErr
 		g.mu.Unlock()
-		if !last.IsZero() && g.now().Sub(last) < gitRefreshInterval {
+		fresh := !last.IsZero() && g.now().Sub(last) < gitRefreshInterval
+		if fresh && (keepFailure || lastErr == nil) {
 			return nil, lastErr
 		}
 		rctx, cancel := context.WithTimeout(g.ctx, gitRefreshTimeout)
@@ -147,7 +165,7 @@ func (g *gitRemote) Refresh(ctx context.Context) error {
 		err := g.refresh(rctx)
 		// A refresh that the run's end stopped says nothing about the forge,
 		// so it is not kept.
-		if g.ctx.Err() == nil {
+		if g.ctx.Err() == nil && (err == nil || keepFailure) {
 			g.mu.Lock()
 			g.last, g.lastErr = g.now(), err
 			g.succeeded = g.succeeded || err == nil
@@ -343,12 +361,13 @@ func (g *gitRemote) workRef(ctx context.Context) string {
 // populate runs the first refresh, before the first VM boots: the transfer
 // then ships the branches in the clone, and the guest's first fetch only
 // gets what changed since. A failure is logged only, because the guest
-// fetches again.
+// fetches again. The failure is not kept, so that fetch asks the forge
+// again and does not get this failure.
 func (g *gitRemote) populate(ctx context.Context) {
 	if g == nil {
 		return
 	}
-	if err := g.Refresh(ctx); err != nil {
+	if err := g.refreshShared(ctx, false); err != nil {
 		g.log.Warn("could not get the branches for the guest before the boot", "error", err)
 	}
 }
@@ -487,8 +506,10 @@ func guestGitURL(sb Sandbox) string {
 // configureGuestRemote points the guest's origin at the run's git endpoint
 // and fetches from it once, so origin/<base> exists before the agent starts.
 // It runs after the checkout of a new VM; a VM resumed from a memory snapshot
-// keeps the configuration it had. A failure is logged only: the run still
-// works, and the agent can fetch later.
+// keeps the configuration it had. A failed fetch is tried one more time after
+// guestFetchRetryDelay, because a mode such as resolve-conflicts needs
+// origin/<base> and a forge error is often short. A failure after that is
+// logged only: the run still works, and the agent can fetch later.
 func configureGuestRemote(ctx context.Context, sb Sandbox, log *slog.Logger) {
 	url := guestGitURL(sb)
 	runner := bareRunner(sb)
@@ -500,6 +521,26 @@ func configureGuestRemote(ctx context.Context, sb Sandbox, log *slog.Logger) {
 		log.Warn("could not point the guest's origin at the git endpoint", "error", err)
 		return
 	}
+	for attempt := 1; ; attempt++ {
+		err := guestFetch(ctx, runner, dir, log)
+		if err == nil {
+			return
+		}
+		if attempt == 2 {
+			log.Warn("the guest's first fetch from origin failed", "error", err, "attempts", attempt)
+			return
+		}
+		log.Info("the guest's first fetch from origin failed; trying again", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(guestFetchRetryDelay()):
+		}
+	}
+}
+
+// guestFetch runs `git fetch origin` in the guest repository in dir.
+func guestFetch(ctx context.Context, runner sandbox.RunnerProxy, dir string, log *slog.Logger) error {
 	start := time.Now()
 	// The plain Exec of the bare runner runs as the agent's user, so the
 	// objects and refs the fetch writes belong to that user.
@@ -509,15 +550,14 @@ func configureGuestRemote(ctx context.Context, sb Sandbox, log *slog.Logger) {
 		WorkingDir:     dir,
 		TimeoutSeconds: guestFetchTimeout,
 	})
-	switch {
-	case err != nil:
-		log.Warn("the guest's first fetch from origin failed", "error", err)
-	case resp.ExitCode != 0:
-		log.Warn("the guest's first fetch from origin failed",
-			"exit_code", resp.ExitCode, "stderr", strings.TrimSpace(resp.Stderr))
-	default:
-		log.Debug("the guest fetched from origin", "duration", logging.Elapsed(start))
+	if err != nil {
+		return err
 	}
+	if resp.ExitCode != 0 {
+		return fmt.Errorf("exit code %d: %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	log.Debug("the guest fetched from origin", "duration", logging.Elapsed(start))
+	return nil
 }
 
 // recentSubjects reads the subjects of recent commits as a sample of the

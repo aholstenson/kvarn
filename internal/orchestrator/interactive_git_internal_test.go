@@ -16,8 +16,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	v1 "github.com/aholstenson/kvarn/gen/kvarn/v1"
 	"github.com/aholstenson/kvarn/internal/config/project"
 	"github.com/aholstenson/kvarn/internal/gitserve"
+	"github.com/aholstenson/kvarn/internal/sandbox"
 	gitscm "github.com/aholstenson/kvarn/internal/scm/git"
 	"github.com/aholstenson/kvarn/internal/scm/mirror"
 )
@@ -263,6 +265,45 @@ var _ = Describe("chat git remote", func() {
 		Expect(headCalls.Load()).To(Equal(int32(2)))
 	})
 
+	It("does not keep a failure of the refresh before the boot", func() {
+		g := newRemote(jobSpec{baseBranch: "main"})
+		fail := errors.New("the forge is down")
+		g.headBranch = func(context.Context) (string, error) {
+			headCalls.Add(1)
+			return "", fail
+		}
+		g.populate(ctx)
+		Expect(headCalls.Load()).To(Equal(int32(1)))
+
+		// The guest's first fetch comes within the interval and still asks
+		// the forge again.
+		g.headBranch = func(context.Context) (string, error) {
+			headCalls.Add(1)
+			return "", nil
+		}
+		Expect(g.Refresh(ctx)).To(Succeed())
+		Expect(headCalls.Load()).To(Equal(int32(2)))
+	})
+
+	It("asks the forge again before the boot when a guest's failure is kept", func() {
+		g := newRemote(jobSpec{baseBranch: "main"})
+		fail := errors.New("the forge is down")
+		g.headBranch = func(context.Context) (string, error) {
+			headCalls.Add(1)
+			return "", fail
+		}
+		Expect(g.Refresh(ctx)).To(MatchError(fail))
+
+		g.headBranch = func(context.Context) (string, error) {
+			headCalls.Add(1)
+			return "", nil
+		}
+		g.populate(ctx)
+		Expect(headCalls.Load()).To(Equal(int32(2)))
+		Expect(g.Refresh(ctx)).To(Succeed(), "the success of the refresh before the boot is kept")
+		Expect(headCalls.Load()).To(Equal(int32(2)))
+	})
+
 	It("completes the clone's history when the merge base lies deeper than its depth", func() {
 		// A pull request whose branch parted from main several commits ago.
 		chatGitRun(work, "checkout", "-q", "main")
@@ -303,5 +344,70 @@ var _ = Describe("chat git remote", func() {
 		out, err := push.CombinedOutput()
 		Expect(err).To(HaveOccurred())
 		Expect(string(out)).To(ContainSubstring("pushing is not possible"))
+	})
+})
+
+// fetchRunner is a guest runner whose `git fetch` fails a given number of
+// times. Every other command succeeds.
+type fetchRunner struct {
+	sandbox.RunnerProxy
+
+	mu       sync.Mutex
+	failures int
+	fetches  int
+}
+
+func (r *fetchRunner) Exec(_ context.Context, req *v1.ExecRequest) (*v1.ExecResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if req.Command != "git" {
+		return &v1.ExecResponse{}, nil
+	}
+	r.fetches++
+	if r.fetches <= r.failures {
+		return &v1.ExecResponse{ExitCode: 128, Stderr: "fatal: unable to access origin"}, nil
+	}
+	return &v1.ExecResponse{}, nil
+}
+
+func (r *fetchRunner) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fetches
+}
+
+// fetchSandbox is a sandbox with only what configureGuestRemote uses.
+type fetchSandbox struct {
+	Sandbox
+	runner *fetchRunner
+}
+
+func (s *fetchSandbox) GetRunner() sandbox.RunnerProxy { return s.runner }
+func (s *fetchSandbox) GetWorkingDir() string          { return "/workspace" }
+func (s *fetchSandbox) GitRemoteURL() string           { return "http://gateway/repo.git" }
+
+var _ = Describe("the guest's first fetch", func() {
+	BeforeEach(func() {
+		prev := guestFetchRetryDelay
+		guestFetchRetryDelay = func() time.Duration { return 10 * time.Millisecond }
+		DeferCleanup(func() { guestFetchRetryDelay = prev })
+	})
+
+	It("tries a failed fetch one more time", func() {
+		runner := &fetchRunner{failures: 1}
+		configureGuestRemote(context.Background(), &fetchSandbox{runner: runner}, slog.Default())
+		Expect(runner.count()).To(Equal(2))
+	})
+
+	It("stops after the second failure", func() {
+		runner := &fetchRunner{failures: 5}
+		configureGuestRemote(context.Background(), &fetchSandbox{runner: runner}, slog.Default())
+		Expect(runner.count()).To(Equal(2))
+	})
+
+	It("fetches once when the fetch succeeds", func() {
+		runner := &fetchRunner{}
+		configureGuestRemote(context.Background(), &fetchSandbox{runner: runner}, slog.Default())
+		Expect(runner.count()).To(Equal(1))
 	})
 })
