@@ -570,7 +570,7 @@ func (r *interactiveRun) resumeSnapshot(dir string, lease scheduler.Lease, timin
 		prevCA, extractBase = rec.ProxyCAPEM, rec.ExtractBase
 	}
 
-	network, err := s.resumeNetwork(ctx, r.spec, r.cfg, log)
+	network, err := s.resumeNetwork(ctx, r.spec, r.cfg, r.git.Handler(), log)
 	if err != nil {
 		return err
 	}
@@ -730,6 +730,7 @@ func (r *interactiveRun) rehydrate(lease scheduler.Lease, timing *boottime.Timel
 		modeName:     r.mode.Name,
 		userDefaults: s.loadUserDefaults(r.ctx, log),
 		noMerge:      true,
+		git:          r.git,
 		rehydrate: &rehydrateOpts{
 			cfg:         r.cfg,
 			lease:       lease,
@@ -996,6 +997,7 @@ func (r *interactiveRun) restoreDurable(sess *session.Session) error {
 	if len(r.queue) > 0 {
 		log.Info("running the messages the session had not answered", "count", len(r.queue))
 	}
+	r.initGitRemote()
 	r.started = true
 	r.suspended = true
 	return nil

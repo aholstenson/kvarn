@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/aholstenson/kvarn/internal/agent/coding"
@@ -71,6 +72,10 @@ type prepareOpts struct {
 	// noMerge leaves the base branch out of a continuation's clone, so the
 	// agent gets no merge tools.
 	noMerge bool
+	// git is a chat's git endpoint. Its first refresh runs before the boot,
+	// the VM serves its handler, and the guest's origin points at it. Nil
+	// for a batch job.
+	git *chatGitRemote
 
 	// rehydrate boots a fresh VM for an interactive session from its durable
 	// host clone instead of starting a run from the forge. Nil for a normal
@@ -250,6 +255,13 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		mergeBaseSHA = s.prepareMergeBase(ctx, proj, cloneURL, cloneDir, branch, spec.baseBranch, creds, log)
 		stopMergeBase()
 	}
+	// A chat's branches go into the clone before the transfer too, so the
+	// guest's first fetch from its git endpoint only gets what changed since.
+	if opts.git != nil {
+		stopMergeBase := timing.Measure(boottime.MergeBase)
+		opts.git.populate(ctx)
+		stopMergeBase()
+	}
 
 	// The footprint is known, so the clone permit has done its job. Handing it
 	// back here rather than at the end of the run is the whole point: held
@@ -279,6 +291,7 @@ func (s *Service) prepareRun(ctx context.Context, spec jobSpec, opts prepareOpts
 		lease:       lease,
 		timing:      timing,
 		preview:     previewPlan,
+		git:         opts.git,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -344,6 +357,7 @@ func (s *Service) prepareRehydrate(ctx context.Context, spec jobSpec, opts prepa
 		holdState:   session.StateResuming,
 		timing:      opts.timing,
 		preview:     previewPlan,
+		git:         opts.git,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -378,6 +392,9 @@ type bootOpts struct {
 	// preview, when on, boots the VM of a chat that serves a preview: it gets
 	// the `preview.network` egress, and the site URLs are in its environment.
 	preview chatPreviewPlan
+	// git, when set, is the chat's git endpoint: the VM serves it on its
+	// gateway, and the guest's origin points at it.
+	git *chatGitRemote
 }
 
 // bootSandbox boots the run's VM from the clone and runs the setup steps.
@@ -453,10 +470,15 @@ func (s *Service) bootSandbox(ctx context.Context, spec jobSpec, opts bootOpts, 
 		Attachments:   vmAttachments,
 		OnEvent:       s.makeEventAdapterHolding(ctx, sessionID, opts.holdState),
 		Timing:        opts.timing,
+		GitHandler:    opts.git.Handler(),
 	})
 	if err != nil {
 		log.Error("sandbox start failed", "error", err)
 		return nil, err
+	}
+	// The checkout is done, so the guest repository can get its origin.
+	if opts.git != nil {
+		configureGuestRemote(ctx, sess, log)
 	}
 
 	// Run setup steps.
@@ -510,7 +532,7 @@ func (s *Service) runSecrets(ctx context.Context, proj *project.Project, cfg *pr
 // resumeNetwork builds the host side of the network for a VM that resumes
 // from a memory snapshot: the same secrets, allowlist and aliases the VM
 // booted with.
-func (s *Service) resumeNetwork(ctx context.Context, spec jobSpec, cfg *projconfig.Config, log *slog.Logger) (vm.NetworkConfig, error) {
+func (s *Service) resumeNetwork(ctx context.Context, spec jobSpec, cfg *projconfig.Config, gitHandler http.Handler, log *slog.Logger) (vm.NetworkConfig, error) {
 	_, network, err := s.runSecrets(ctx, spec.proj, cfg, log)
 	if err != nil {
 		return vm.NetworkConfig{}, err
@@ -525,6 +547,9 @@ func (s *Service) resumeNetwork(ctx context.Context, spec jobSpec, cfg *projconf
 		// the preview rules the guest booted with.
 		Preview: spec.preview.on,
 		OnEvent: s.makeEventAdapter(ctx, spec.sessionID),
+		// The handler of the chat's git endpoint, which a snapshot cannot
+		// hold: the resumed guest's origin points at the gateway already.
+		GitHandler: gitHandler,
 	})
 }
 

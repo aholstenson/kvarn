@@ -127,6 +127,9 @@ type interactiveRun struct {
 	lease        scheduler.Lease
 	conv         agent.InteractiveConversation
 	checkpointer *runCheckpointer
+	// git is the chat's git endpoint, the guest's origin. It is made once,
+	// when the clone path is final, and every VM of the run gets its handler.
+	git *chatGitRemote
 
 	// started is set once start has attached the first VM. Before it, the run
 	// counts as busy, the same as a one-shot job that clones and boots.
@@ -404,15 +407,17 @@ func (r *interactiveRun) start() bool {
 		log.Warn("failed to record where the session's work is", "error", err)
 	}
 
-	// The merge tools need a checkpointer that records the merge in the
-	// clone mid-turn and a delivery that pushes it as a merge commit. A submit
-	// squashes the turns into one commit instead, so a session gets no merge
-	// tools.
+	r.initGitRemote()
+
+	// A chat gets no merge tools: its agent commits and merges with git in
+	// the guest itself, and fetches the base branch from the chat's git
+	// endpoint.
 	prep, err := s.prepareRun(r.ctx, spec, prepareOpts{
 		cloneDir:     r.clonePath,
 		modeName:     modeName,
 		userDefaults: userDefaults,
 		noMerge:      true,
+		git:          r.git,
 	}, log)
 	if err != nil {
 		return fail(err)
@@ -521,6 +526,7 @@ func (r *interactiveRun) agentContext(sb Sandbox, prompt string, promptFiles []a
 		Cost:              r.tracker,
 		PromptAttachments: promptFiles,
 		Preview:           r.agentPreview(),
+		ChatGit:           r.chatGit(),
 		OnProgress: func(event agent.ProgressEvent) {
 			if e, ok := event.(agent.ProgressTextMessage); ok && e.AgentID == "" && e.Final {
 				r.sawFinal.Store(true)

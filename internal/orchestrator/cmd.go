@@ -652,6 +652,7 @@ func (c *Cmd) Run() error {
 		JobsDir:             jobsDir,
 		DeliveryRetryWindow: c.DeliveryRetryWindow,
 		Interactive:         interactivePolicy,
+		GuestGit:            orchFile.GuestGit,
 
 		AbandonedBranchRetention: c.AbandonedBranchRetention,
 	})

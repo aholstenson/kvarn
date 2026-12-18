@@ -31,6 +31,7 @@ import (
 	forgeconfig "github.com/aholstenson/kvarn/internal/config/forge"
 	"github.com/aholstenson/kvarn/internal/config/limits"
 	modelcfg "github.com/aholstenson/kvarn/internal/config/model"
+	orchcfg "github.com/aholstenson/kvarn/internal/config/orchestrator"
 	"github.com/aholstenson/kvarn/internal/config/project"
 	"github.com/aholstenson/kvarn/internal/config/secret"
 	"github.com/aholstenson/kvarn/internal/dispatch"
@@ -493,6 +494,9 @@ type Service struct {
 	// claimHook, when set, runs between a claim and the registration of its
 	// run. Tests use it to hold the dispatcher in that gap.
 	claimHook func(sessionID string)
+	// guestGit is the operator's [guest_git] section. The trust options in it
+	// are resolved per chat against the chat's project (trust.ResolveGuestGit).
+	guestGit orchcfg.GuestGit
 	// pressure is what waits for capacity an idle session could give back.
 	pressure pressureState
 	// diffWatch holds the shared diff trackers of WatchSessionDiff.
@@ -572,6 +576,10 @@ type ServiceOpts struct {
 	// SandboxReattacher takes over a VM that an earlier process suspended;
 	// nil uses sandbox.Reattach.
 	SandboxReattacher SandboxReattacher
+	// GuestGit is the [guest_git] section of orchestrator.toml: the host
+	// layer of the trust options for the git work of a chat's guest, and the
+	// export limit.
+	GuestGit orchcfg.GuestGit
 }
 
 func NewService(p vm.Provider, createOpts vm.CreateOpts) *Service {
@@ -663,6 +671,7 @@ func NewServiceWithOpts(opts ServiceOpts) *Service {
 		s.interactive.SnapshotDir = filepath.Join(s.deliveries.dir, "snapshots")
 	}
 	s.reattach = opts.SandboxReattacher
+	s.guestGit = opts.GuestGit
 	s.startDispatcher(opts.Dispatch)
 	s.startInteractivePolicy()
 	s.startBranchSweep(opts.AbandonedBranchRetention)

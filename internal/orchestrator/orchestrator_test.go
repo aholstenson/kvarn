@@ -208,7 +208,15 @@ type testSandbox struct {
 	shellSessionID string
 	workingDir     string
 	baseCommit     string
+	// gitURL is where the guest of the sandbox reaches a chat's git
+	// endpoint. Empty gives the guest no origin: the commands of a test
+	// sandbox run on the host, where the gateway of a VM does not exist.
+	gitURL string
 }
+
+// GitRemoteURL tells the orchestrator where the guest reaches the chat's git
+// endpoint.
+func (m *testSandbox) GitRemoteURL() string { return m.gitURL }
 
 // newTestSandbox pins the workspace's base commit the way sandbox.Start does,
 // so specs measure change against the commit the workspace started at rather
