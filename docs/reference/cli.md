@@ -324,6 +324,15 @@ sources:
   (suspended, not started, or closing), or the VM does not answer, the command
   shows the last checkpoint and says why on stderr.
 
+`kvarn chat diff` shows the changes the way the "files changed" view of a
+pull request does: from the merge base of the work and the base branch, as
+the chat's `origin` serves that branch. When the agent merges new commits of
+the base branch into its work, the diff shows only the work's own changes, not
+the commits that the merge brought in. When the history holds no merge base
+(for example, a shallow clone), the diff starts at the commit the session
+started from. `kvarn chat file --base` always shows the file in the commit the
+session started from.
+
 `kvarn chat diff --follow` keeps running until the session ends. It prints the
 diff of the live workspace first, then a new full diff each time the work
 changes: after an agent tool call that can change files, at the end of a turn,

@@ -152,6 +152,59 @@ var _ = Describe("Live workspace reads", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
+	Describe("WorkspaceMergeBase", func() {
+		var upstream string
+
+		// The base branch gets a commit of its own, and the agent's branch
+		// gets one and merges the base branch.
+		BeforeEach(func() {
+			git(ws, "checkout", "-q", "-b", "upstream")
+			writeFile(ws, "upstream.txt", "upstream\n", 0o644)
+			git(ws, "add", "upstream.txt")
+			git(ws, "commit", "-q", "-m", "upstream")
+			upstream = gitOut(ws, "rev-parse", "HEAD")
+			git(ws, "update-ref", "refs/remotes/origin/main", upstream)
+			git(ws, "checkout", "-q", "main")
+			writeFile(ws, "work.txt", "work\n", 0o644)
+			git(ws, "add", "work.txt")
+			git(ws, "commit", "-q", "-m", "work")
+		})
+
+		It("finds the merge base with the first upstream the guest has", func() {
+			mb, err := sandbox.WorkspaceMergeBase(ctx, runner, ws, []string{upstream, "refs/remotes/origin/main"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mb).To(Equal(base), "the base branch is not merged yet")
+
+			git(ws, "merge", "-q", "--no-ff", "--no-edit", "refs/remotes/origin/main")
+			missing := "0123456789abcdef0123456789abcdef01234567"
+			mb, err = sandbox.WorkspaceMergeBase(ctx, runner, ws, []string{missing, "refs/remotes/origin/main"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mb).To(Equal(upstream), "a missing commit is skipped, and the merge moves the base")
+
+			By("diffing only the work against it")
+			tree, err := sandbox.SnapshotWorkspace(ctx, runner, ws)
+			Expect(err).NotTo(HaveOccurred())
+			d, err := sandbox.DiffWorkspace(ctx, runner, ws, mb, tree, 1<<20)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(d.Paths).To(Equal([]string{"work.txt"}))
+		})
+
+		It("returns nothing when no upstream shares an ancestor with HEAD", func() {
+			git(ws, "checkout", "-q", "--orphan", "other")
+			git(ws, "commit", "-q", "-m", "unrelated")
+			other := gitOut(ws, "rev-parse", "HEAD")
+			git(ws, "checkout", "-q", "main")
+			mb, err := sandbox.WorkspaceMergeBase(ctx, runner, ws, []string{other, "refs/remotes/origin/missing"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mb).To(BeEmpty())
+		})
+
+		It("refuses an upstream that git would read as an option", func() {
+			_, err := sandbox.WorkspaceMergeBase(ctx, runner, ws, []string{"--output=/tmp/x"})
+			Expect(err).To(HaveOccurred())
+		})
+	})
+
 	Describe("ReadWorkspaceFile", func() {
 		var tree string
 

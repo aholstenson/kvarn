@@ -273,6 +273,10 @@ func (m *testSandbox) DiffWorkspace(ctx context.Context, base, tree string, maxB
 	return sandbox.DiffWorkspace(ctx, m.runner, m.workingDir, base, tree, maxBytes)
 }
 
+func (m *testSandbox) WorkspaceMergeBase(ctx context.Context, upstreams []string) (string, error) {
+	return sandbox.WorkspaceMergeBase(ctx, m.runner, m.workingDir, upstreams)
+}
+
 func (m *testSandbox) ReadWorkspaceFile(ctx context.Context, tree, path string, maxBytes int) (sandbox.TreeFile, error) {
 	return sandbox.ReadWorkspaceFile(ctx, m.runner, m.workingDir, tree, path, maxBytes)
 }

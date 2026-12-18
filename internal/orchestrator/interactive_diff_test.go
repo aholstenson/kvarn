@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,6 +158,98 @@ var _ = Describe("Interactive session diffs and files", func() {
 			Expect(file.FallbackReason).To(ContainSubstring("suspended"))
 			Expect(file.File.Exists).To(BeTrue())
 			Expect(file.Revision).To(Equal(resp.Revision))
+		})
+	})
+
+	Describe("after the agent merges its base branch", func() {
+		var h *chatHarness
+
+		BeforeEach(func() {
+			h = &chatHarness{ctx: ctx, env: env}
+			DeferCleanup(orchestrator.SetChatGitRefreshIntervalForTest(0))
+		})
+
+		// commitIn commits one file in the guest workspace dir as the agent.
+		commitIn := func(dir, file string) {
+			GinkgoHelper()
+			Expect(os.WriteFile(filepath.Join(dir, file), []byte(file+"\n"), 0o644)).To(Succeed())
+			gitIn(dir, "add", file)
+			gitIn(dir, "-c", "user.name=kvarn", "-c", "user.email=kvarn@noreply", "-c", "commit.gpgsign=false",
+				"commit", "-q", "-m", "Add "+file)
+		}
+		// startWork starts a chat whose first turn commits work.txt, and whose
+		// turn "merge" fetches the base branch from the chat's git endpoint,
+		// merges it and leaves wip.txt uncommitted.
+		startWork := func() string {
+			GinkgoHelper()
+			var url string
+			env.chat.onTurn = func(dir string, msg agent.UserMessage) {
+				defer GinkgoRecover()
+				if msg.Text != "merge" {
+					commitIn(dir, "work.txt")
+					return
+				}
+				gitIn(dir, "fetch", "-q", url, "+refs/heads/main:refs/remotes/origin/main")
+				gitIn(dir, "-c", "user.name=kvarn", "-c", "user.email=kvarn@noreply", "-c", "commit.gpgsign=false",
+					"merge", "-q", "--no-ff", "--no-edit", "refs/remotes/origin/main")
+				Expect(os.WriteFile(filepath.Join(dir, "wip.txt"), []byte("wip\n"), 0o644)).To(Succeed())
+			}
+			svc = env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+			env.mu.Lock()
+			handler := env.bootGit[0]
+			env.mu.Unlock()
+			Expect(handler).NotTo(BeNil())
+			srv := httptest.NewServer(handler)
+			DeferCleanup(srv.Close)
+			url = srv.URL + "/repo.git"
+			return id
+		}
+
+		It("shows only the work's own changes from either source", func() {
+			id := startWork()
+			base := diff(id, checkpointSource).BaseCommit
+			env.commitFile("upstream.txt", "upstream\n")
+			upstream := gitIn(env.bareDir, "rev-parse", "main")
+
+			h.turn(svc, id, "merge")
+			cp := diff(id, checkpointSource)
+			Expect(cp.Source).To(Equal(checkpointSource))
+			Expect(cp.BaseCommit).To(Equal(upstream), "the diff starts at the merged tip of the base branch")
+			Expect(cp.BaseCommit).NotTo(Equal(base))
+			Expect(cp.ChangedPaths).To(ConsistOf("work.txt", "wip.txt"))
+			Expect(cp.Diff).NotTo(ContainSubstring("upstream.txt"))
+
+			live := diff(id, liveSource)
+			Expect(live.Source).To(Equal(liveSource))
+			Expect(live.BaseCommit).To(Equal(upstream))
+			Expect(live.ChangedPaths).To(ConsistOf("work.txt", "wip.txt"))
+			Expect(live.Revision).To(Equal(cp.Revision))
+
+			By("reading a file of the work still from the same checkpoint")
+			f, err := svc.GetSessionFile(ctx, &v1.GetSessionFileRequest{SessionId: id, Path: "upstream.txt", IncludeBase: true})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(f.File.Exists).To(BeTrue())
+			Expect(f.BaseCommit).To(Equal(base), "a file read compares with the commit the session started from")
+			Expect(f.Base.Exists).To(BeFalse())
+		})
+
+		It("starts at the session's first commit when there is no merge base", func() {
+			id := startWork()
+			base := diff(id, checkpointSource).BaseCommit
+			info, err := env.sessionMgr.GetSuspendInfo(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+			emptyTree := gitIn(info.ClonePath, "hash-object", "-t", "tree", "-w", "/dev/null")
+			orphan := gitIn(info.ClonePath, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", "-m", "unrelated", emptyTree)
+			gitIn(info.ClonePath, "update-ref", "refs/namespaces/origin/refs/heads/main", orphan)
+
+			cp := diff(id, checkpointSource)
+			Expect(cp.BaseCommit).To(Equal(base))
+			Expect(cp.ChangedPaths).To(ConsistOf("work.txt"))
+			live := diff(id, liveSource)
+			Expect(live.Source).To(Equal(liveSource))
+			Expect(live.BaseCommit).To(Equal(base))
+			Expect(live.ChangedPaths).To(ConsistOf("work.txt"))
 		})
 	})
 

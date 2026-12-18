@@ -31,6 +31,12 @@ type LiveWorkspace interface {
 	// ReadWorkspaceFile returns one entry of the tree a snapshot returned,
 	// with its content cut at maxBytes.
 	ReadWorkspaceFile(ctx context.Context, tree, path string, maxBytes int) (TreeFile, error)
+	// WorkspaceMergeBase returns the merge base of the guest's HEAD and the
+	// first of upstreams that names a commit in the guest and shares an
+	// ancestor with HEAD. It returns "" when none of them does, for example
+	// in a shallow history. Each upstream is an object id or a full ref name
+	// (refs/...).
+	WorkspaceMergeBase(ctx context.Context, upstreams []string) (string, error)
 }
 
 // WorkspaceDiff is a diff read from the guest.
@@ -226,6 +232,56 @@ func DiffWorkspace(ctx context.Context, runner RunnerProxy, workspaceDir, base, 
 	return WorkspaceDiff{Diff: diff, Truncated: truncated, Paths: paths}, nil
 }
 
+// mergeBaseScript prints the merge base of HEAD and the first of its
+// arguments that names a commit and has one, after a marker. It prints the
+// marker with "-" when none has. An upstream that the guest does not have,
+// such as a commit the host fetched after the guest's last fetch, is skipped.
+const mergeBaseScript = `for rev; do
+	c=$(git rev-parse --verify --quiet "$rev^{commit}") || continue
+	if mb=$(git merge-base HEAD "$c" 2>/dev/null); then
+		printf 'kvarn-merge-base %s\n' "$mb"
+		exit 0
+	fi
+done
+printf 'kvarn-merge-base -\n'`
+
+// WorkspaceMergeBase returns the merge base of the guest's HEAD and the first
+// usable upstream. See LiveWorkspace.
+func WorkspaceMergeBase(ctx context.Context, runner RunnerProxy, workspaceDir string, upstreams []string) (string, error) {
+	if len(upstreams) == 0 {
+		return "", nil
+	}
+	for _, u := range upstreams {
+		// A name that starts with "-" would be read as an option.
+		if !isObjectID(u) && !strings.HasPrefix(u, "refs/") {
+			return "", fmt.Errorf("find the merge base: %q is not an object id or a full ref name", u)
+		}
+	}
+	resp, err := runner.Exec(ctx, &v1.ExecRequest{
+		Command:        "sh",
+		Args:           append([]string{"-c", mergeBaseScript, "sh"}, upstreams...),
+		WorkingDir:     workspaceDir,
+		TimeoutSeconds: liveReadTimeout,
+	})
+	if err != nil {
+		return "", fmt.Errorf("find the merge base: %w", err)
+	}
+	if resp.ExitCode != 0 {
+		return "", fmt.Errorf("find the merge base failed (exit %d): %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	fields, ok := markedLine(resp.Stdout, "kvarn-merge-base")
+	if !ok || len(fields) != 1 {
+		return "", fmt.Errorf("find the merge base: unexpected output %q", strings.TrimSpace(resp.Stdout))
+	}
+	if fields[0] == "-" {
+		return "", nil
+	}
+	if !isObjectID(fields[0]) {
+		return "", fmt.Errorf("find the merge base: %q is not an object id", fields[0])
+	}
+	return fields[0], nil
+}
+
 // blobScript prints the size of the blob $1 on the first line, then at most
 // $2 bytes of its content as base64. The content goes through base64 because
 // the runner reports output as text and replaces bytes that are not UTF-8.
@@ -395,6 +451,16 @@ func (s *Session) DiffWorkspace(ctx context.Context, base, tree string, maxBytes
 		return WorkspaceDiff{}, ErrRunnerDisconnected
 	}
 	return DiffWorkspace(ctx, runner, s.WorkingDir, base, tree, maxBytes)
+}
+
+// WorkspaceMergeBase returns the merge base of HEAD and the first usable
+// upstream. See LiveWorkspace.
+func (s *Session) WorkspaceMergeBase(ctx context.Context, upstreams []string) (string, error) {
+	runner := s.BareRunner()
+	if runner == nil {
+		return "", ErrRunnerDisconnected
+	}
+	return WorkspaceMergeBase(ctx, runner, s.WorkingDir, upstreams)
 }
 
 // ReadWorkspaceFile reads one entry of a snapshot tree. See LiveWorkspace.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,9 +41,12 @@ var liveReadTimeout = 20 * time.Second
 // sessionWork is where a session's work is when a read starts: the commits in
 // the host clone, and the live workspace when the session has a VM.
 type sessionWork struct {
-	clonePath  string
+	clonePath string
+	// base is the commit the session started from.
 	base       string
 	checkpoint string
+	// baseBranch is the branch the chat merges from.
+	baseBranch string
 	// live reads the VM's workspace. Nil when the read uses the checkpoint;
 	// liveMissing then says why.
 	live        sandbox.LiveWorkspace
@@ -59,6 +63,7 @@ func (s *Service) sessionWork(ctx context.Context, sess *session.Session, wantLi
 		if run.started {
 			w.clonePath, w.base, w.checkpoint = run.clonePath, run.baseCommit, run.checkpoint
 		}
+		w.baseBranch = run.spec.baseBranch
 		run.mu.Unlock()
 	}
 	sb, missing := s.liveSandbox(sess)
@@ -81,6 +86,9 @@ func (s *Service) sessionWork(ctx context.Context, sess *session.Session, wantLi
 		}
 		w.clonePath, w.base, w.checkpoint = info.ClonePath, info.BaseCommit, info.CheckpointCommit
 		w.live = nil
+	}
+	if w.baseBranch == "" {
+		w.baseBranch = sess.BaseBranch
 	}
 	if w.base == "" {
 		return sessionWork{}, connect.Errorf(connect.CodeFailedPrecondition,
@@ -145,17 +153,78 @@ func cutDiff(diff string, limit int) (string, bool) {
 	return diff[:cut], true
 }
 
+// A chat's diff is the "files changed" view of a pull request: it starts at
+// the merge base of the work and the base branch, not at the commit the
+// session started from. When the agent merges new commits of the base branch
+// into its work, the diff then shows only the work's own changes, and not
+// everything that the merge brought in.
+//
+// The base branch is the one that the chat's git endpoint serves as origin:
+// the namespace ref in the host clone. The checkpoint diff finds the merge
+// base in the host clone. The live diff finds it in the guest, with the
+// commit of that namespace ref when the guest has it, so that both sources
+// measure from the same commit, and else with the guest's own
+// refs/remotes/origin/<base>. A merge base that cannot be found, for
+// example because the clone is shallow, gives the commit the session started
+// from, as does a session without the ref.
+//
+// upstreamTip returns the commit of the base branch that the chat's git
+// endpoint serves, or "" when the clone has no such ref.
+func upstreamTip(ctx context.Context, w sessionWork) string {
+	if w.baseBranch == "" {
+		return ""
+	}
+	tip, err := gitscm.ResolveRef(ctx, w.clonePath, chatGitRefPrefix+w.baseBranch)
+	if err != nil {
+		return ""
+	}
+	return tip
+}
+
+// checkpointDiffBase returns the commit that the checkpoint diff starts at.
+// See upstreamTip.
+func checkpointDiffBase(ctx context.Context, w sessionWork, tip string) string {
+	if tip == "" {
+		return w.base
+	}
+	mb, err := mergeBase(ctx, w.clonePath, w.checkpoint, tip)
+	if err != nil {
+		slog.Debug("could not find the merge base of a chat's work and its base branch", "error", err)
+	}
+	if mb == "" {
+		return w.base
+	}
+	return mb
+}
+
+// mergeBase returns the merge base of two commits in repoDir, or "" when
+// they have none that the repository holds.
+func mergeBase(ctx context.Context, repoDir, a, b string) (string, error) {
+	out, err := gitscm.Run(ctx, gitscm.Cmd{Dir: repoDir, Sub: "merge-base", Operands: []string{a, b}})
+	if err != nil {
+		// merge-base exits 1 when the commits have no common ancestor.
+		var ee interface{ ExitCode() int }
+		if errors.As(err, &ee) && ee.ExitCode() == 1 {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // sessionDiff reads the session's diff from the source asked for. A live read
-// that fails falls back to the checkpoint and says why.
+// that fails falls back to the checkpoint and says why. The response's
+// BaseCommit is the commit the diff starts at.
 func (s *Service) sessionDiff(ctx context.Context, sess *session.Session, source v1.SessionContentSource, limit int) (*v1.GetSessionDiffResponse, error) {
 	w, err := s.sessionWork(ctx, sess, wantsLive(source))
 	if err != nil {
 		return nil, err
 	}
-	resp := &v1.GetSessionDiffResponse{BaseCommit: w.base, CheckpointCommit: w.checkpoint}
+	tip := upstreamTip(ctx, w)
+	resp := &v1.GetSessionDiffResponse{CheckpointCommit: w.checkpoint}
 	if wantsLive(source) {
 		if w.live != nil {
-			err := s.liveDiff(ctx, w, limit, resp)
+			err := s.liveDiff(ctx, w, tip, limit, resp)
 			if err == nil {
 				return resp, nil
 			}
@@ -164,8 +233,10 @@ func (s *Service) sessionDiff(ctx context.Context, sess *session.Session, source
 		resp.FallbackReason = w.liveMissing
 	}
 
+	from := checkpointDiffBase(ctx, w, tip)
+	resp.BaseCommit = from
 	// One byte more than the limit shows where the cut falls in a rune.
-	diff, truncated, paths, err := gitscm.DiffCommitsLimited(ctx, w.clonePath, w.base, w.checkpoint, limit+1)
+	diff, truncated, paths, err := gitscm.DiffCommitsLimited(ctx, w.clonePath, from, w.checkpoint, limit+1)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("diff the session's work: %w", err).Error())
 	}
@@ -182,19 +253,36 @@ func (s *Service) sessionDiff(ctx context.Context, sess *session.Session, source
 	return resp, nil
 }
 
-// liveDiff fills resp from the session's live workspace.
-func (s *Service) liveDiff(ctx context.Context, w sessionWork, limit int, resp *v1.GetSessionDiffResponse) error {
+// liveDiff fills resp from the session's live workspace. tip is the commit of
+// the base branch in the host clone, or "".
+func (s *Service) liveDiff(ctx context.Context, w sessionWork, tip string, limit int, resp *v1.GetSessionDiffResponse) error {
 	ctx, cancel := context.WithTimeout(ctx, liveReadTimeout)
 	defer cancel()
 	tree, err := w.live.SnapshotWorkspace(ctx)
 	if err != nil {
 		return err
 	}
-	d, err := w.live.DiffWorkspace(ctx, w.base, tree, limit+1)
+	from := w.base
+	if w.baseBranch != "" {
+		var upstreams []string
+		if tip != "" {
+			upstreams = append(upstreams, tip)
+		}
+		upstreams = append(upstreams, "refs/remotes/origin/"+w.baseBranch)
+		mb, err := w.live.WorkspaceMergeBase(ctx, upstreams)
+		if err != nil {
+			return err
+		}
+		if mb != "" {
+			from = mb
+		}
+	}
+	d, err := w.live.DiffWorkspace(ctx, from, tree, limit+1)
 	if err != nil {
 		return err
 	}
 	diff, cut := cutDiff(d.Diff, limit)
+	resp.BaseCommit = from
 	resp.Source = v1.SessionContentSource_SESSION_CONTENT_SOURCE_LIVE
 	resp.Revision = tree
 	resp.Diff = diff
@@ -203,9 +291,9 @@ func (s *Service) liveDiff(ctx context.Context, w sessionWork, limit int, resp *
 	return nil
 }
 
-// GetSessionDiff returns the session's changes from its base commit, by
-// default to its newest checkpoint commit in the host clone, which needs no
-// VM. A request for the live workspace reads the VM, and falls back to the
+// GetSessionDiff returns the session's changes from the merge base of its
+// work and its base branch (see upstreamTip), by default to its newest
+// checkpoint commit in the host clone, which needs no VM. A request for the live workspace reads the VM, and falls back to the
 // checkpoint when the session has no VM or the VM does not answer.
 func (s *Service) GetSessionDiff(ctx context.Context, req *v1.GetSessionDiffRequest) (*v1.GetSessionDiffResponse, error) {
 	const procedure = kvarnv1connect.OrchestratorServiceGetSessionDiffProcedure
