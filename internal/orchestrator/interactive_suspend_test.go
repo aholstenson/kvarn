@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,8 @@ type snapProvider struct {
 
 	suspends, resumes int
 	destroyed         []string
+	// resumeGit is the git handler each resume gave the VM's network.
+	resumeGit []http.Handler
 }
 
 type snapManifest struct {
@@ -97,9 +100,10 @@ func (p *snapProvider) Suspend(_ context.Context, id, dir string) error {
 	return nil
 }
 
-func (p *snapProvider) Resume(_ context.Context, dir string, _ vm.ResumeOpts) (*vm.VM, *vm.RunnerConn, error) {
+func (p *snapProvider) Resume(_ context.Context, dir string, opts vm.ResumeOpts) (*vm.VM, *vm.RunnerConn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.resumeGit = append(p.resumeGit, opts.Network.GitHandler)
 	if p.failResume {
 		return nil, nil, errors.New("test provider cannot resume")
 	}
@@ -114,6 +118,12 @@ func (p *snapProvider) Resume(_ context.Context, dir string, _ vm.ResumeOpts) (*
 	_ = os.RemoveAll(dir)
 	p.resumes++
 	return &vm.VM{ID: m.ID}, &vm.RunnerConn{}, nil
+}
+
+func (p *snapProvider) resumeGitHandlers() []http.Handler {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]http.Handler(nil), p.resumeGit...)
 }
 
 func (p *snapProvider) counts() (int, int) {
@@ -214,6 +224,8 @@ type restoringAgent struct {
 
 	mu       sync.Mutex
 	restored []string
+	// restoredGit is the git context of each restored conversation.
+	restoredGit []*agent.ChatGit
 }
 
 func (a *restoringAgent) StartInteractive(ctx context.Context, actx *agent.Context, opts agent.InteractiveOptions) (agent.InteractiveConversation, error) {
@@ -224,6 +236,7 @@ func (a *restoringAgent) StartInteractive(ctx context.Context, actx *agent.Conte
 func (a *restoringAgent) RestoreInteractive(_ context.Context, actx *agent.Context, state []byte, _ agent.InteractiveOptions) (agent.InteractiveConversation, error) {
 	a.mu.Lock()
 	a.restored = append(a.restored, string(state))
+	a.restoredGit = append(a.restoredGit, actx.ChatGit)
 	a.mu.Unlock()
 	var st struct {
 		Turns int `json:"turns"`
@@ -232,6 +245,12 @@ func (a *restoringAgent) RestoreInteractive(_ context.Context, actx *agent.Conte
 		return nil, err
 	}
 	return &stubbornConversation{chatConversation: &chatConversation{a: a.chatAgent, actx: actx, turns: st.Turns}, a: a}, nil
+}
+
+func (a *restoringAgent) restoredGitContexts() []*agent.ChatGit {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]*agent.ChatGit(nil), a.restoredGit...)
 }
 
 func (a *restoringAgent) restores() []string {
@@ -290,6 +309,8 @@ type suspendEnv struct {
 	// failBoots makes the sandbox factory fail, as a VM that cannot boot.
 	failBoots atomic.Bool
 	boots     atomic.Int32
+	// bootGit is the git handler each boot gave its VM.
+	bootGit []http.Handler
 
 	mu         sync.Mutex
 	sandboxes  []*snapSandbox
@@ -482,6 +503,9 @@ func (e *suspendEnv) boot(policy orchestrator.InteractivePolicy, sched *schedule
 	var n atomic.Int32
 	factory := func(_ context.Context, opts sandbox.Opts) (orchestrator.Sandbox, error) {
 		e.boots.Add(1)
+		e.mu.Lock()
+		e.bootGit = append(e.bootGit, opts.GitHandler)
+		e.mu.Unlock()
 		if e.failBoots.Load() {
 			return nil, errors.New("the VM does not boot in this spec")
 		}
@@ -803,6 +827,62 @@ var _ = Describe("Suspending and resuming interactive sessions", func() {
 		Expect(events[len(events)-1].Method).To(Equal(session.LifecycleMemorySnapshot))
 		Expect(env.agent.restores()).To(Equal([]string{`{"turns":1}`}))
 		Expect(checkpointFiles(id)).To(ContainElements("turn1.txt", "turn2.txt"))
+	})
+
+	Describe("the chat's git endpoint", func() {
+		bootGit := func() []http.Handler {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			return append([]http.Handler(nil), env.bootGit...)
+		}
+
+		It("goes to the VM again when it resumes from a snapshot", func() {
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startIdle(svc)
+			suspendNow(svc, id)
+			send(svc, id, "add a farewell")
+			Eventually(turnsEnded(id), "20s").Should(Equal(2))
+
+			Expect(bootGit()).To(HaveLen(1))
+			Expect(bootGit()[0]).NotTo(BeNil())
+			Expect(env.provider.resumeGitHandlers()).To(HaveLen(1))
+			Expect(env.provider.resumeGitHandlers()[0]).To(BeIdenticalTo(bootGit()[0]), "the run keeps one endpoint for its life")
+		})
+
+		It("goes to the new VM of a cold resume", func() {
+			env.provider.unsupported = true
+			svc := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startIdle(svc)
+			suspendNow(svc, id)
+			send(svc, id, "add a farewell")
+			Eventually(turnsEnded(id), "20s").Should(Equal(2))
+
+			handlers := bootGit()
+			Expect(handlers).To(HaveLen(2))
+			Expect(handlers[0]).NotTo(BeNil())
+			Expect(handlers[1]).To(BeIdenticalTo(handlers[0]))
+		})
+
+		It("is made again by a new process, and the restored agent learns its branches", func() {
+			first := env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := startIdle(first)
+			suspendNow(first, id)
+			stop(first)
+
+			second := env.boot(orchestrator.InteractivePolicy{}, nil)
+			send(second, id, "add a farewell")
+			Eventually(turnsEnded(id), "20s").Should(Equal(2))
+
+			resumed := env.provider.resumeGitHandlers()
+			Expect(resumed).To(HaveLen(1))
+			Expect(resumed[0]).NotTo(BeNil())
+			Expect(resumed[0]).NotTo(BeIdenticalTo(bootGit()[0]))
+			restored := env.agent.restoredGitContexts()
+			Expect(restored).To(HaveLen(1))
+			Expect(restored[0]).NotTo(BeNil())
+			Expect(restored[0].BaseBranch).To(Equal("main"))
+			Expect(restored[0].RecentCommits).NotTo(BeEmpty())
+		})
 	})
 
 	It("boots from the checkpoint in a new process when no snapshot is left", func() {

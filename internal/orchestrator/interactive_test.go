@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,8 @@ type chatAgent struct {
 	running atomic.Bool
 	// summaries counts the calls to Summarize.
 	summaries atomic.Int32
+	// batchCtx is the context of the newest one-shot run.
+	batchCtx *agent.Context
 }
 
 // spendModel is the model a chatAgent's spend is recorded against. Its price
@@ -82,7 +85,16 @@ type noopLLMCounter struct{}
 func (noopLLMCounter) Add(int) {}
 
 func (a *chatAgent) Start(_ context.Context, actx *agent.Context) (agent.Conversation, error) {
+	a.mu.Lock()
+	a.batchCtx = actx
+	a.mu.Unlock()
 	return &scriptedConversation{a: &scriptedAgent{title: "batch"}, agentCtx: actx}, nil
+}
+
+func (a *chatAgent) batchContext() *agent.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.batchCtx
 }
 
 func (a *chatAgent) StartInteractive(_ context.Context, actx *agent.Context, _ agent.InteractiveOptions) (agent.InteractiveConversation, error) {
@@ -259,6 +271,10 @@ var _ = Describe("Interactive sessions", func() {
 		previewVMs       bool
 		bootOpts         []sandbox.Opts
 		previewSandboxes []*previewChatSandbox
+		// serveGit makes the factory serve each VM's git endpoint on the
+		// host, where the commands of a test guest can reach it.
+		serveGit   bool
+		gitServers []*httptest.Server
 	)
 
 	BeforeEach(func() {
@@ -272,6 +288,15 @@ var _ = Describe("Interactive sessions", func() {
 		previewVMs = false
 		bootOpts = nil
 		previewSandboxes = nil
+		serveGit = false
+		gitServers = nil
+		DeferCleanup(func() {
+			sandboxMu.Lock()
+			defer sandboxMu.Unlock()
+			for _, srv := range gitServers {
+				srv.Close()
+			}
+		})
 
 		var err error
 		tmpDir, err = os.MkdirTemp("", "interactive-test-*")
@@ -315,6 +340,11 @@ var _ = Describe("Interactive sessions", func() {
 			sandboxMu.Lock()
 			sandboxes = append(sandboxes, sb)
 			bootOpts = append(bootOpts, opts)
+			if serveGit && opts.GitHandler != nil {
+				srv := httptest.NewServer(opts.GitHandler)
+				gitServers = append(gitServers, srv)
+				sb.gitURL = srv.URL + "/repo.git"
+			}
 			sandboxMu.Unlock()
 			if previewVMs {
 				psb := &previewChatSandbox{closeTrackingSandbox: sb, procs: &recordingProcesses{closed: &sb.closed}}
@@ -1071,6 +1101,77 @@ preview:
 			Expect(stateOf(sess.ID)()).To(Equal(session.StateCancelled))
 			Expect(clone).NotTo(BeAnExistingFile())
 			Expect(snap).NotTo(BeAnExistingFile())
+		})
+	})
+
+	Describe("git", func() {
+		// pushTo commits a file on branch in the seed repository and pushes
+		// it to the forge. It returns the new tip.
+		pushTo := func(branch, file string) string {
+			GinkgoHelper()
+			seed := filepath.Join(tmpDir, "seed")
+			gitIn(seed, "checkout", "-q", "-B", branch, "origin/main")
+			Expect(os.WriteFile(filepath.Join(seed, file), []byte(file+"\n"), 0o644)).To(Succeed())
+			gitIn(seed, "add", file)
+			gitIn(seed, "commit", "-q", "-m", "chore: Add "+file)
+			gitIn(seed, "push", "-q", "origin", branch)
+			return gitIn(seed, "rev-parse", "HEAD")
+		}
+
+		It("points the guest's origin at the chat's git endpoint and tells the agent about it", func() {
+			serveGit = true
+			DeferCleanup(orchestrator.SetChatGitRefreshIntervalForTest(0))
+			var mu sync.Mutex
+			var chatGit *agent.ChatGit
+			chat.inTurn = func(_ context.Context, actx *agent.Context) {
+				mu.Lock()
+				defer mu.Unlock()
+				chatGit = actx.ChatGit
+			}
+			boot()
+			otherTip := pushTo("other", "other.txt")
+
+			id := startIdle()
+			Expect(bootOpts).To(HaveLen(1))
+			Expect(bootOpts[0].GitHandler).NotTo(BeNil())
+			ws := liveSandbox().workingDir
+			Expect(gitIn(ws, "rev-parse", "refs/remotes/origin/main")).To(Equal(baseTip),
+				"the guest has origin/main from the first turn")
+			Expect(gitIn(ws, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")).
+				NotTo(ContainSubstring("other"), "a branch that is not allowed is not served")
+			info, err := sessionMgr.GetSuspendInfo(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gitIn(info.ClonePath, "for-each-ref", "--format=%(objectname)", "refs/namespaces/")).
+				NotTo(ContainSubstring(otherTip))
+
+			mu.Lock()
+			Expect(chatGit).NotTo(BeNil())
+			Expect(chatGit.BaseBranch).To(Equal("main"))
+			Expect(chatGit.HeadBranch).To(BeEmpty())
+			Expect(chatGit.RecentCommits).To(Equal([]string{"initial"}))
+			mu.Unlock()
+
+			// A commit on the base branch reaches the guest with its next fetch.
+			newTip := pushTo("main", "later.txt")
+			chat.onTurn = func(workDir string, _ agent.UserMessage) {
+				// The assertion below reports a failed fetch.
+				_ = exec.Command("git", "-C", workDir, "fetch", "-q", "origin").Run()
+			}
+			send(id, "merge the base branch", "")
+			Eventually(turnsEnded(id), "20s").Should(Equal(2))
+			Expect(gitIn(ws, "rev-parse", "refs/remotes/origin/main")).To(Equal(newTip))
+		})
+
+		It("gives a one-shot job no git endpoint and no git context", func() {
+			boot()
+			resp, err := svc.StartJob(ctx, &v1.StartJobRequest{Project: "test-project", Prompt: "batch work"})
+			Expect(err).NotTo(HaveOccurred())
+			settlesAs(resp.SessionId, session.StateCompleted)
+
+			Expect(bootOpts).To(HaveLen(1))
+			Expect(bootOpts[0].GitHandler).To(BeNil())
+			Expect(chat.batchContext()).NotTo(BeNil())
+			Expect(chat.batchContext().ChatGit).To(BeNil())
 		})
 	})
 
