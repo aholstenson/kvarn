@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -100,5 +101,31 @@ var _ = Describe("the network of a resumed VM", func() {
 		Expect(network.HostAliases).To(HaveKeyWithValue("dev.example.local", "127.0.0.1"))
 		Expect(network.OnEgressDenied).NotTo(BeNil())
 		Expect(opts.CreateOpts.Network.AllowedHosts).To(Equal([]egressproxy.Rule{caller}), "the caller's slice is not changed")
+	})
+})
+
+var _ = Describe("the git endpoint of a VM", func() {
+	It("puts the handler on the git port at boot and on resume", func() {
+		handler := http.NotFoundHandler()
+		opts := Opts{GitHandler: handler}
+
+		network := buildNetwork(opts, nil, augmentations{})
+		Expect(network.GitHandler).NotTo(BeNil())
+		Expect(network.GitPort).To(Equal(GitRemotePort))
+
+		resumed, err := ResumeNetwork(context.Background(), opts)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resumed.GitHandler).NotTo(BeNil())
+		Expect(resumed.GitPort).To(Equal(GitRemotePort))
+	})
+
+	It("gives a VM without a handler no git port", func() {
+		network := buildNetwork(Opts{}, nil, augmentations{})
+		Expect(network.GitHandler).To(BeNil())
+		Expect(network.GitPort).To(BeZero())
+	})
+
+	It("names the git port on the gateway in the remote URL", func() {
+		Expect(GitRemoteURL()).To(Equal("http://10.0.2.1:4418/repo.git"))
 	})
 })

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -213,6 +214,12 @@ type Opts struct {
 	// over the network before it can download anything. Nil leaves every flake
 	// reference as the config resolved it.
 	NixpkgsRev NixpkgsRevFunc
+
+	// GitHandler serves the session's repository to git in the guest, on the
+	// gateway at GitRemotePort (see GitRemoteURL). Nil gives the VM no git
+	// endpoint. A resume must pass it again, because the handler lives in
+	// the host process and no snapshot holds it.
+	GitHandler http.Handler
 
 	// Timing receives how long each boot phase takes. Nil measures nothing.
 	Timing *boottime.Timeline
@@ -809,6 +816,10 @@ func buildNetwork(opts Opts, deps []project.ResolvedDep, aug augmentations) vm.N
 	// resolution paths in the guest agree on the names they both cover. Only
 	// the exact ones can also become /etc/hosts lines.
 	network.HostAliases = opts.hostAliases()
+	if opts.GitHandler != nil {
+		network.GitHandler = opts.GitHandler
+		network.GitPort = GitRemotePort
+	}
 	return network
 }
 

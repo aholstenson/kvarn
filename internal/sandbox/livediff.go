@@ -67,21 +67,27 @@ type TreeFile struct {
 // checkpoint instead.
 const liveReadTimeout = 60
 
-// liveSnapshotScript stages the whole workspace into a copy of the index and
-// writes the result as a tree. The copy keeps the stat data of the real
-// index, so git reads only the files that changed since the agent's last
-// git command. The real index is only read; the copy is removed on exit.
+// stageCopyScript stages the whole workspace into a copy of the index and
+// leaves GIT_INDEX_FILE pointing at the copy, so the commands that follow it
+// in the same script read the staged state. The copy keeps the stat data of
+// the real index, so git reads only the files that changed since the agent's
+// last git command. The real index is only read; the copy is removed on exit,
+// so a script that uses this must not set its own EXIT trap.
 //
 // The index is copied, not shared, because `git add` on the real index would
-// show up in the agent's own `git status` and `git diff --cached`.
-const liveSnapshotScript = `set -e
-index=$(git rev-parse --git-path index)
+// show up in the agent's own `git status` and `git diff --cached`. The copy
+// is in the temp directory and not in the worktree, so it never becomes part
+// of what it stages.
+const stageCopyScript = `index=$(git rev-parse --git-path index)
 tmp=$(mktemp "${TMPDIR:-/tmp}/kvarn-live-index.XXXXXX")
 trap 'rm -f "$tmp" "$tmp.lock"' EXIT
 if [ -f "$index" ]; then cp "$index" "$tmp"; else rm -f "$tmp"; fi
 export GIT_INDEX_FILE="$tmp"
-git add -A
-git write-tree`
+git add -A`
+
+// liveSnapshotScript stages the whole workspace into a copy of the index and
+// writes the result as a tree. See stageCopyScript.
+const liveSnapshotScript = "set -e\n" + stageCopyScript + "\ngit write-tree"
 
 // SnapshotWorkspace records the workspace in workspaceDir as a git tree and
 // returns its hash. See LiveWorkspace.

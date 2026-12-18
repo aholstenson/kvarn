@@ -61,6 +61,18 @@ func (g *gitRunnerProxy) StreamFromGuest(_ context.Context, srcPath string, dest
 	return err
 }
 
+func (g *gitRunnerProxy) StreamToGuest(_ context.Context, destPath string, src io.Reader, _ int64) error {
+	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, src); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // git runs a git command in dir and fails the spec if it does not succeed.
 func git(dir string, args ...string) {
 	GinkgoHelper()
