@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	scmgit "github.com/aholstenson/kvarn/internal/scm/git"
 )
@@ -46,6 +47,11 @@ const DefaultMaxRequestBytes = 32 << 20
 // repository and fetches from it one time at a time, so two are sufficient,
 // and the limit keeps a guest from starting many pack processes on the host.
 const DefaultMaxConcurrent = 2
+
+// bodyReadTimeout is how long a guest has to send the body of one fetch
+// request. A request body is at most MaxRequestBytes and crosses a local link,
+// so an honest client needs far less.
+const bodyReadTimeout = 60 * time.Second
 
 // Options configures a handler.
 type Options struct {
@@ -229,6 +235,13 @@ func (h *handler) uploadPack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.release()
+
+	// The body streams to git while this request holds one of the few
+	// slots, so a guest that sends its body slowly would keep that slot for
+	// as long as it likes. A deadline on the read gives the slot back. The
+	// error is ignored: a connection without deadlines keeps the context as
+	// its only limit.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
 
 	body, err := h.openBody(w, r)
 	if err != nil {

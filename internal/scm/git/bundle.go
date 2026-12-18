@@ -194,8 +194,10 @@ func fsckBundle(ctx context.Context, repoDir, path string, o bundleOptions) erro
 			"GIT_OBJECT_DIRECTORY="+quarantine,
 			"GIT_ALTERNATE_OBJECT_DIRECTORIES="+objects,
 		),
-		Sub:   "index-pack",
-		Flags: []string{"--stdin", "--fix-thin", "--strict"},
+		Sub: "index-pack",
+		// One thread: GIT_ALLOC_LIMIT caps each allocation, so every extra
+		// thread could hold one more object of up to that size at once.
+		Flags: []string{"--stdin", "--fix-thin", "--strict", "--threads=1"},
 		Input: f,
 	}); err != nil {
 		return fmt.Errorf("check bundle objects: %w", err)
