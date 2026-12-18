@@ -451,7 +451,7 @@ type changedEntry struct {
 // diff.
 //
 // The content of each entry comes from the blob that the diff names, never
-// from the worktree path: see stageBlobs.
+// from the worktree path: see stagedBlobs.
 func ExtractChanges(ctx context.Context, runner RunnerProxy, workspaceDir string, destDir string, baseRef string) error {
 	// Stage all changes so we can diff against the base commit.
 	resp, err := runner.Exec(ctx, &v1.ExecRequest{
