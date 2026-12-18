@@ -220,11 +220,12 @@ func (p *Provider) Resume(_ context.Context, dir string, opts vm.ResumeOpts) (_ 
 		}
 	}
 
-	// The guest was told the cache ports at boot, so they come from the
-	// snapshot. A handler that is not passed again stays unbound.
+	// The guest was told the cache and git ports at boot, so they come from
+	// the snapshot. A handler that is not passed again stays unbound.
 	netCfg := opts.Network
 	netCfg.ImageCachePort = m.Spec.ImageCachePort
 	netCfg.NixCachePort = m.Spec.NixCachePort
+	netCfg.GitPort = m.Spec.GitPort
 	hostNet, err = startHostNetwork(ca, netCfg)
 	if err != nil {
 		return nil, nil, err

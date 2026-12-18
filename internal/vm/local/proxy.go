@@ -65,6 +65,17 @@ func startProxy(ctx context.Context, n *link.Network, ca *egressproxy.CA, cfg vm
 		}
 		reserved[cfg.NixCachePort] = "the Nix binary cache"
 	}
+	if cfg.GitHandler != nil && cfg.GitPort != 0 {
+		// The operator chooses the cache ports, so they can land on the git
+		// port. The guest's remote names the git port, so the caches must move.
+		if owner, taken := reserved[cfg.GitPort]; taken {
+			return fmt.Errorf("the git endpoint port %d is already used by %s; move that cache to another port", cfg.GitPort, owner)
+		}
+		if err := startGatewayHTTP(ctx, n, "git endpoint", cfg.GitHandler, cfg.GitPort); err != nil {
+			return fmt.Errorf("start git endpoint: %w", err)
+		}
+		reserved[cfg.GitPort] = "the git endpoint"
+	}
 
 	// One listener per port the project opened beyond HTTP. Binding them here,
 	// rather than on demand, is what makes a connection to an unopened port
@@ -90,9 +101,10 @@ func startProxy(ctx context.Context, n *link.Network, ca *egressproxy.CA, cfg vm
 
 // startGatewayHTTP binds a shared HTTP handler to the per-VM gateway IP at
 // port so a client inside the VM can reach it at a fixed address: podman via
-// its mirror config, Nix via its substituter list. Each VM gets its own
-// listener (one per gvisor netstack), but all listeners route to the same
-// handler and on-disk store.
+// its mirror config, Nix via its substituter list, git via its remote URL.
+// Each VM gets its own listener (one per gvisor netstack). The caches route
+// every listener to the same handler and on-disk store; the git endpoint has
+// a handler per VM.
 func startGatewayHTTP(ctx context.Context, n *link.Network, name string, handler http.Handler, port uint16) error {
 	ln, err := n.Listen(port)
 	if err != nil {

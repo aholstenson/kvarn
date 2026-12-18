@@ -257,11 +257,12 @@ func (p *Provider) Resume(ctx context.Context, dir string, opts vm.ResumeOpts) (
 		}
 	}
 
-	// The guest was told the cache ports at boot, so they come from the
-	// snapshot. A handler that is not passed again stays unbound.
+	// The guest was told the cache and git ports at boot, so they come from
+	// the snapshot. A handler that is not passed again stays unbound.
 	netCfg := opts.Network
 	netCfg.ImageCachePort = m.Spec.ImageCachePort
 	netCfg.NixCachePort = m.Spec.NixCachePort
+	netCfg.GitPort = m.Spec.GitPort
 	if inst.net, err = startQEMUNetwork(inst.ca, netCfg); err != nil {
 		return nil, nil, err
 	}

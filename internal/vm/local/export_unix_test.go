@@ -45,3 +45,7 @@ var (
 	ListenVsockPort = listenVsockPort
 	RandomVsockID   = randomVsockID
 )
+
+// StartProxy is exported for unit tests. It binds the egress proxy and the
+// gateway services of cfg on n.
+var StartProxy = startProxy

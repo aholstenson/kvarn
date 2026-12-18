@@ -202,6 +202,9 @@ func (p *Provider) Create(ctx context.Context, opts vm.CreateOpts) (*vm.VM, *vm.
 	if opts.Network.NixCacheHandler != nil && opts.Network.NixCachePort != 0 {
 		spec.NixCachePort = opts.Network.NixCachePort
 	}
+	if opts.Network.GitHandler != nil && opts.Network.GitPort != 0 {
+		spec.GitPort = opts.Network.GitPort
+	}
 
 	mac, err := vz.NewRandomLocallyAdministeredMACAddress()
 	if err != nil {

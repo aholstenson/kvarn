@@ -77,8 +77,9 @@ type ResumeOpts struct {
 	OnConsoleOutput func(output string)
 
 	// Network configures the host side of the VM network again. The
-	// allowlist, host aliases, secret injector and cache handlers come from
-	// here. The cache ports do not: the guest was configured with the ports
-	// it booted with, so the provider binds the handlers on the saved ports.
+	// allowlist, host aliases, secret injector, cache handlers and git
+	// handler come from here. The ports do not: the guest was configured
+	// with the ports it booted with, so the provider binds the handlers on
+	// the saved ports.
 	Network NetworkConfig
 }

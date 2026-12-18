@@ -149,6 +149,16 @@ type NetworkConfig struct {
 	// keys. The image already trusts cache.nixos.org; an operator who adds
 	// another upstream lists its key here or the guest rejects what it serves.
 	NixCacheTrustedPublicKeys []string
+
+	// GitHandler, when non-nil, is bound on the per-VM gateway IP at GitPort
+	// so git in the guest can fetch from the host. Unlike the caches it is
+	// not shared: each VM gets the handler of its own session, because it
+	// serves that session's repository and nothing else.
+	GitHandler http.Handler
+
+	// GitPort is the TCP port for GitHandler on the gateway IP. Ignored when
+	// GitHandler is nil.
+	GitPort uint16
 }
 
 type Provider interface {

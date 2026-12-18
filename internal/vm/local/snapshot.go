@@ -89,6 +89,11 @@ type machineSpec struct {
 	ImageCachePort uint16 `json:"image_cache_port,omitempty"`
 	NixCachePort   uint16 `json:"nix_cache_port,omitempty"`
 
+	// GitPort is the port of the git endpoint. The guest's git remote names
+	// it, so a restore serves the endpoint on the same port. Zero when the VM
+	// booted without one.
+	GitPort uint16 `json:"git_port,omitempty"`
+
 	// QEMU holds what only a QEMU VM needs for a restore. It is nil for a
 	// Virtualization.framework VM.
 	QEMU *qemuSpec `json:"qemu,omitempty"`
