@@ -267,6 +267,23 @@ var _ = Describe("Chats that commit with git", func() {
 			Expect(gitIn(ws, "rev-parse", "HEAD")).To(Equal(head))
 		})
 
+		It("reports nothing new when the agent's commits cancel out", func() {
+			onTurn(func(dir string, _ agent.UserMessage) {
+				agentCommit(dir, "a.txt", "a\n", "Add a")
+				gitIn(dir, "-c", "user.name="+agentName, "-c", "user.email="+agentEmail, "-c", "commit.gpgsign=false",
+					"revert", "--no-edit", "HEAD")
+			}, nil)
+			svc := h.env.boot(orchestrator.InteractivePolicy{}, nil)
+			id := h.startIdle(svc)
+			Expect(gitIn(workspace(0), "rev-list", "--count", "HEAD", "^"+base())).To(Equal("2"))
+
+			res := h.finalResult(id, h.submitFor(svc, id))
+			Expect(res.Outcome).To(Equal(session.SubmitNothingNew), res.Message)
+			Expect(res.Message).To(Equal("Nothing new to submit"))
+			Expect(pushedBranches()).To(BeZero())
+			h.settlesAs(id, session.StateAwaitingInput)
+		})
+
 		It("commits the changes the agent left on top of its commits", func() {
 			onTurn(func(dir string, _ agent.UserMessage) {
 				agentCommit(dir, "a.txt", "a\n", "Add a")

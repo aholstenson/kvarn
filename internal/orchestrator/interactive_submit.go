@@ -433,12 +433,22 @@ func (r *interactiveRun) deliver(submitID string, opts submitOptions, sb Sandbox
 	if err := work.prepare(r.termCtx, copyDir, &req); err != nil {
 		return err
 	}
-	plan, extras, err := s.prepareDelivery(r.ctx, req)
+	possible, err := deliveryPossible(r.ctx, req)
 	if err != nil {
 		return err
 	}
-	if plan == nil {
+	if !possible {
 		r.endSubmit(submitID, session.SubmitNothingDelivered, "Submit delivered nothing: the mode delivers nowhere, or the project has no forge to deliver to")
+		return nil
+	}
+	plan, extras, err := s.planDelivery(r.ctx, req)
+	if err != nil {
+		return err
+	}
+	// The chat can deliver, but no sink had anything: the agent's commits
+	// since the last submit cancel out, so the files are as they were.
+	if plan == nil {
+		r.endSubmit(submitID, session.SubmitNothingNew, "Nothing new to submit")
 		return nil
 	}
 	if plan.Push != nil {

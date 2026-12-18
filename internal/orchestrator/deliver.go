@@ -112,20 +112,32 @@ var deliverySinkOrder = []coding.Sink{coding.SinkNewPullRequest, coding.SinkFoll
 // error here fails the run at once, the same as any other failure inside it,
 // while a failure to reach the forge is something the delivery can wait out.
 func (s *Service) prepareDelivery(ctx context.Context, req deliveryRequest) (*deliveryPlan, *deliveryExtras, error) {
+	possible, err := deliveryPossible(ctx, req)
+	if err != nil || !possible {
+		return nil, nil, err
+	}
+	return s.planDelivery(ctx, req)
+}
+
+// deliveryPossible reports whether the run can deliver to a sink at all: the
+// mode names a sink, the project has a forge, there is a result to deliver,
+// and the credentials give an API token. When it is false, the run delivers
+// nothing, whatever its work holds.
+func deliveryPossible(ctx context.Context, req deliveryRequest) (bool, error) {
 	if req.mode.DeliversTo(coding.SinkNone) || len(req.mode.Deliver) == 0 {
 		req.log.Info("nothing to deliver: mode delivers to none")
-		return nil, nil, nil
+		return false, nil
 	}
 	if req.forgeImpl == nil {
 		req.log.Info("skipping delivery: no forge configured")
-		return nil, nil, nil
+		return false, nil
 	}
 	// A validation result is worth a comment on its own: a mode whose output is
 	// a verdict on someone else's branch has something to say even when the
 	// agent's last turn said nothing.
 	if req.agentResult == nil && req.valResult == nil {
 		req.log.Info("skipping delivery: no agent result")
-		return nil, nil, nil
+		return false, nil
 	}
 
 	// Every sink needs a forge API token, so resolve once to decide whether
@@ -134,13 +146,19 @@ func (s *Service) prepareDelivery(ctx context.Context, req deliveryRequest) (*de
 	// credential's lifetime from failing.
 	submitCreds, err := scm.Resolve(ctx, req.creds)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve credentials for submission: %w", err)
+		return false, fmt.Errorf("resolve credentials for submission: %w", err)
 	}
 	if submitCreds.APIToken() == "" {
 		req.log.Info("skipping delivery: no token in credentials")
-		return nil, nil, nil
+		return false, nil
 	}
+	return true, nil
+}
 
+// planDelivery is prepareDelivery for a run that deliveryPossible accepted.
+// It returns nil when no sink has anything to deliver, for example when the
+// agent's commits cancel out.
+func (s *Service) planDelivery(ctx context.Context, req deliveryRequest) (*deliveryPlan, *deliveryExtras, error) {
 	plan := &deliveryPlan{SessionID: req.sessionID, Project: req.proj.Name}
 	extras := &deliveryExtras{}
 
