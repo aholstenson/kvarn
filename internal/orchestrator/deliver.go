@@ -215,14 +215,15 @@ func (s *Service) prepareNewPullRequest(ctx context.Context, req deliveryRequest
 	if req.sandbox == nil || req.commitTree == "" {
 		return fmt.Errorf("mode %q delivers commits, but the run has no work to commit", req.mode.Name)
 	}
-	// Check if there are any changes. The agent's own commits count: a run
-	// that only merged its base branch can have no changed files and still
-	// have a merge commit that must reach the forge.
+	// A new pull request needs changed files. The agent's own commits alone
+	// are not enough: commits that cancel out (a commit and its revert) or a
+	// merge that brings nothing new would open a pull request with no
+	// change.
 	changedFiles, err := req.sandbox.ChangedFiles(ctx)
 	if err != nil {
 		return fmt.Errorf("check changed files for submission: %w", err)
 	}
-	if len(changedFiles) == 0 && !req.ownCommits {
+	if len(changedFiles) == 0 {
 		log.Info("no changes to submit")
 		return nil
 	}
@@ -341,14 +342,26 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 		return fmt.Errorf("mode %q delivers commits, but the run has no work to commit", req.mode.Name)
 	}
 	// The VM cloned the PR head, so the changed set is the follow-up delta.
-	// The agent's own commits count as something to submit.
+	// Without changed files, only a merge of the agent's is worth a push: it
+	// brings the branch up to date with its base even when the base adds
+	// nothing that the branch does not already have. Commits that only
+	// cancel out (a commit and its revert) change nothing on the pull
+	// request, so they are not pushed.
 	changedFiles, err := req.sandbox.ChangedFiles(ctx)
 	if err != nil {
 		return fmt.Errorf("check changed files for submission: %w", err)
 	}
-	if len(changedFiles) == 0 && !req.ownCommits {
-		log.Info("no changes to submit")
-		return nil
+	if len(changedFiles) == 0 {
+		merged := false
+		if req.ownCommits {
+			if merged, err = hasOwnMerge(ctx, req); err != nil {
+				return fmt.Errorf("check the commits for submission: %w", err)
+			}
+		}
+		if !merged {
+			log.Info("no changes to submit")
+			return nil
+		}
 	}
 
 	s.sessionMgr.UpdateState(ctx, req.sessionID, session.StateSubmitting, "Submitting changes")
@@ -437,6 +450,33 @@ func (s *Service) prepareFollowup(ctx context.Context, req deliveryRequest, plan
 		},
 	}
 	return nil
+}
+
+// hasOwnMerge reports whether the agent's own commits include a merge on
+// their first-parent line. HEAD of req.cloneDir is the agent's last commit
+// (see readyCommits.prepare), and the commits start after the commit that
+// the forge has. When that commit is not known, it reports true, so that a
+// delivery is not dropped on a guess.
+func hasOwnMerge(ctx context.Context, req deliveryRequest) (bool, error) {
+	from := ""
+	if c, ok := req.sandbox.(*commitChanges); ok {
+		from = c.from
+	} else if req.pr != nil {
+		from = req.pr.headSHA
+	}
+	if from == "" {
+		return true, nil
+	}
+	out, err := gitscm.Run(ctx, gitscm.Cmd{
+		Dir:      req.cloneDir,
+		Sub:      "rev-list",
+		Flags:    []string{"--first-parent", "--merges", "--max-count=1"},
+		Operands: []string{"HEAD", "^" + from},
+	})
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) != "", nil
 }
 
 // prepareResultComment plans the comment that puts the agent's written result
