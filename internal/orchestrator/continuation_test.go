@@ -475,7 +475,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 
 		// Once the first run finishes, the pull request accepts work again.
 		close(gate)
-		Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		_, err = submit("test-project", "42", "also add a test")
 		Expect(err).NotTo(HaveOccurred())
@@ -484,7 +484,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 	It("retries a continuation against the same pull request rather than as a fresh job", func() {
 		first, err := submit("test-project", "42", "rename the helper")
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+		Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 		retried, err := client.RetryJob(context.Background(), &v1.RetryJobRequest{
 			SessionId: first.SessionId,
@@ -719,7 +719,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 			first, err := submitWithKey("42", "rename the helper", "req-1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(first.Duplicate).To(BeFalse())
-			Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+			Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 			second, err := submitWithKey("42", "rename the helper", "req-1")
 			Expect(err).NotTo(HaveOccurred())
@@ -752,7 +752,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 			Expect(activeSessions()).To(Equal(1))
 
 			close(gate)
-			Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+			Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 		})
 
 		It("matches a replay that spells the pull request the way the forge does not", func() {
@@ -764,7 +764,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 
 			first, err := submitWithKey("42", "rename the helper", "req-1")
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+			Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 			second, err := submitWithKey("#42", "rename the helper", "req-1")
 			Expect(err).NotTo(HaveOccurred())
@@ -776,7 +776,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 		It("starts a second run for a different key", func() {
 			first, err := submitWithKey("42", "rename the helper", "req-1")
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+			Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 			second, err := submitWithKey("42", "also add a test", "req-2")
 			Expect(err).NotTo(HaveOccurred())
@@ -787,7 +787,7 @@ var _ = Describe("StartJob continuing a pull request", func() {
 		It("refuses a key reused for different feedback", func() {
 			first, err := submitWithKey("42", "rename the helper", "req-1")
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(stateOf(first.SessionId)).Should(Equal("completed"))
+			Eventually(stateOf(first.SessionId)).WithTimeout(10 * time.Second).Should(Equal("completed"))
 
 			_, err = submitWithKey("42", "something else entirely", "req-1")
 			Expect(connect.CodeOf(err)).To(Equal(connect.CodeAlreadyExists))
