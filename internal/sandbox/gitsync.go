@@ -47,6 +47,45 @@ type WorkspaceSnapshot struct {
 	// It is "" when the worktree equals Head. When Head is "", WIP is a
 	// commit without a parent.
 	WIP string
+	// Operation is the git operation that the agent started and did not
+	// finish, such as a merge that is not committed. While one is in
+	// progress, WIP is not only the agent's own work: for a merge it holds
+	// all the changes that the merge brings in. The zero value is
+	// OperationNone.
+	Operation GitOperation
+	// OperationCommits are the commits that Operation applies: every commit
+	// of MERGE_HEAD (more than one for an octopus merge), CHERRY_PICK_HEAD or
+	// REVERT_HEAD. They are empty for a rebase and for git am.
+	OperationCommits []string
+}
+
+// GitOperation names a git operation that can stop and wait for the user to
+// finish it.
+type GitOperation string
+
+const (
+	// OperationNone is no operation in progress.
+	OperationNone GitOperation = ""
+	// OperationMerge is a merge that is not committed: MERGE_HEAD exists.
+	OperationMerge GitOperation = "merge"
+	// OperationCherryPick is a cherry-pick that stopped: CHERRY_PICK_HEAD
+	// exists.
+	OperationCherryPick GitOperation = "cherry-pick"
+	// OperationRevert is a revert that stopped: REVERT_HEAD exists.
+	OperationRevert GitOperation = "revert"
+	// OperationRebase is a rebase that stopped.
+	OperationRebase GitOperation = "rebase"
+	// OperationAm is a git am that stopped.
+	OperationAm GitOperation = "am"
+)
+
+// knownOperations are the values that the capture script can report.
+var knownOperations = map[GitOperation]bool{
+	OperationMerge:      true,
+	OperationCherryPick: true,
+	OperationRevert:     true,
+	OperationRebase:     true,
+	OperationAm:         true,
 }
 
 // wipMessage is the message of a WIP commit. A WIP commit is never pushed:
@@ -72,7 +111,31 @@ if [ -n "$head" ]; then
 elif [ "$tree" != "$(git hash-object -t tree /dev/null)" ]; then
 	wip=$(git -c commit.gpgsign=false commit-tree -m "$1" "$tree")
 fi
-printf 'kvarn-workspace %s %s\n' "${head:--}" "${wip:--}"`
+printf 'kvarn-workspace %s %s\n' "${head:--}" "${wip:--}"
+` + operationScript
+
+// operationScript reports the git operation in progress, as the line
+// "kvarn-operation <name> [commits...]", or "kvarn-operation -". It only
+// reads: rev-parse resolves the pseudo-refs and --git-path finds the state
+// files of the worktree. A rebase comes first, because a rebase that stops
+// can also leave CHERRY_PICK_HEAD or MERGE_HEAD. rebase-apply is also the
+// directory of git am, which writes the file "applying" in it.
+const operationScript = `op=- commits=
+if [ -d "$(git rev-parse --git-path rebase-merge)" ]; then
+	op=rebase
+elif [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+	if [ -f "$(git rev-parse --git-path rebase-apply/applying)" ]; then op=am; else op=rebase; fi
+elif git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+	op=merge
+	commits=$(cat "$(git rev-parse --git-path MERGE_HEAD)" 2>/dev/null) || commits=$(git rev-parse -q --verify MERGE_HEAD) || commits=
+elif commits=$(git rev-parse -q --verify CHERRY_PICK_HEAD); then
+	op=cherry-pick
+elif commits=$(git rev-parse -q --verify REVERT_HEAD); then
+	op=revert
+fi
+printf 'kvarn-operation %s' "$op"
+for c in $commits; do printf ' %s' "$c"; done
+printf '\n'`
 
 // CaptureWorkspace records the state of the guest repository in dir as a
 // WorkspaceSnapshot. It never changes the agent's index, HEAD, branches or
@@ -84,6 +147,9 @@ printf 'kvarn-workspace %s %s\n' "${head:--}" "${wip:--}"`
 // A detached HEAD is the same as a branch: Head is the commit it points to.
 // In a repository without commits, Head is "" and WIP holds the worktree, or
 // is "" when the worktree is empty too.
+//
+// It also reports a merge, cherry-pick, revert, rebase or git am that is in
+// progress (Operation), without a change to its state.
 //
 // The commands run as the unprivileged user, so the objects they write
 // belong to the same user as the agent's own objects.
@@ -117,6 +183,22 @@ func CaptureWorkspace(ctx context.Context, runner RunnerProxy, dir string) (Work
 		} else {
 			snap.WIP = v
 		}
+	}
+	op, ok := markedLine(resp.Stdout, "kvarn-operation")
+	if !ok || len(op) == 0 {
+		return WorkspaceSnapshot{}, fmt.Errorf("capture the workspace: unexpected output %q", strings.TrimSpace(resp.Stdout))
+	}
+	if op[0] != "-" {
+		snap.Operation = GitOperation(op[0])
+		if !knownOperations[snap.Operation] {
+			return WorkspaceSnapshot{}, fmt.Errorf("capture the workspace: unknown operation %q", op[0])
+		}
+	}
+	for _, v := range op[1:] {
+		if !isObjectID(v) {
+			return WorkspaceSnapshot{}, fmt.Errorf("capture the workspace: %q is not an object id", v)
+		}
+		snap.OperationCommits = append(snap.OperationCommits, v)
 	}
 	return snap, nil
 }

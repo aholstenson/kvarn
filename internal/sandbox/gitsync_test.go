@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -309,6 +310,138 @@ var _ = Describe("Guest git sync", func() {
 			Expect(snap.WIP).NotTo(BeEmpty())
 			Expect(gitOut(empty, "rev-list", "--parents", "-n", "1", snap.WIP)).To(Equal(snap.WIP), "no parent")
 			Expect(gitOut(empty, "show", snap.WIP+":first.txt")).To(Equal("first"))
+		})
+
+		Describe("an operation in progress", func() {
+			// gitMay runs a git command that can stop for a conflict.
+			gitMay := func(dir string, args ...string) {
+				GinkgoHelper()
+				cmd := exec.Command("git", args...)
+				cmd.Dir = dir
+				_, _ = cmd.CombinedOutput()
+			}
+
+			// branchFrom makes a branch from base with one commit that writes
+			// content to path, and returns that commit.
+			branchFrom := func(name, path, content string) string {
+				GinkgoHelper()
+				git(ws, "checkout", "-q", "-b", name, base)
+				writeFile(ws, path, content, 0o644)
+				git(ws, "add", path)
+				git(ws, "commit", "-q", "-m", name)
+				sha := gitOut(ws, "rev-parse", "HEAD")
+				git(ws, "checkout", "-q", "main")
+				return sha
+			}
+
+			// gitState is what a capture must not change.
+			gitState := func() string {
+				GinkgoHelper()
+				return gitOut(ws, "status", "--porcelain=v2", "--branch") + "\n" + gitOut(ws, "rev-parse", "HEAD")
+			}
+
+			It("is not reported for a clean worktree", func() {
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationNone))
+				Expect(snap.OperationCommits).To(BeEmpty())
+			})
+
+			It("reports a resolved merge that is not committed, with the merge result as WIP", func() {
+				other := branchFrom("feature", "plain.txt", "theirs\n")
+				writeFile(ws, "plain.txt", "ours\n", 0o644)
+				git(ws, "commit", "-q", "-am", "ours")
+				head := gitOut(ws, "rev-parse", "HEAD")
+				gitMay(ws, "merge", "feature")
+				writeFile(ws, "plain.txt", "resolved\n", 0o644)
+				git(ws, "add", "plain.txt")
+				before := gitState()
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Head).To(Equal(head))
+				Expect(snap.Operation).To(Equal(sandbox.OperationMerge))
+				Expect(snap.OperationCommits).To(Equal([]string{other}))
+				Expect(snap.WIP).NotTo(BeEmpty())
+				Expect(gitOut(ws, "show", snap.WIP+":plain.txt")).To(Equal("resolved"))
+				Expect(gitState()).To(Equal(before), "the capture does not change the merge")
+				Expect(gitOut(ws, "rev-parse", "MERGE_HEAD")).To(Equal(other))
+			})
+
+			It("reports a clean merge started with --no-commit", func() {
+				other := branchFrom("feature", "other.txt", "other\n")
+				git(ws, "merge", "--no-commit", "--no-ff", "feature")
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationMerge))
+				Expect(snap.OperationCommits).To(Equal([]string{other}))
+				Expect(gitOut(ws, "show", snap.WIP+":other.txt")).To(Equal("other"))
+			})
+
+			It("reports every commit of an octopus merge", func() {
+				one := branchFrom("one", "one.txt", "one\n")
+				two := branchFrom("two", "two.txt", "two\n")
+				git(ws, "merge", "--no-commit", "one", "two")
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationMerge))
+				Expect(snap.OperationCommits).To(Equal([]string{one, two}))
+			})
+
+			It("reports a cherry-pick that stopped", func() {
+				other := branchFrom("feature", "plain.txt", "theirs\n")
+				writeFile(ws, "plain.txt", "ours\n", 0o644)
+				git(ws, "commit", "-q", "-am", "ours")
+				gitMay(ws, "cherry-pick", other)
+				before := gitState()
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationCherryPick))
+				Expect(snap.OperationCommits).To(Equal([]string{other}))
+				Expect(gitState()).To(Equal(before))
+			})
+
+			It("reports a revert that stopped", func() {
+				writeFile(ws, "plain.txt", "second\n", 0o644)
+				git(ws, "commit", "-q", "-am", "second")
+				second := gitOut(ws, "rev-parse", "HEAD")
+				writeFile(ws, "plain.txt", "third\n", 0o644)
+				git(ws, "commit", "-q", "-am", "third")
+				gitMay(ws, "revert", "--no-edit", second)
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationRevert))
+				Expect(snap.OperationCommits).To(Equal([]string{second}))
+			})
+
+			It("reports a rebase that stopped", func() {
+				branchFrom("feature", "plain.txt", "theirs\n")
+				writeFile(ws, "plain.txt", "ours\n", 0o644)
+				git(ws, "commit", "-q", "-am", "ours")
+				gitMay(ws, "rebase", "feature")
+				before := gitState()
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationRebase))
+				Expect(snap.OperationCommits).To(BeEmpty())
+				Expect(gitState()).To(Equal(before))
+			})
+
+			It("reports a rebase of the apply backend that stopped", func() {
+				branchFrom("feature", "plain.txt", "theirs\n")
+				writeFile(ws, "plain.txt", "ours\n", 0o644)
+				git(ws, "commit", "-q", "-am", "ours")
+				gitMay(ws, "rebase", "--apply", "feature")
+
+				snap, err := sandbox.CaptureWorkspace(ctx, runner, ws)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(snap.Operation).To(Equal(sandbox.OperationRebase))
+			})
 		})
 	})
 
