@@ -13,6 +13,32 @@ import (
 	"github.com/aholstenson/kvarn/internal/sandbox/cache"
 )
 
+// cacheTransferDir holds the cache tarballs while they move between the host
+// and the guest. Root writes and reads them, and the runner streams them as
+// root. In a directory that the agent's user can write, that user could put a
+// symlink or a file of its own in place of a tarball, and root would then
+// write or archive through it. /var/lib is writable only by root, so the
+// agent's user cannot make or replace this directory or anything in it, and
+// the directory is 0700 so that the user cannot read the tarballs either.
+const cacheTransferDir = "/var/lib/kvarn-cache"
+
+// prepareCacheTransferDir makes cacheTransferDir as root, or sets its mode
+// when it exists.
+func prepareCacheTransferDir(ctx context.Context, proxy RunnerProxy) error {
+	resp, err := proxy.Exec(ctx, &v1.ExecRequest{
+		Command:    "install",
+		Args:       []string{"-d", "-m", "0700", cacheTransferDir},
+		Privileged: true,
+	})
+	if err != nil {
+		return fmt.Errorf("make %s: %w", cacheTransferDir, err)
+	}
+	if resp.ExitCode != 0 {
+		return fmt.Errorf("make %s failed (exit %d): %s", cacheTransferDir, resp.ExitCode, strings.TrimSpace(resp.Stderr))
+	}
+	return nil
+}
+
 // RestoreCache uploads cached tarballs to the guest and extracts them.
 func RestoreCache(ctx context.Context, proxy RunnerProxy, provider cache.Provider, layers []cache.Layer, onEvent func(Event)) error {
 	total := len(layers)
@@ -35,15 +61,13 @@ func RestoreCache(ctx context.Context, proxy RunnerProxy, provider cache.Provide
 		}
 
 		guestPath := layer.GuestPath
-		tmpDir := "/var/tmp/kvarn-cache"
-		tmpFile := fmt.Sprintf("%s/%s.tar.zst", tmpDir, tempName(layer.Key))
+		tmpFile := fmt.Sprintf("%s/%s.tar.zst", cacheTransferDir, tempName(layer.Key))
 
-		// Ensure the temp directory exists before streaming.
-		proxy.Exec(ctx, &v1.ExecRequest{
-			Command:    "mkdir",
-			Args:       []string{"-p", tmpDir},
-			Privileged: true,
-		})
+		if err := prepareCacheTransferDir(ctx, proxy); err != nil {
+			res.Reader.Close()
+			slog.Warn("failed to prepare cache transfer", "path", guestPath, "error", err)
+			continue
+		}
 
 		// Stream tarball to guest. The handler closes the reader when done.
 		if err := proxy.StreamToGuest(ctx, tmpFile, res.Reader, 0); err != nil {
@@ -124,12 +148,13 @@ func saveCacheLayer(ctx context.Context, proxy RunnerProxy, provider cache.Provi
 		return nil
 	}
 
-	tmpDir := "/var/tmp/kvarn-cache"
-	tmpFile := fmt.Sprintf("%s/%s.tar.zst", tmpDir, tempName(layer.Key))
+	tmpFile := fmt.Sprintf("%s/%s.tar.zst", cacheTransferDir, tempName(layer.Key))
+	if err := prepareCacheTransferDir(ctx, proxy); err != nil {
+		return err
+	}
 
-	// Create tarball in guest. Use /var/tmp/kvarn-cache/ instead of /tmp/
-	// because /tmp/ may be restricted in some VM configurations.
-	script := fmt.Sprintf("mkdir -p %s && tar -C %s --zstd -cf %s .", tmpDir, guestPath, tmpFile)
+	// Create tarball in guest.
+	script := fmt.Sprintf("tar -C %s --zstd -cf %s .", guestPath, tmpFile)
 	resp, err = proxy.Exec(ctx, &v1.ExecRequest{
 		Command:    "sh",
 		Args:       []string{"-c", script},

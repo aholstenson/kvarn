@@ -176,6 +176,28 @@ var _ = Describe("RestoreCache", func() {
 		Expect(args).To(ContainSubstring("chown kvarn:kvarn /home/kvarn/.cache /home/kvarn/.cache/nix"))
 	})
 
+	It("stages the tarball in a directory that only root can write", func() {
+		l := layerFor("go", "aaaa", "/home/kvarn/go")
+		provider.restoreData[keyStr(l.Key)] = []byte("tar-bytes")
+
+		Expect(sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{l}, nil)).To(Succeed())
+
+		installs := filterExecByCommand(runner.execCalls, "install")
+		Expect(installs).To(HaveLen(1))
+		Expect(installs[0].Args).To(Equal([]string{"-d", "-m", "0700", "/var/lib/kvarn-cache"}))
+		Expect(runner.streamToGuestCalls).To(HaveLen(1))
+		Expect(runner.streamToGuestCalls[0].DestPath).To(HavePrefix("/var/lib/kvarn-cache/"))
+	})
+
+	It("does not stream a tarball when the staging directory cannot be made", func() {
+		l := layerFor("go", "aaaa", "/home/kvarn/go")
+		provider.restoreData[keyStr(l.Key)] = []byte("tar-bytes")
+		runner.execResponses["install -d -m 0700 /var/lib/kvarn-cache"] = &v1.ExecResponse{ExitCode: 1, Stderr: "denied"}
+
+		Expect(sandbox.RestoreCache(ctx, runner, provider, []cache.Layer{l}, nil)).To(Succeed())
+		Expect(runner.streamToGuestCalls).To(BeEmpty())
+	})
+
 	It("still restores a warm-start tarball", func() {
 		l := layerFor("go", "wanted", "/home/kvarn/go")
 		provider.restoreData[keyStr(l.Key)] = []byte("warm-bytes")
@@ -216,6 +238,22 @@ var _ = Describe("SaveCache", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(runner.streamFromGuestCalls).To(HaveLen(1))
 		Expect(provider.saved[keyStr(l.Key)]).To(Equal([]byte("saved-tar")))
+	})
+
+	It("archives into a directory that only root can write", func() {
+		l := layerFor("go", "aaaa", "/home/kvarn/go")
+		runner.streamFromGuestData = []byte("saved-tar")
+
+		Expect(sandbox.SaveCache(ctx, runner, provider, []cache.Layer{l}, nil)).To(Succeed())
+
+		installs := filterExecByCommand(runner.execCalls, "install")
+		Expect(installs).To(HaveLen(1))
+		Expect(installs[0].Args).To(Equal([]string{"-d", "-m", "0700", "/var/lib/kvarn-cache"}))
+		tars := filterExecByCommand(runner.execCalls, "sh")
+		Expect(tars).To(HaveLen(1))
+		Expect(strings.Join(tars[0].Args, " ")).To(ContainSubstring("-cf /var/lib/kvarn-cache/"))
+		Expect(runner.streamFromGuestCalls).To(HaveLen(1))
+		Expect(runner.streamFromGuestCalls[0].SrcPath).To(HavePrefix("/var/lib/kvarn-cache/"))
 	})
 
 	It("skips the guest-side tar entirely when the layer is already present", func() {
