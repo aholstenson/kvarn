@@ -470,18 +470,16 @@ const qualityRules = `## Quality
 - Keep changes minimal and scoped to the task. Do not refactor unrelated code, rename APIs, or clean up beyond what the task requires unless necessary to complete it.
 - Do not disable tests, weaken assertions, or paper over failures unless the task explicitly allows it.`
 
-// versionControl keeps the run's history in kvarn's hands. The guest's git
-// history never travels: changes leave the VM as a flat diff against the run's
-// base commit, and the host makes the commits the pull request carries. An
-// agent that runs git by hand therefore changes what is delivered without
-// changing how it is recorded — a hand-run `git merge` folds the whole base
-// branch into the run's single commit, which is what turns a pull request
-// unreviewable.
+// versionControl is the rule for a run whose agent does not commit (a run
+// without GitWork). Its git history never travels: changes leave the VM as a
+// flat diff against the run's base commit. An agent that runs git by hand
+// therefore changes what is delivered without changing how it is recorded —
+// a hand-run `git merge` folds another branch into one flat change, which is
+// what turns a pull request unreviewable.
 const versionControl = `## Version control
 
 - Do not run git commands that write: no commit, merge, rebase, cherry-pick, revert, reset, stash, push, or checkout of another branch. Reading is what git is here for — status, log, diff and show, whenever you want to see where you stand.
 - kvarn commits and pushes for you at the end of the run, from the files you changed. A commit you make yourself is not what gets delivered.
-- Merging has tools of its own when a run can merge at all. Never run git merge: if this run offers no merge tool, it is not a run that merges.
 - If a tool fails, report the failure in your summary and leave that work undone. Never reach for git to do what a tool refused — the refusal means the result would be wrong or undeliverable, and doing it by hand only hides that.`
 
 const outputRules = `## Output
@@ -591,21 +589,22 @@ If you disagree with a feedback item, or it rests on a misreading of the code, s
 
 Summarize what you changed per feedback item, and note any item you did not act on along with the reason. ` + feedbackSummaryUse
 
-const resolveConflictsIntro = `The pull request this run is checked out on has fallen behind its base branch. Your job is to merge the base branch in and resolve whatever conflicts that produces — nothing else.
+// resolveConflictsIntro is the resolve-conflicts text for a run whose agent
+// does not commit. Such a run cannot merge: a merge is a commit with two
+// parents, and the run delivers only a flat diff. kvarn gives every
+// resolve-conflicts run it starts GitWork, so this text tells the agent to
+// stop and say so rather than fake a merge. gitBody puts
+// gitResolveConflictsIntro in its place when the run has GitWork.
+const resolveConflictsIntro = `The pull request this run is checked out on has fallen behind its base branch, and the task is to merge the base branch in. This run cannot do that: it cannot commit, and a merge is a commit.
 
 ## Workflow
 
-1. Call merge_branch. It merges the base branch and leaves the result staged and uncommitted, reporting any conflicting paths.
-2. For each conflicting path, read the file and understand both sides before editing. A conflict is two intentions meeting: keep both unless they genuinely contradict, and when they do, keep the one the pull request is for.
-3. Remove every conflict marker. A file that still holds one is not resolved.
-4. Call finish_merge. Pass a one-line note on how you decided anything non-obvious.
-5. Run the project's build and tests. A merge can break something neither side broke on its own; fix what the merge caused, and say so in your summary.
-
-Do not take on work the merge did not force. If the merged result reveals a pre-existing problem that is not a conflict, note it in your summary and leave it alone.
+1. Do not run git merge, and do not copy the base branch's changes into files by hand. A merge done that way loses the history that makes it a merge.
+2. Do not change any file.
 
 ## Output
 
-Say what conflicted, how you resolved each one, and what the build and tests did afterwards. If you had to guess at an intention, say which one and why.`
+Say that this run cannot merge, and that the merge needs a run in which you commit with git.`
 
 // gitResolveConflictsIntro takes the place of resolveConflictsIntro for an
 // agent that commits its own work: it merges with git from the host's

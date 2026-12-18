@@ -17,7 +17,7 @@ import (
 // commit, because only the parent records the history of the run.
 var General = &SubAgent{
 	Name:        "general-purpose",
-	Description: "Do a self-contained, multi-step task: research that needs shell commands, or a bounded change. Has the same tools as you, except spawn_agent and the merge tools; it edits files only when this run may edit files. Returns a written report of what it found or changed. Parallel runs share one workspace, so give each one different files to change.",
+	Description: "Do a self-contained, multi-step task: research that needs shell commands, or a bounded change. Has the same tools as you, except spawn_agent; it edits files only when this run may edit files. Returns a written report of what it found or changed. Parallel runs share one workspace, so give each one different files to change.",
 	SystemPrompt: func(rc *repocontext.RepoContext) string {
 		return `You are a general-purpose sub-agent. A parent coding agent spawned you to do one self-contained task. You do not see the parent conversation; the task message is all the context you get.
 

@@ -19,7 +19,7 @@ import (
 // run does not offer it at all.
 var Worker = &SubAgent{
 	Name:        "worker",
-	Description: "Make a well-specified change on a fast, low-cost model: apply a known pattern across files, rename, update call sites or tests to match a stated spec. Give it the exact files, the change to make in each, and the check to run. It stops and reports when the task does not match the code. Use general-purpose instead when the change needs design judgment. Has the same tools as you, except spawn_agent and the merge tools. Returns a report of what it changed and the checks it ran; read it before you build on the change. Parallel runs share one workspace, so give each one different files to change.",
+	Description: "Make a well-specified change on a fast, low-cost model: apply a known pattern across files, rename, update call sites or tests to match a stated spec. Give it the exact files, the change to make in each, and the check to run. It stops and reports when the task does not match the code. Use general-purpose instead when the change needs design judgment. Has the same tools as you, except spawn_agent. Returns a report of what it changed and the checks it ran; read it before you build on the change. Parallel runs share one workspace, so give each one different files to change.",
 	SystemPrompt: func(rc *repocontext.RepoContext) string {
 		return `You are a worker sub-agent. A parent coding agent spawned you to make one specific change. You do not see the parent conversation; the task message is all the context you get.
 

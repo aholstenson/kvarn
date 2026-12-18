@@ -211,6 +211,27 @@ var _ = Describe("batch version control prompt", func() {
 		Expect(p).To(ContainSubstring("nothing else"))
 	})
 
+	It("says that resolve-conflicts cannot merge in a run without GitWork", func() {
+		p := render(ModeResolveConflicts, nil)
+		Expect(p).To(ContainSubstring("This run cannot do that: it cannot commit, and a merge is a commit."))
+		Expect(p).To(ContainSubstring("Say that this run cannot merge"))
+		Expect(p).NotTo(ContainSubstring("git merge origin/"))
+	})
+
+	It("names no merge tools in any prompt or sub-agent", func() {
+		for _, m := range append(writing, ModeReview, ModeResearch) {
+			for _, git := range []*agent.GitWork{nil, newPR, onPR} {
+				p := render(m, git)
+				Expect(p).NotTo(ContainSubstring("merge tool"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("merge_branch"), "mode %s", m.Name)
+				Expect(p).NotTo(ContainSubstring("finish_merge"), "mode %s", m.Name)
+			}
+		}
+		for _, sub := range BuiltinSubAgents() {
+			Expect(sub.Description).NotTo(ContainSubstring("merge tools"), sub.Name)
+		}
+	})
+
 	It("adapts a custom mode that extends a writing mode", func() {
 		reg, err := Merge(map[string]Spec{"house": {Extends: "resolve-conflicts", Prompt: "House rules."}})
 		Expect(err).NotTo(HaveOccurred())
