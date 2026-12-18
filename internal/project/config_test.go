@@ -694,7 +694,7 @@ setup:
 cache:
   paths:
     - "~/.cache/custom"
-    - "~"
+    - "$HOME/.cache/literal"
   entries:
     - path: "~/.local/state"
 setup:
@@ -704,18 +704,21 @@ setup:
 `)
 		cfg, err := project.Load(dir)
 		Expect(err).NotTo(HaveOccurred())
+		// $HOME is not expanded: the path is relative, so it resolves
+		// under the workspace like any other relative path.
 		Expect(cfg.Cache.Paths).To(Equal([]string{
 			"/home/kvarn/.cache/custom",
-			"/home/kvarn",
+			"/home/kvarn/workspace/$HOME/.cache/literal",
 		}))
 		Expect(cfg.Cache.Entries[0].Path).To(Equal("/home/kvarn/.local/state"))
 	})
 
-	It("leaves absolute cache paths unchanged", func() {
+	It("cleans absolute cache paths inside the home directory", func() {
 		writeYAML(dir, "kvarn.yml", `
 cache:
   paths:
-    - /var/cache/app
+    - /home/kvarn/.cache//app/
+    - /home/kvarn/workspace/vendor/../build
 setup:
   steps:
     - name: Build
@@ -723,8 +726,37 @@ setup:
 `)
 		cfg, err := project.Load(dir)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(cfg.Cache.Paths).To(Equal([]string{"/var/cache/app"}))
+		Expect(cfg.Cache.Paths).To(Equal([]string{
+			"/home/kvarn/.cache/app",
+			"/home/kvarn/workspace/build",
+		}))
 	})
+
+	DescribeTable("refuses a cache path outside the home directory",
+		func(entry, wantErr string) {
+			for _, body := range []string{
+				"cache:\n  paths:\n    - " + entry + "\n",
+				"cache:\n  entries:\n    - path: " + entry + "\n",
+			} {
+				writeYAML(dir, "kvarn.yml", body)
+				_, err := project.Load(dir)
+				Expect(err).To(MatchError(ContainSubstring(wantErr)), body)
+				Expect(err.Error()).To(MatchRegexp(`cache\.(paths|entries) entry`))
+			}
+		},
+		Entry("a system directory", "/etc", "must be inside /home/kvarn"),
+		Entry("a systemd drop-in directory", "/etc/systemd/system/x.service.d", "must be inside /home/kvarn"),
+		Entry("the root directory", "/", "must be inside /home/kvarn"),
+		Entry("the home directory of root", "/root/.cache", "must be inside /home/kvarn"),
+		Entry("a system cache", "/var/cache/app", "must be inside /home/kvarn"),
+		Entry("an absolute path that climbs out with ..", "/home/kvarn/../../etc", "must be inside /home/kvarn"),
+		Entry("a ~ path that climbs out with ..", `"~/../.."`, "must be inside /home/kvarn"),
+		Entry("a ~ path to another home", `"~/../other"`, "must be inside /home/kvarn"),
+		Entry("the home directory as ~", `"~"`, "is the home directory itself"),
+		Entry("the home directory as ~/", `"~/"`, "is the home directory itself"),
+		Entry("the home directory as an absolute path", "/home/kvarn/", "is the home directory itself"),
+		Entry("a relative path that climbs out with ..", "../../..", "escapes the workspace"),
+	)
 
 	It("rejects relative paths that escape the workspace", func() {
 		writeYAML(dir, "kvarn.yml", `

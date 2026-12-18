@@ -674,7 +674,8 @@ func normalizeCachePath(p string) (string, error) {
 // resolves to a usable absolute guest path: not the workspace root itself
 // (which is transferred separately), and not under /nix (the store cannot
 // round-trip as a plain tarball; a Nix cache is a first-class, separate
-// mechanism). Subpaths of the workspace are permitted.
+// mechanism). Then CheckDataPath must accept it. Subpaths of the workspace are
+// permitted.
 func validateCachePath(field, original string) (string, error) {
 	norm, err := normalizeCachePath(original)
 	if err != nil {
@@ -686,7 +687,47 @@ func validateCachePath(field, original string) (string, error) {
 	if norm == "/nix" || strings.HasPrefix(norm, "/nix/") {
 		return "", fmt.Errorf("%s entry %q is not allowed; caching /nix is a first-class feature", field, original)
 	}
+	if err := CheckDataPath(norm); err != nil {
+		return "", fmt.Errorf("%s entry %q: %w", field, original, err)
+	}
 	return norm, nil
+}
+
+// ErrDataPathOutsideHome is the error of a cache or preview state path that
+// is not below GuestHome.
+var ErrDataPathOutsideHome = errors.New("must be inside " + GuestHome + ", the home directory of the kvarn user")
+
+// CheckDataPath checks a guest path that kvarn.yml declares for the cache or
+// for preview state, after normalizeCachePath expanded it. The path must be
+// absolute, clean and strictly below GuestHome.
+//
+// kvarn.yml is repository content, so the author of a branch or the agent can
+// change it. Root in the guest makes these paths, gives the directories that
+// it made to the kvarn user and unpacks stored archives into them. A path
+// such as /etc would let that content replace system files or give a system
+// directory to the kvarn user, which is root in the guest. The kvarn user
+// owns everything below GuestHome, so root that acts there cannot give that
+// user more than it has.
+//
+// GuestHome itself is refused. It holds the workspace, which is a fresh clone
+// on every boot, the preview state directory and the run directories, so an
+// archive of the whole home directory would put old copies of all of them
+// back over a new boot. No tool runs as root in the guest, so no tool keeps a
+// cache outside GuestHome that a job could use.
+//
+// The sandbox and the preview package call this again before root acts on a
+// path, so a path that did not come through Load is refused too.
+func CheckDataPath(p string) error {
+	if !path.IsAbs(p) || path.Clean(p) != p {
+		return fmt.Errorf("guest path %q must be absolute and clean", p)
+	}
+	if p == GuestHome {
+		return fmt.Errorf("guest path %q is the home directory itself; name a directory below it", p)
+	}
+	if !strings.HasPrefix(p, GuestHome+"/") {
+		return fmt.Errorf("guest path %q %w", p, ErrDataPathOutsideHome)
+	}
+	return nil
 }
 
 // validateNetwork checks one `network:` block. The field prefix names where the

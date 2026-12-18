@@ -392,6 +392,47 @@ preview:
 			Expect(cfg.Preview.State.MaxSizeBytes()).To(Equal(int64(2 * 1024 * 1024 * 1024)))
 		})
 
+		It("accepts state paths in the home directory and the workspace", func() {
+			cfg, err := writePreviewConfig(`
+preview:
+  sites:
+    web: { port: 3000 }
+  state:
+    paths:
+      - ~/data
+      - /home/kvarn/workspace/tmp/uploads
+      - db/files
+`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.Preview.State.Paths).To(Equal([]string{
+				"/home/kvarn/data",
+				"/home/kvarn/workspace/tmp/uploads",
+				"/home/kvarn/workspace/db/files",
+			}))
+		})
+
+		DescribeTable("refuses a state path outside the home directory",
+			func(entry, wantErr string) {
+				_, err := writePreviewConfig(`
+preview:
+  sites:
+    web: { port: 3000 }
+  state:
+    paths:
+      - ` + entry + "\n")
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+				Expect(err.Error()).To(ContainSubstring("state.paths entry"))
+			},
+			Entry("a system directory", "/etc", "must be inside /home/kvarn"),
+			Entry("a systemd drop-in directory", "/etc/systemd/system/x.service.d", "must be inside /home/kvarn"),
+			Entry("the root directory", "/", "must be inside /home/kvarn"),
+			Entry("a system data directory", "/var/lib/postgresql", "must be inside /home/kvarn"),
+			Entry("an absolute path that climbs out with ..", "/home/kvarn/workspace/../../../etc", "must be inside /home/kvarn"),
+			Entry("a ~ path that climbs out with ..", `"~/../.."`, "must be inside /home/kvarn"),
+			Entry("the home directory", `"~"`, "is the home directory itself"),
+			Entry("a relative path that climbs out with ..", "../../etc", "escapes the workspace"),
+		)
+
 		It("accepts save and restore hooks", func() {
 			cfg, err := writePreviewConfig(`
 preview:
